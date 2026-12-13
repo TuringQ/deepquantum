@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any
+from weakref import ref
 
 import torch
 
@@ -14,34 +15,27 @@ from .compiler import compile_circuit, compile_pauli_observables
 from .loader import load_gpu_executor, resolve_backend
 
 
-def compile_gpu(
-    circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
-) -> QubitCircuitGPU:
-    """Compile a DeepQuantum circuit for execution on one GPU.
+class CompiledCircuit:
+    """Compile and execute a pure-state circuit on one cuQuantum or ixquantum device.
 
     Gates, fixed values, the initial state and observables are captured at compile
     time. Trainable angles remain bound to the original tensors. Compile again
     after changing the structure or replacing a parameter object.
     """
-    return QubitCircuitGPU(circuit, backend=backend, device=device)
-
-
-class QubitCircuitGPU:
-    """Execute a compiled pure-state circuit on one cuQuantum or ixquantum device."""
 
     def __init__(
         self, circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
     ) -> None:
         if not isinstance(circuit, QubitCircuit):
-            raise TypeError('compile_gpu expects a QubitCircuit')
+            raise TypeError('CompiledCircuit expects a QubitCircuit')
         if not 1 <= circuit.nqubit <= 30:
             raise ValueError('nqubit must be in [1, 30]')
         selected = torch.device('cuda' if device is None else device)
         if selected.type != 'cuda':
-            raise ValueError('QubitCircuitGPU requires a CUDA-compatible device')
+            raise ValueError('CompiledCircuit requires a CUDA-compatible device')
         self.gpu_backend = resolve_backend(backend)
         if not torch.cuda.is_available():
-            raise RuntimeError(f'QubitCircuitGPU requires an available GPU for {self.gpu_backend}')
+            raise RuntimeError(f'CompiledCircuit requires an available GPU for {self.gpu_backend}')
         index = torch.cuda.current_device() if selected.index is None else selected.index
         if index >= torch.cuda.device_count():
             raise ValueError(f'CUDA device {index} is not visible')
@@ -56,9 +50,10 @@ class QubitCircuitGPU:
         self._encoding = plan.encoding
         with torch.inference_mode(False), torch.enable_grad():
             self._last_data = None if plan.encoding is None else plan.encoding.default_data.to(self.gpu_device)
-        self._batch_version: int | None = None
+        self._state_version: int | None = None
         self.state: torch.Tensor | None = None
         self._forward_inputs: tuple[torch.Tensor, ...] = ()
+        self._expectations: torch.Tensor | None = None
         module = load_gpu_executor(self.gpu_backend)
         self._executor = module.GPUCircuitExecutor(self.nqubit, index)
         self._executor.compile(
@@ -96,6 +91,7 @@ class QubitCircuitGPU:
             if data is None and encoding.ndata:
                 # Binding reads the cached CUDA sample before the next native execution.
                 self._executor.wait_for_state()
+                self._last_data.record_stream(torch.cuda.current_stream(self.gpu_device))
             samples = self._last_data
             if data is not None and encoding.ndata:
                 encoding.validate_data()
@@ -128,9 +124,9 @@ class QubitCircuitGPU:
             for i in range(batch_size):
                 states[i].copy_(self._execute(inputs[0][i], [m[i] for m in inputs[1:]]))
             self.state = states
-            self._batch_version = None if states.is_inference() else states._version
         else:
             self.state = self._execute(inputs[0], inputs[1:])
+        self._state_version = None if self.state.is_inference() else self.state._version
         if encoding is not None and encoding.ndata and data is not None:
             self._last_data = (raw_samples[-1] if batched else raw_samples).clone()
         self._forward_inputs = inputs if torch.is_grad_enabled() else tuple(t.detach() for t in inputs)
@@ -147,8 +143,16 @@ class QubitCircuitGPU:
             raise RuntimeError('expectation requires a completed forward pass')
         if not self._observable_paulis:
             raise ValueError('There is no compiled observable')
+        if self._state_version is not None and self.state._version != self._state_version:
+            raise RuntimeError('prepared state was modified in place; execute forward again')
         if torch.is_grad_enabled() and any(t.requires_grad for t in self._forward_inputs):
-            return _GPUAdjointExpectation.apply(self, *self._forward_inputs)
+            if self._expectations is None:
+                self._expectations = _GPUAdjointExpectation.apply(self, *self._forward_inputs)
+            else:
+                # The batch readout can still be pending on the producing stream.
+                self._executor.wait_for_state()
+                self._expectations.record_stream(torch.cuda.current_stream(self.gpu_device))
+            return self._expectations.clone()
         return self._read_expectations()
 
     def _read_expectations(self) -> torch.Tensor:
@@ -163,8 +167,9 @@ class QubitCircuitGPU:
 
     def _forget_forward(self) -> None:
         self.state = None
-        self._batch_version = None
+        self._state_version = None
         self._forward_inputs = ()
+        self._expectations = None
 
     def close(self) -> None:
         """Release the native resources and any references to bound parameters."""
@@ -176,8 +181,16 @@ class QubitCircuitGPU:
         self._executor.close()
 
     def memory_report(self) -> dict[str, int]:
-        """Report statevector requirements and current native allocations in bytes."""
-        return {'one_state_bytes': 8 * (1 << self.nqubit), **self._executor.memory_report()}
+        """Report native buffers and the batch output currently held by the runner in bytes.
+
+        PyTorch's allocator statistics also account for statevectors held by callers
+        and retained autograd graphs after the runner releases them.
+        """
+        report = self._executor.memory_report()
+        batch_bytes = self.state.nbytes if self.state is not None and self.state.ndim == 3 else 0
+        report['batch_state_bytes'] = batch_bytes
+        report['state_bytes'] += batch_bytes
+        return {'one_state_bytes': 8 * (1 << self.nqubit), **report}
 
     def measure(
         self, shots: int | None = None, with_prob: bool = False, wires: int | list[int] | None = None
@@ -239,46 +252,6 @@ class QubitCircuitGPU:
                 state.reshape(-1), [list(value) for value in paulis], [list(value) for value in bits]
             )
 
-    def adjoint_vjp(self, parameters: torch.Tensor | None, coefficients: torch.Tensor) -> torch.Tensor:
-        """Compute the adjoint gradient of a weighted Pauli expectation."""
-        if not self._observable_paulis:
-            raise ValueError('adjoint requires one or more terminal Pauli observables')
-        if self._encoding is not None:
-            return self.value_and_grad(parameters, coefficients)[1]
-        values = self._resolve_parameters(parameters)
-        weights = coefficients.to(self.gpu_device, torch.float32).reshape(-1).contiguous()
-        self._forget_forward()
-        return self._executor.adjoint_vjp(values.detach(), weights)
-
-    def value_and_grad(
-        self, parameters: torch.Tensor | None, coefficients: torch.Tensor, constant: float = 0.0
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute weighted expectation value and adjoint gradient with one forward."""
-        if not self._observable_paulis:
-            raise ValueError('adjoint requires one or more terminal Pauli observables')
-        if self._encoding is not None:
-            # The public packed vector contains weights only. Compose the native
-            # VJP with the same input bindings as a regular differentiable readout.
-            with torch.inference_mode(False), torch.enable_grad():
-                values = self._resolve_parameters(parameters).detach().clone().requires_grad_()
-                self(parameters=values)
-                result = self.expectation()
-                weights = coefficients.to(device=self.gpu_device, dtype=torch.float32).reshape(-1)
-                # Autograd saves the weights for the backward pass of torch.dot.
-                if weights.is_inference():
-                    weights = weights.clone()
-                energy = torch.dot(result, weights) + constant
-                if values.numel():
-                    (gradient,) = torch.autograd.grad(energy, values)
-                else:
-                    gradient = torch.empty_like(values)
-                    self._forget_forward()
-                return energy.detach(), gradient
-        values = self._resolve_parameters(parameters)
-        weights = coefficients.to(self.gpu_device, torch.float32).reshape(-1).contiguous()
-        self._forget_forward()
-        return self._executor.value_and_grad(values.detach(), weights, float(constant))
-
     def _resolve_parameters(self, parameters: torch.Tensor | None) -> torch.Tensor:
         """Return the packed logical parameter vector used by the native plan."""
         if parameters is None:
@@ -303,13 +276,14 @@ class _GPUAdjointExpectation(torch.autograd.Function):
     """Attach the native adjoint of an existing forward state to its PyTorch inputs."""
 
     @staticmethod
-    def forward(ctx: Any, runner: QubitCircuitGPU, *inputs: torch.Tensor) -> torch.Tensor:
-        ctx.runner = runner
+    def forward(ctx: Any, runner: CompiledCircuit, *inputs: torch.Tensor) -> torch.Tensor:
+        ctx.runner = ref(runner)
+        ctx.executor = runner._executor
+        ctx.device = runner.gpu_device
         ctx.generation = runner._executor.generation()
+        ctx.reversed = False
         ctx.batched = runner.state.ndim == 3
         if ctx.batched:
-            if runner.state._version != runner._batch_version:
-                raise RuntimeError('prepared batch state was modified in place; execute forward again')
             ctx.save_for_backward(runner.state, *inputs)
         else:
             ctx.save_for_backward(*inputs)
@@ -318,13 +292,17 @@ class _GPUAdjointExpectation(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
-        runner = ctx.runner
-        executor = runner._executor
+        executor = ctx.executor
         if executor.generation() != ctx.generation:
             raise RuntimeError('prepared adjoint state is stale; execute forward again')
         tensors = ctx.saved_tensors
-        runner._forget_forward()
-        weights = grad_output.to(device=runner.gpu_device, dtype=torch.float32).contiguous()
+        stream = torch.cuda.current_stream(ctx.device)
+        for tensor in tensors:
+            tensor.record_stream(stream)
+        runner = ctx.runner()
+        if runner is not None:
+            runner._forget_forward()
+        weights = grad_output.to(device=ctx.device, dtype=torch.float32).contiguous()
         if ctx.batched:
             states, angles, *matrices = tensors
             gradients = []
@@ -333,10 +311,19 @@ class _GPUAdjointExpectation(torch.autograd.Function):
                     executor.set_runtime_matrices([m[i].detach() for m in matrices])
                 executor.restore_forward(state.reshape(-1), angles[i].detach())
                 gradients.append(_GPUAdjointExpectation._vjp(executor, angles[i], weights[i], bool(matrices)))
-            return (None, *(torch.stack(column) for column in zip(*gradients, strict=True)))
-
-        angles, *matrices = tensors
-        return (None, *_GPUAdjointExpectation._vjp(executor, angles, weights, bool(matrices)))
+            inputs_grad = tuple(torch.stack(column) for column in zip(*gradients, strict=True))
+        else:
+            angles, *matrices = tensors
+            if ctx.reversed:
+                # The first reverse pass used the original state in place.
+                # Replay only for a subsequent backward on the retained graph.
+                if matrices:
+                    executor.set_runtime_matrices([m.detach() for m in matrices])
+                executor.execute(angles.detach())
+            inputs_grad = _GPUAdjointExpectation._vjp(executor, angles, weights, bool(matrices))
+        ctx.generation = executor.generation()
+        ctx.reversed = True
+        return (None, *inputs_grad)
 
     @staticmethod
     def _vjp(executor: Any, angles: torch.Tensor, weights: torch.Tensor, has_matrices: bool) -> tuple:

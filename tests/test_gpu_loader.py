@@ -100,7 +100,7 @@ def test_corex_optional(monkeypatch):
     state = circuit().reshape(-1)
     torch.testing.assert_close(state.abs().square(), torch.tensor([0.5, 0.0, 0.0, 0.5]))
     with pytest.raises(RuntimeError, match='available GPU|NVIDIA CUDA'):
-        dq.compile_gpu(circuit)
+        dq.custatevec.CompiledCircuit(circuit)
     with pytest.raises(RuntimeError, match='CoreX'):
         load_ixquantum_executor()
 
@@ -194,6 +194,20 @@ def test_runtime_matrix_with_partially_shared_trainable_parameters():
     angles, matrices = plan.encoding.bind(plan.encoding.default_data, packed)
     torch.testing.assert_close(angles, packed)
     torch.testing.assert_close(matrices[0], dq.U3Gate(inputs=[packed[0], packed[0], 0.8]).update_matrix())
+
+
+def test_runtime_u3_with_length_one_angle_tensors():
+    circuit = dq.QubitCircuit(1)
+    theta = torch.tensor([0.3], requires_grad=True)
+    zero = torch.zeros(1)
+    circuit.u3(0, inputs=[theta, zero, zero])
+    plan = compile_circuit(circuit)
+    _, (matrix,) = plan.encoding.bind(plan.encoding.default_data, theta)
+    expected = circuit().flatten()
+    torch.testing.assert_close(matrix[:, 0], expected)
+    (actual_grad,) = torch.autograd.grad(matrix[1, 0].real, theta)
+    (expected_grad,) = torch.autograd.grad(expected[1].real, theta)
+    torch.testing.assert_close(actual_grad, expected_grad)
 
 
 def test_trainable_latent_preserves_updates_and_gradients_for_noncontiguous_tensor():
@@ -303,6 +317,19 @@ def test_external_pauli_observable_uses_wire_and_basis_description():
     assert compile_pauli_observables(2, [observable]) == (((3,),), ((1,),))
 
 
+def test_external_and_compiled_observables_use_the_actual_pauli_gates():
+    from deepquantum.custatevec.compiler import compile_pauli_observables
+
+    circuit = dq.QubitCircuit(2)
+    circuit.observable(0, 'z')
+    observable = circuit.observables[0]
+    observable.gates[0] = dq.PauliX(nqubit=2, wires=1)
+
+    plan = compile_circuit(circuit)
+    assert (plan.observable_paulis, plan.observable_bits) == (((1,),), ((0,),))
+    assert compile_pauli_observables(2, [observable]) == (plan.observable_paulis, plan.observable_bits)
+
+
 def test_specialized_api_dispatch():
     from deepquantum.custatevec.compiler import (
         GRAD_PAULI_GENERATOR,
@@ -332,6 +359,27 @@ def test_specialized_api_dispatch():
     assert all(matrix is None for matrix in plan.matrices[1:])
     assert plan.gradient_kinds[6:].tolist() == [GRAD_PHASE] + [GRAD_PAULI_GENERATOR] * 3
     assert plan.parameter_indices[-1] == plan.parameter_indices[-2]
+
+
+@pytest.mark.parametrize('requires_grad', [False, True])
+def test_custom_gate_sharing_a_builtin_name_uses_the_generic_matrix_path(requires_grad):
+    from deepquantum.custatevec.compiler import OP_PERMUTATION
+
+    class Rx(dq.Rx):
+        def update_matrix(self):
+            return dq.PauliX().matrix
+
+    circuit = dq.QubitCircuit(1)
+    circuit.add(Rx(inputs=0.0, requires_grad=requires_grad))
+
+    if requires_grad:
+        with pytest.raises(ValueError, match='trainable inputs are unsupported for generic matrix gates'):
+            compile_circuit(circuit)
+    else:
+        plan = compile_circuit(circuit)
+        assert plan.opcodes.tolist() == [OP_PERMUTATION]
+        assert plan.permutations == ((1, 0),)
+        assert plan.diagonals == ((1, 1),)
 
 
 def test_compiler_refreshes_fixed_inverse_and_skips_barrier():

@@ -42,7 +42,7 @@ def gpu(gpu_backend):
     runners = []
 
     def compile_circuit(circuit, *, device=default_device):
-        runner = dq.compile_gpu(circuit, backend=gpu_backend, device=device)
+        runner = dq.custatevec.CompiledCircuit(circuit, backend=gpu_backend, device=device)
         runners.append(runner)
         return runner
 
@@ -66,6 +66,49 @@ def test_runner_reads_latest_forward(gpu):
     value.backward()
     assert value.item() == pytest.approx(math.cos(0.37), abs=3e-5)
     assert parameter.grad.item() == pytest.approx(-math.sin(0.37), abs=1e-4)
+
+
+@pytest.mark.parametrize('batched', [False, True])
+def test_repeated_expectation_and_retained_backward(gpu, batched):
+    circuit = dq.QubitCircuit(1)
+    circuit.ry(0, encode=True)
+    circuit.ry(0)
+    circuit.observable(0, 'z')
+    circuit.observable(0, 'x')
+    theta = next(circuit.parameters())
+    with torch.no_grad():
+        theta.fill_(0.37)
+    x = torch.tensor([[0.2], [0.5]] if batched else [0.2])
+    expected_angles = theta.detach() + x.squeeze(-1)
+    runner = gpu(circuit)
+    runner(data=x)
+    loss = runner.expectation()[..., 0].sum() + runner.expectation()[..., 1].sum()
+    (gradient,) = torch.autograd.grad(loss, theta)
+    torch.testing.assert_close(gradient, (expected_angles.cos() - expected_angles.sin()).sum())
+
+    runner(data=x)
+    values = runner.expectation()
+    (grad_z,) = torch.autograd.grad(values[..., 0].sum(), theta, retain_graph=True)
+    (grad_x,) = torch.autograd.grad(values[..., 1].sum(), theta, retain_graph=True)
+    torch.testing.assert_close(grad_z, -expected_angles.sin().sum())
+    torch.testing.assert_close(grad_x, expected_angles.cos().sum())
+    runner(data=-x)
+    with pytest.raises(RuntimeError, match='stale'):
+        torch.autograd.grad(values[..., 0].sum(), theta)
+
+
+def test_batch_state_memory_report(gpu):
+    circuit = dq.QubitCircuit(1)
+    circuit.ry(0, encode=True)
+    runner = gpu(circuit)
+    state = runner(data=torch.zeros(8, 1))
+    report = runner.memory_report()
+    assert report['batch_state_bytes'] == state.nbytes
+    assert report['state_bytes'] == report['one_state_bytes'] + state.nbytes
+    runner()
+    report = runner.memory_report()
+    assert report['batch_state_bytes'] == 0
+    assert report['state_bytes'] == report['one_state_bytes']
 
 
 def add_gates(circuit):
@@ -132,17 +175,11 @@ def test_gradients(gpu):
     reference = (expected.expectation() * weights.cpu()).sum()
     reference.backward()
     gradient = torch.cat([parameter.grad.reshape(-1) for parameter in expected.parameters()])
-    value, derivative = actual.value_and_grad(values, weights)
-    torch.testing.assert_close(value.cpu().double(), reference.detach(), atol=3e-5, rtol=3e-4)
-    torch.testing.assert_close(derivative.cpu().double(), gradient, atol=1e-4, rtol=1e-3)
-    torch.testing.assert_close(actual.adjoint_vjp(values, weights), derivative, atol=1e-4, rtol=1e-3)
     actual(parameters=values)
-    (actual.expectation() * weights).sum().backward()
-    torch.testing.assert_close(values.grad, derivative, atol=1e-4, rtol=1e-3)
-    actual()
-    (actual.expectation() * weights).sum().backward()
-    module_gradient = torch.cat([parameter.grad.reshape(-1) for parameter in circuit.parameters()])
-    torch.testing.assert_close(module_gradient.cpu().double(), gradient, atol=1e-4, rtol=1e-3)
+    value = (actual.expectation() * weights).sum()
+    torch.testing.assert_close(value.cpu().double(), reference.detach(), atol=3e-5, rtol=3e-4)
+    value.backward()
+    torch.testing.assert_close(values.grad.cpu().double(), gradient, atol=1e-4, rtol=1e-3)
 
 
 def test_shared_inverse_parameters(gpu):
@@ -205,12 +242,16 @@ def test_non_default_stream(gpu):
         circuit.h(0)
         circuit.ry(1, controls=0)
         circuit.observable(1)
-        value, gradient = gpu(circuit).value_and_grad(torch.tensor([0.37], device='cuda'), torch.ones(1, device='cuda'))
+        runner = gpu(circuit)
+        angles = torch.tensor([0.37], device='cuda', requires_grad=True)
+        runner(parameters=angles)
+        value = runner.expectation().sum()
+        value.backward()
         assert abs(value.item() - (1 + math.cos(0.37)) / 2) < 3e-5
-        assert abs(gradient.item() + math.sin(0.37) / 2) < 1e-4
+        assert abs(angles.grad.item() + math.sin(0.37) / 2) < 1e-4
 
 
-@pytest.mark.parametrize('mutation', ['forward', 'value_and_grad', 'adjoint_vjp', 'close', 'packed_parameter'])
+@pytest.mark.parametrize('mutation', ['forward', 'close', 'packed_parameter'])
 def test_stale_backward(gpu, mutation):
     circuit = dq.QubitCircuit(2)
     circuit.rx(0)
@@ -226,8 +267,6 @@ def test_stale_backward(gpu, mutation):
             parameter.add_(0.1)
     elif mutation == 'close':
         runner.close()
-    else:
-        getattr(runner, mutation)(parameter, torch.ones_like(parameter))
     with pytest.raises(RuntimeError):
         value.sum().backward()
 
@@ -333,47 +372,23 @@ def test_negative_view_weights(gpu):
     runner = gpu(circuit)
     parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
     weights = torch.tensor([1j], device='cuda').conj().imag
-    energy, gradient = runner.value_and_grad(parameters, weights)
-    assert energy.item() == pytest.approx(-math.cos(0.37), abs=3e-5)
-    assert gradient.item() == pytest.approx(math.sin(0.37), abs=1e-4)
     runner(parameters=parameters)
     runner.expectation().backward(weights)
     assert parameters.grad.item() == pytest.approx(math.sin(0.37), abs=1e-4)
 
 
-def test_forward_and_adjoint_buffers_survive_inference_mode(gpu):
+def test_forward_buffer_survives_inference_mode(gpu):
     circuit = dq.QubitCircuit(1)
     circuit.ry(0)
     circuit.observable(0, 'z')
     runner = gpu(circuit)
     parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
-    weights = torch.ones_like(parameters)
     with torch.inference_mode():
-        address = runner().data_ptr()
-        runner.value_and_grad(parameters, weights)
+        address = runner(parameters=parameters).data_ptr()
+        assert runner.expectation().item() == pytest.approx(math.cos(0.37), abs=3e-5)
     assert runner(parameters=parameters).data_ptr() == address
     runner.expectation().sum().backward()
     assert parameters.grad.item() == pytest.approx(-math.sin(0.37), abs=1e-4)
-
-
-def test_encoded_adjoint_accepts_inference_coefficients(gpu):
-    circuit = dq.QubitCircuit(1)
-    circuit.ry(0, inputs=0.2, encode=True)
-    circuit.ry(0)
-    circuit.observable(0, 'z')
-    circuit.observable(0, 'x')
-    runner = gpu(circuit)
-    with torch.inference_mode():
-        parameters = torch.tensor([0.37], device=runner.gpu_device)
-        coefficients = torch.tensor([0.8, -0.2], device=runner.gpu_device)
-        value, gradient = runner.value_and_grad(parameters, coefficients)
-        vjp = runner.adjoint_vjp(parameters, coefficients)
-
-    angle = 0.2 + 0.37
-    expected_gradient = -0.8 * math.sin(angle) - 0.2 * math.cos(angle)
-    assert value.item() == pytest.approx(0.8 * math.cos(angle) - 0.2 * math.sin(angle), abs=3e-5)
-    assert gradient.item() == pytest.approx(expected_gradient, abs=1e-4)
-    torch.testing.assert_close(vjp, gradient)
 
 
 def test_stale_backward_preserves_new_state(gpu):
@@ -687,9 +702,6 @@ def test_packed_weight_with_noncontiguous_encoder_data(gpu):
     torch.testing.assert_close(rows.grad, torch.stack([-expected.sin(), torch.zeros_like(expected)]))
     torch.testing.assert_close(angles.grad.cpu(), -expected.sin().sum().reshape(1))
     assert next(circuit.parameters()).grad is None
-    energy, grad = runner.value_and_grad(angles.detach(), torch.tensor([0.4]), constant=-0.2)
-    torch.testing.assert_close(energy.cpu(), 0.4 * expected[-1].cos() - 0.2)
-    torch.testing.assert_close(grad.cpu(), -0.4 * expected[-1:].sin())
 
 
 def test_encoder_data_shape_errors(gpu):
@@ -809,15 +821,74 @@ def test_stale_encoded_batch_backward_preserves_new_sample(gpu):
     assert runner.measure(8) == {'1': 8}
 
 
-def test_batch_state_modified_before_expectation(gpu):
+@pytest.mark.parametrize('cached', [False, True])
+def test_batch_state_modified_before_expectation(gpu, cached):
     circuit = dq.QubitCircuit(1)
     circuit.ry(0, encode=True)
     circuit.observable(0)
     runner = gpu(circuit)
     state = runner(data=torch.tensor([[0.3], [0.7]], requires_grad=True))
+    if cached:
+        runner.expectation()
     state.zero_()
     with pytest.raises(RuntimeError, match='modified|stale'):
-        runner.expectation().sum().backward()
+        runner.expectation()
+
+
+def test_cached_batch_expectation_on_another_stream(gpu, monkeypatch):
+    if not hasattr(torch.cuda, '_sleep'):
+        pytest.skip('requires torch.cuda._sleep to delay the producer stream')
+    circuit = dq.QubitCircuit(1)
+    circuit.ry(0, encode=True)
+    circuit.observable(0)
+    runner = gpu(circuit)
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    rows = torch.tensor([[0.37], [0.61]], requires_grad=True)
+    read = runner._read_expectations
+
+    def delayed_read():
+        value = read()
+        result = torch.zeros_like(value)
+        producer.synchronize()
+        torch.cuda._sleep(250_000_000)
+        return result.copy_(value)
+
+    monkeypatch.setattr(runner, '_read_expectations', delayed_read)
+    with torch.cuda.stream(producer):
+        runner(data=rows)
+        runner.expectation()
+    with torch.cuda.stream(reader):
+        result = runner.expectation()
+        torch.testing.assert_close(result.cpu(), rows.detach().cos())
+
+
+def test_cached_encoded_data_survives_another_stream_replacing_it(gpu):
+    if not hasattr(torch.cuda, '_sleep'):
+        pytest.skip('requires torch.cuda._sleep to delay the reader stream')
+    circuit = dq.QubitCircuit(1)
+    circuit.u3(0, encode=True)
+    runner = gpu(circuit)
+    producer, reader, replacement = (torch.cuda.Stream() for _ in range(3))
+
+    with torch.no_grad(), torch.cuda.stream(producer):
+        runner(data=torch.zeros(3, device='cuda'))
+        cached_address = runner._last_data.data_ptr()
+    producer.synchronize()
+    with torch.no_grad(), torch.cuda.stream(reader):
+        torch.cuda._sleep(900_000_000)
+        state = runner().clone()
+    with torch.no_grad(), torch.cuda.stream(replacement):
+        runner(data=torch.zeros(3, device='cuda'))
+    with torch.cuda.stream(producer):
+        allocations = []
+        for _ in range(120):
+            buffer = torch.empty(3, device='cuda')
+            allocations.append(buffer)
+            if buffer.data_ptr() == cached_address:
+                buffer.copy_(torch.tensor([torch.pi, 0.0, 0.0], device='cuda'))
+                break
+    reader.synchronize()
+    torch.testing.assert_close(state.cpu().flatten(), torch.tensor([1.0, 0.0], dtype=torch.complex64))
 
 
 def test_read_encoded_batch_on_another_stream(gpu, monkeypatch):

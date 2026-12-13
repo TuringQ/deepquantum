@@ -12,7 +12,28 @@ import numpy as np
 import torch
 
 from ..circuit import QubitCircuit
-from ..gate import Barrier, CombinedSingleGate, Move, PauliX, PauliY, PauliZ, Reset, WireCut
+from ..gate import (
+    Barrier,
+    CNOT,
+    CombinedSingleGate,
+    Fredkin,
+    Identity,
+    Move,
+    PauliX,
+    PauliY,
+    PauliZ,
+    PhaseShift,
+    Reset,
+    Rx,
+    Rxx,
+    Rxy,
+    Ry,
+    Ryy,
+    Rz,
+    Rzz,
+    Toffoli,
+    WireCut,
+)
 from ..layer import Observable
 from ..operation import Gate
 from ._encoding import EncodingPlan
@@ -27,12 +48,12 @@ GRAD_PAULI_GENERATOR = 1
 GRAD_PHASE = 2
 # Pauli labels match custatevecPauli_t: X=1, Y=2, Z=3.
 _PAULI = {
-    'Rx': (1,),
-    'Ry': (2,),
-    'Rz': (3,),
-    'Rxx': (1, 1),
-    'Ryy': (2, 2),
-    'Rzz': (3, 3),
+    Rx: (1,),
+    Ry: (2,),
+    Rz: (3,),
+    Rxx: (1, 1),
+    Ryy: (2, 2),
+    Rzz: (3, 3),
 }
 _OBSERVABLE_GATES = {
     PauliX: ('x', ((0, 1), (1, 0))),
@@ -66,7 +87,7 @@ class CompiledCircuitPlan:
 
 
 def _error(index: int, gate: Any, message: str) -> ValueError:
-    return ValueError(f'compile_gpu rejected gate #{index} ({type(gate).__name__}): {message}')
+    return ValueError(f'CompiledCircuit rejected gate #{index} ({type(gate).__name__}): {message}')
 
 
 def _static_matrix(gate: Any, index: int) -> torch.Tensor:
@@ -125,7 +146,7 @@ def _expand_gate(gate: Gate) -> Iterator[Gate]:
 
 
 def compile_pauli_observables(
-    nqubit: int, observables: list[Any] | tuple[Any, ...], *, use_gates: bool = False
+    nqubit: int, observables: list[Any] | tuple[Any, ...], *, require_circuit_register: bool = False
 ) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
     """Validate DQ Pauli observables and map wire-0-as-MSB to cuStateVec bits."""
     mapping = {'x': 1, 'y': 2, 'z': 3}
@@ -133,11 +154,17 @@ def compile_pauli_observables(
     bits: list[tuple[int, ...]] = []
     for index, observable in enumerate(observables):
         try:
-            if use_gates and isinstance(observable, Observable):
-                if observable.nqubit != nqubit or any(gate.nqubit != nqubit for gate in observable.gates):
+            if isinstance(observable, Observable):
+                if require_circuit_register and (
+                    observable.nqubit != nqubit or any(gate.nqubit != nqubit for gate in observable.gates)
+                ):
                     raise ValueError('observable qubit count must match the circuit')
-                if observable.den_mat or any(
-                    len(gate.wires) != 1 or gate.controls or gate.condition or gate.den_mat for gate in observable.gates
+                if (require_circuit_register and observable.den_mat) or any(
+                    len(gate.wires) != 1
+                    or gate.controls
+                    or gate.condition
+                    or (require_circuit_register and gate.den_mat)
+                    for gate in observable.gates
                 ):
                     raise ValueError('observable must contain single-wire Pauli gates')
                 wires = tuple(gate.wires[0] for gate in observable.gates)
@@ -173,18 +200,18 @@ def compile_pauli_observables(
 def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     """Snapshot a pure-state circuit and bind its supported trainable angles by tensor identity."""
     if circuit.den_mat or circuit.mps:
-        raise ValueError('compile_gpu supports pure statevectors only (den_mat=False, mps=False)')
+        raise ValueError('CompiledCircuit supports pure statevectors only (den_mat=False, mps=False)')
     encoding = EncodingPlan(circuit)
     initial = circuit.init_state.state.reshape(-1)
     if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
-        raise ValueError('compile_gpu initial state must be one pure complex statevector')
+        raise ValueError('CompiledCircuit initial state must be one pure complex statevector')
     if initial.requires_grad:
-        raise ValueError('compile_gpu initial state must be non-differentiable')
+        raise ValueError('CompiledCircuit initial state must be non-differentiable')
     if initial[0] == 1 and initial[1:].count_nonzero() == 0:
         initial_state = None
     else:
         if not torch.isfinite(initial).all() or initial.norm() == 0:
-            raise ValueError('compile_gpu initial state must be finite and nonzero')
+            raise ValueError('CompiledCircuit initial state must be finite and nonzero')
         initial_state = initial.detach().to(
             dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
         )
@@ -205,7 +232,8 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
 
     expanded = ((index, gate) for index, op in enumerate(circuit.operators) for gate in _expand_gate(op))
     for index, gate in expanded:
-        if type(gate) in (Barrier, WireCut):
+        gate_type = type(gate)
+        if gate_type in (Barrier, WireCut):
             continue
         if isinstance(gate, (Reset, Move)):
             raise _error(index, gate, 'nonunitary operations are unsupported')
@@ -227,9 +255,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
             raise _error(index, gate, 'targets and controls must be disjoint')
         target_bits = _custatevec_bits(circuit.nqubit, wires)
         control_bits = tuple(circuit.nqubit - wire - 1 for wire in gate_controls)
-        name = type(gate).__name__
-
-        if name == 'PhaseShift':
+        if gate_type is PhaseShift:
             theta = gate.theta
             if not isinstance(theta, torch.Tensor) or theta.numel() != 1 or len(wires) != 1:
                 raise _error(index, gate, 'phase shift requires one scalar tensor and one target')
@@ -253,18 +279,18 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
                 gradient_kinds.append(GRAD_NONE)
             continue
 
-        if name in _PAULI or name == 'Rxy':
+        if gate_type in _PAULI or gate_type is Rxy:
             theta = getattr(gate, 'theta', None)
             if not isinstance(theta, torch.Tensor) or theta.numel() != 1:
                 raise _error(index, gate, 'rotation angle must be one scalar tensor')
-            labels = _PAULI.get(name, (1, 1))
+            labels = _PAULI.get(gate_type, (1, 1))
             if len(wires) != len(labels):
-                raise _error(index, gate, f'{name} has an invalid target count')
+                raise _error(index, gate, f'{gate_type.__name__} has an invalid target count')
             scale = -1.0 if getattr(gate, 'inv_mode', False) else 1.0
             # DQ Rxy is an exchange rotation: Rxx(theta/2) Ryy(theta/2).
             # Both commuting rotations share the original scalar parameter.
-            groups = ((1, 1), (2, 2)) if name == 'Rxy' else (labels,)
-            if name == 'Rxy':
+            groups = ((1, 1), (2, 2)) if gate_type is Rxy else (labels,)
+            if gate_type is Rxy:
                 scale *= 0.5
             slot = encoding.scalar_slot(gate)
             for labels in groups:
@@ -287,7 +313,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
                 parameter_scales.append(scale)
             continue
 
-        if name == 'Identity':
+        if gate_type is Identity:
             continue
         dim = 1 << len(wires)
         dynamic = encoding.add_matrix(gate)
@@ -302,7 +328,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
         permutation, diagonal = (), ()
         opcode = OP_DYNAMIC_MATRIX if dynamic else OP_MATRIX
         if not dynamic:
-            control_count = {'CNOT': 1, 'Toffoli': 2, 'Fredkin': 1}.get(name, 0)
+            control_count = {CNOT: 1, Toffoli: 2, Fredkin: 1}.get(gate_type, 0)
             if len(wires) <= 3:
                 key = (control_count, matrix.shape, matrix.numpy().tobytes())
                 if key not in fixed_matrices:
@@ -329,7 +355,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
         generator_coeffs.append(0.0)
 
     observable_paulis, observable_bits = (
-        compile_pauli_observables(circuit.nqubit, tuple(circuit.observables), use_gates=True)
+        compile_pauli_observables(circuit.nqubit, tuple(circuit.observables), require_circuit_register=True)
         if circuit.observables
         else ((), ())
     )

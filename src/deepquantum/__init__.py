@@ -12,6 +12,7 @@ from . import (
     channel,
     circuit,
     communication,
+    custatevec,
     cutting,
     distributed,
     gate,
@@ -52,7 +53,6 @@ from .channel import (
 )
 from .circuit import DistributedQubitCircuit, QubitCircuit
 from .communication import cleanup_distributed, setup_distributed
-from .custatevec import QubitCircuitGPU, compile_gpu
 from .gate import (
     Barrier,
     CNOT,

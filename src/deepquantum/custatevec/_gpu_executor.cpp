@@ -330,13 +330,6 @@ class GPUCircuitExecutor {
     const c10::cuda::CUDAGuard guard(device_);
     bind_current_stream();
   }
-  torch::Tensor forward_expectation(const torch::Tensor& parameters) {
-    WorkspaceLease lease(*this);
-    run_forward(parameters);
-    if (obs_p_.empty()) throw std::runtime_error("adjoint requires one or more Pauli observables");
-    return expectation();
-  }
-
   torch::Tensor expectation() {
     WorkspaceLease lease(*this);
     ready();
@@ -391,14 +384,6 @@ class GPUCircuitExecutor {
     return output;
   }
 
-  torch::Tensor adjoint_vjp(const torch::Tensor& parameters, const torch::Tensor& grad_output) {
-    WorkspaceLease lease(*this);
-    validate_weights(grad_output);
-
-    run_forward(parameters);
-    return reverse_prepared(grad_output, generation_);
-  }
-
   torch::Tensor adjoint_vjp_prepared(const torch::Tensor& parameters, const torch::Tensor& grad_output,
                                      int64_t expected_generation) {
     WorkspaceLease lease(*this);
@@ -416,17 +401,6 @@ class GPUCircuitExecutor {
     std::vector<torch::Tensor> matrix_gradients;
     auto gradients = reverse_prepared(grad_output, expected_generation, &matrix_gradients);
     return py::make_tuple(gradients, matrix_gradients);
-  }
-
-  py::tuple value_and_grad(const torch::Tensor& parameters, const torch::Tensor& weights, double constant) {
-    WorkspaceLease lease(*this);
-    validate_weights(weights);
-
-    run_forward(parameters);
-    build_weighted_adjoint_state(weights);
-    auto energy = torch::real(torch::vdot(state_, adjoint_state_)) + constant;
-    auto gradient = reverse_from_current_adjoint(generation_);
-    return py::make_tuple(energy, gradient);
   }
 
   py::dict memory_report() const {
@@ -559,7 +533,11 @@ class GPUCircuitExecutor {
                                                                bit_ptrs.data(), lengths.data()),
                      "custatevecComputeExpectationsOnPauliBasis");
     custatevec_to_torch();
-    check_cuda(cudaDeviceSynchronize(), "synchronize Pauli expectation");
+    if (custatevec_uses_current_stream_) {
+      check_cuda(cudaStreamSynchronize(current_stream_), "synchronize Pauli expectation stream");
+    } else {
+      check_cuda(cudaDeviceSynchronize(), "synchronize Pauli expectation");
+    }
     return torch::from_blob(output.data(), {static_cast<int64_t>(output.size())},
                             torch::TensorOptions().dtype(torch::kFloat64))
         .clone()
@@ -568,6 +546,7 @@ class GPUCircuitExecutor {
   }
   std::vector<float> parameter_values(const torch::Tensor& parameters) {
     validate_parameters(parameters);
+    if (parameters.numel() == 0) return {};
 
     auto host = parameters.to(torch::kCPU).contiguous();
     const float* ptr = host.data_ptr<float>();
@@ -820,13 +799,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
       .def("restore_forward", &GPUCircuitExecutor::restore_forward)
       .def("execute", &GPUCircuitExecutor::execute)
       .def("wait_for_state", &GPUCircuitExecutor::wait_for_state)
-      .def("forward_expectation", &GPUCircuitExecutor::forward_expectation)
       .def("expectation", &GPUCircuitExecutor::expectation)
       .def("expectation_from_state", &GPUCircuitExecutor::expectation_from_state)
-      .def("adjoint_vjp", &GPUCircuitExecutor::adjoint_vjp)
       .def("adjoint_vjp_prepared", &GPUCircuitExecutor::adjoint_vjp_prepared)
       .def("adjoint_vjp_with_matrices", &GPUCircuitExecutor::adjoint_vjp_with_matrices)
-      .def("value_and_grad", &GPUCircuitExecutor::value_and_grad)
 
       .def("memory_report", &GPUCircuitExecutor::memory_report)
 
