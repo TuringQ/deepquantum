@@ -87,7 +87,7 @@ class CompiledCircuitPlan:
 
 
 def _error(index: int, gate: Any, message: str) -> ValueError:
-    return ValueError(f'CompiledCircuit rejected gate #{index} ({type(gate).__name__}): {message}')
+    return ValueError(f'CircuitExecutor rejected gate #{index} ({type(gate).__name__}): {message}')
 
 
 def _static_matrix(gate: Any, index: int) -> torch.Tensor:
@@ -191,7 +191,7 @@ def compile_pauli_observables(
             paulis.append(tuple(mapping[item.lower()] for item in basis))
             bits.append(tuple(nqubit - wire - 1 for wire in normalized_wires))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f'GPU runner rejected observable #{index}: Pauli strings only ({exc})') from exc
+            raise ValueError(f'CircuitExecutor rejected observable #{index}: Pauli strings only ({exc})') from exc
     if not paulis:
         raise ValueError('at least one Pauli observable is required')
     return tuple(paulis), tuple(bits)
@@ -200,18 +200,18 @@ def compile_pauli_observables(
 def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     """Snapshot a pure-state circuit and bind its supported trainable angles by tensor identity."""
     if circuit.den_mat or circuit.mps:
-        raise ValueError('CompiledCircuit supports pure statevectors only (den_mat=False, mps=False)')
+        raise ValueError('CircuitExecutor supports pure statevectors only (den_mat=False, mps=False)')
     encoding = EncodingPlan(circuit)
     initial = circuit.init_state.state.reshape(-1)
     if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
-        raise ValueError('CompiledCircuit initial state must be one pure complex statevector')
+        raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
     if initial.requires_grad:
-        raise ValueError('CompiledCircuit initial state must be non-differentiable')
+        raise ValueError('CircuitExecutor initial state must be non-differentiable')
     if initial[0] == 1 and initial[1:].count_nonzero() == 0:
         initial_state = None
     else:
         if not torch.isfinite(initial).all() or initial.norm() == 0:
-            raise ValueError('CompiledCircuit initial state must be finite and nonzero')
+            raise ValueError('CircuitExecutor initial state must be finite and nonzero')
         initial_state = initial.detach().to(
             dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
         )

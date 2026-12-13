@@ -15,7 +15,7 @@ from .compiler import compile_circuit, compile_pauli_observables
 from .loader import load_gpu_executor, resolve_backend
 
 
-class CompiledCircuit:
+class CircuitExecutor:
     """Compile and execute a pure-state circuit on one cuQuantum or ixquantum device.
 
     Gates, fixed values, the initial state and observables are captured at compile
@@ -27,15 +27,15 @@ class CompiledCircuit:
         self, circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
     ) -> None:
         if not isinstance(circuit, QubitCircuit):
-            raise TypeError('CompiledCircuit expects a QubitCircuit')
+            raise TypeError('CircuitExecutor expects a QubitCircuit')
         if not 1 <= circuit.nqubit <= 30:
             raise ValueError('nqubit must be in [1, 30]')
         selected = torch.device('cuda' if device is None else device)
         if selected.type != 'cuda':
-            raise ValueError('CompiledCircuit requires a CUDA-compatible device')
+            raise ValueError('CircuitExecutor requires a CUDA-compatible device')
         self.gpu_backend = resolve_backend(backend)
         if not torch.cuda.is_available():
-            raise RuntimeError(f'CompiledCircuit requires an available GPU for {self.gpu_backend}')
+            raise RuntimeError(f'CircuitExecutor requires an available GPU for {self.gpu_backend}')
         index = torch.cuda.current_device() if selected.index is None else selected.index
         if index >= torch.cuda.device_count():
             raise ValueError(f'CUDA device {index} is not visible')
@@ -181,10 +181,10 @@ class CompiledCircuit:
         self._executor.close()
 
     def memory_report(self) -> dict[str, int]:
-        """Report native buffers and the batch output currently held by the runner in bytes.
+        """Report native buffers and the batch output currently held by the executor in bytes.
 
         PyTorch's allocator statistics also account for statevectors held by callers
-        and retained autograd graphs after the runner releases them.
+        and retained autograd graphs after the executor releases them.
         """
         report = self._executor.memory_report()
         batch_bytes = self.state.nbytes if self.state is not None and self.state.ndim == 3 else 0
@@ -276,7 +276,7 @@ class _GPUAdjointExpectation(torch.autograd.Function):
     """Attach the native adjoint of an existing forward state to its PyTorch inputs."""
 
     @staticmethod
-    def forward(ctx: Any, runner: CompiledCircuit, *inputs: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, runner: CircuitExecutor, *inputs: torch.Tensor) -> torch.Tensor:
         ctx.runner = ref(runner)
         ctx.executor = runner._executor
         ctx.device = runner.gpu_device

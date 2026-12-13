@@ -42,7 +42,7 @@ def gpu(gpu_backend):
     runners = []
 
     def compile_circuit(circuit, *, device=default_device):
-        runner = dq.custatevec.CompiledCircuit(circuit, backend=gpu_backend, device=device)
+        runner = dq.custatevec.CircuitExecutor(circuit, backend=gpu_backend, device=device)
         runners.append(runner)
         return runner
 

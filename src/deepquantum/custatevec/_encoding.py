@@ -77,7 +77,7 @@ class EncodingPlan:
                     continue
                 names = _INPUTS.get(type(gate))
                 if names is None:
-                    raise ValueError(f'CompiledCircuit does not support data encoding for {type(gate).__name__}')
+                    raise ValueError(f'CircuitExecutor does not support data encoding for {type(gate).__name__}')
                 if isinstance(gate, HamiltonianGate):
                     self._data_error = 'HamiltonianGate expects [Hamiltonian, time] and cannot encode flat data'
                 # add(..., wires=...) and inverse() make shallow gate copies.
@@ -88,7 +88,7 @@ class EncodingPlan:
                     defaults.append(value)
                     offset += value.numel()
         if offset > self.ndata:
-            raise ValueError('CompiledCircuit encoder parameters exceed the declared data width')
+            raise ValueError('CircuitExecutor encoder parameters exceed the declared data width')
         # inverse(encode=True) can retain the width of a layer without
         # registering its flattened operators as encoders, matching DQ forward.
         if offset < self.ndata:
@@ -116,7 +116,7 @@ class EncodingPlan:
         if not tensor.requires_grad:
             return None
         if tensor.is_complex():
-            raise ValueError(f'CompiledCircuit requires real trainable parameters for {type(gate).__name__}.{name}')
+            raise ValueError(f'CircuitExecutor requires real trainable parameters for {type(gate).__name__}.{name}')
         key = id(tensor)
         if key not in self._parameter_ranges:
             # Ranges address the combined [data_row, packed_parameters] vector in bind().
@@ -139,7 +139,7 @@ class EncodingPlan:
             return False
         if isinstance(gate, HamiltonianGate):
             if gate.ham_tsr.requires_grad:
-                raise ValueError('CompiledCircuit does not support trainable Hamiltonian matrices')
+                raise ValueError('CircuitExecutor does not support trainable Hamiltonian matrices')
             sources['ham_tsr'] = None
         fields = {}
         for name, source in sources.items():

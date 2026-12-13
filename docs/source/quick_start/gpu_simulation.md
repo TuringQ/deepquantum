@@ -1,7 +1,8 @@
 # Single-GPU simulation
 
-Build a `QubitCircuit`, then call `dq.custatevec.CompiledCircuit()` to create a runner for one NVIDIA GPU with cuQuantum or one Iluvatar GPU with ixquantum.
-The runner supports statevector simulation, measurement sampling, and adjoint gradients for Pauli expectation values.
+`dq.custatevec.CircuitExecutor` maps a `QubitCircuit` to a reusable sequence of cuStateVec operations.
+It runs on a single NVIDIA GPU with cuQuantum or an Iluvatar GPU with ixquantum.
+The executor supports statevector simulation, measurement sampling, and adjoint gradients for Pauli expectation values.
 
 ## Installation
 
@@ -50,7 +51,7 @@ The extension compiles on first use and is cached for subsequent runs.
 
 ## Build and run a circuit
 
-Choose the backend and device when compiling the circuit. The examples use `backend='cuquantum'` for NVIDIA. Set `backend='ixquantum'` for Iluvatar.
+Choose the backend and device when creating the executor. The examples use `backend='cuquantum'` for NVIDIA. Set `backend='ixquantum'` for Iluvatar.
 This example checks that the three-qubit GHZ state has amplitude $1/\sqrt{2}$ on each of `000` and `111` and zero on every other bit string.
 
 ```python
@@ -62,17 +63,17 @@ circuit.h(0)
 circuit.cnot(0, 1)
 circuit.cnot(1, 2)
 
-runner = dq.custatevec.CompiledCircuit(circuit, backend='cuquantum', device='cuda:0')
-state = runner()
+executor = dq.custatevec.CircuitExecutor(circuit, backend='cuquantum', device='cuda:0')
+state = executor()
 expected = torch.zeros((8, 1), device=state.device, dtype=torch.complex64)
 expected[[0, 7], 0] = 2**(-0.5)
 torch.testing.assert_close(state, expected)
-runner.close()
+executor.close()
 ```
 
 The state is a `complex64` tensor, with qubit 0 as the most significant bit, matching `QubitCircuit`.
-Treat the returned state as read-only. The runner reuses its storage, so use `state.clone()` to keep or modify a copy.
-`runner.close()` releases the runner's GPU resources. Call `dq.custatevec.CompiledCircuit(circuit, ...)` to create another runner when needed.
+Treat the returned state as read-only. The executor reuses its storage, so use `state.clone()` to keep or modify a copy.
+`executor.close()` releases the executor's GPU resources. To run the circuit again after closing it, create a new executor.
 
 ## Train a circuit
 
@@ -87,41 +88,41 @@ circuit.ry(0, encode=True)
 circuit.ry(0)
 circuit.observable(0, 'z')
 
-runner = dq.custatevec.CompiledCircuit(circuit, backend='cuquantum', device='cuda:0')
+executor = dq.custatevec.CircuitExecutor(circuit, backend='cuquantum', device='cuda:0')
 optimizer = torch.optim.Adam(circuit.parameters(), lr=0.05)
 samples = torch.tensor([[0.2], [0.7], [-0.3]])
 for x in samples:
     optimizer.zero_grad()
-    runner(data=x)
-    loss = runner.expectation().sum()
+    executor(data=x)
+    loss = executor.expectation().sum()
     loss.backward()
     optimizer.step()
 
-runner.close()
+executor.close()
 ```
 
-Each forward reads the current input and circuit weights. `runner.expectation()` reads the resulting state. Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`. Finish all backward passes before the next forward.
-If you differentiate the same output again with a retained graph, the runner replays the single-sample forward or reuses the saved batch states.
+Each forward reads the current input and circuit weights. `executor.expectation()` reads the resulting state. Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`. Finish all backward passes before the next forward.
+If you differentiate the same output again with a retained graph, the executor replays the single-sample forward or reuses the saved batch states.
 
-Use `runner(data=samples[0])` to run one sample, or `runner(data=samples)` to run a batch with one sample per row.
-The runner evaluates each sample in turn and returns its final state.
-For a batch, `runner.expectation()` returns one row of Pauli expectation values per sample.
-`runner.memory_report()` includes the batch state currently held by the runner.
+Use `executor(data=samples[0])` to run one sample, or `executor(data=samples)` to run a batch with one sample per row.
+The executor evaluates each sample in turn and returns its final state.
+For a batch, `executor.expectation()` returns one row of Pauli expectation values per sample.
+`executor.memory_report()` includes the batch state currently held by the executor.
 Use PyTorch's allocator statistics to also track statevectors held by the caller or retained for backward.
 
-If you omit `data`, the runner uses the most recent sample, which is the last row if you passed a batch.
+If you omit `data`, the executor uses the most recent sample, which is the last row if you passed a batch.
 Before you pass any data, it uses the encoder values captured at compilation.
 Set `reupload=True` on the source circuit to cycle through each sample's features when the circuit needs more encoded angles than the sample provides.
 
 ## Best practices
 
-Build and edit the circuit with `QubitCircuit`, then compile it once with `dq.custatevec.CompiledCircuit()`.
-In variational training, reuse the runner across optimization steps. Each step can supply new input data to gates marked `encode=True` and update trainable parameters such as rotation angles or phases.
-Recompile after changing the gates, their wiring, the initial state, or the observables.
-Also recompile after replacing a bound parameter tensor or changing which parameters are trainable.
+Build and edit the circuit with `QubitCircuit`, then create a `dq.custatevec.CircuitExecutor`.
+In variational training, reuse the executor across optimization steps. Each step can supply new input data to gates marked `encode=True` and update trainable parameters such as rotation angles or phases.
+Create a new executor if you change the gates, their wiring, the initial state, or the observables.
+Do the same if you replace a bound parameter tensor or change which parameters are trainable.
 
 Use the original circuit for composition, `inverse()`, `get_unitary()`, `pattern()`, and checkpoints.
 
-The runner supports pure-state unitary circuits with a fixed initial state, including controlled gates, encoded rotations and layers, and exact Pauli expectations. After a forward, `runner.measure(shots=100)` samples bit strings from the final state. Pass `with_prob=True` to include their probabilities.
+The executor supports pure-state unitary circuits with a fixed initial state, including controlled gates, encoded rotations and layers, and exact Pauli expectations. After a forward, `executor.measure(shots=100)` samples bit strings from the final state. Pass `with_prob=True` to include their probabilities.
 
-Density matrices, MPS, noise, mid-circuit measurement, conditional operations, and gradients through the returned statevector are outside the runner's scope.
+Density matrices, MPS, noise, mid-circuit measurement, conditional operations, and gradients through the returned statevector are outside the executor's scope.

@@ -100,7 +100,7 @@ def test_corex_optional(monkeypatch):
     state = circuit().reshape(-1)
     torch.testing.assert_close(state.abs().square(), torch.tensor([0.5, 0.0, 0.0, 0.5]))
     with pytest.raises(RuntimeError, match='available GPU|NVIDIA CUDA'):
-        dq.custatevec.CompiledCircuit(circuit)
+        dq.custatevec.CircuitExecutor(circuit)
     with pytest.raises(RuntimeError, match='CoreX'):
         load_ixquantum_executor()
 
