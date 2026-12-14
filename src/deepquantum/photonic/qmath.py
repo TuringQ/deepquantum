@@ -1684,30 +1684,76 @@ def photon_number_moments_bosonic(
     ).to(out_dtype)
 
 
-def _moment_factor(base: torch.Tensor, k: int, falling: bool) -> torch.Tensor:
-    """Return ``base ** k``, or the falling factorial ``base (base - 1) ... (base - k + 1)``."""
-    if not falling:
-        return base**k
-    factor = torch.ones_like(base)
-    for m in range(k):
-        factor = factor * (base - m)
-    return factor
+class _ReverseGradMask(torch.autograd.Function):
+    """Identity whose reverse-mode gradient is zero where ``mask`` is set; forward-mode tangents pass through."""
+
+    @staticmethod
+    def forward(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+        ctx.save_for_backward(inputs[1])
+
+    @staticmethod
+    def jvp(ctx: Any, dx: torch.Tensor, _dmask: Any) -> torch.Tensor:
+        return dx
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (mask,) = ctx.saved_tensors
+        return grad.masked_fill(mask, 0), None
 
 
-def _fock_moment_factor(prob: torch.Tensor, base: torch.Tensor, k: int, *, falling: bool, limit: float) -> torch.Tensor:
-    """Get the moment factor of each Fock level, skipping only out-of-range factors of zero probabilities.
+def _fock_level_terms(
+    prob: torch.Tensor, base: torch.Tensor, k: int, *, falling: bool, limit: float, max_base: float
+) -> torch.Tensor:
+    """Return ``prob * base**k``, or ``prob`` times the falling factorial of ``base``, for every Fock level.
 
-    A factor whose magnitude exceeds ``limit`` (the largest value of the probability dtype) cannot
-    be represented in the gradient of that probability, and a zero probability would turn it into
-    ``0 * inf = nan``. Only those entries have their base set to zero before the power is taken, so
-    neither the forward nor the backward pass touches the overflow. All other entries, including
-    zero probabilities with representable factors, keep their values and gradients.
+    The factor is applied to ``prob`` in chunks, each representable in the dtype of ``prob`` given
+    ``|base| <= max_base``, so for ``|base| >= 1`` every intermediate is bounded by the final term and only
+    overflows if the term does. Falling factorials drop the levels ``base < k`` first, whose factor is
+    zero. Forward-mode tangents of ``prob`` go through the same products, so a zero probability keeps a
+    finite directional derivative whenever it is representable.
+
+    In reverse mode, the derivative with respect to a probability is the factor itself. Where it exceeds
+    ``limit`` (the largest value of the output dtype), it cannot be represented and would meet zero
+    derivatives of zero probabilities as ``0 * inf = nan``; for zero probabilities only, that gradient is
+    dropped. All other entries keep their gradients.
     """
-    with torch.no_grad():
-        skip = (prob == 0) & ~(_moment_factor(base, k, falling).abs() <= limit)
-    if bool(skip.any()):
-        base = torch.where(skip, torch.zeros_like(base), base)
-    return _moment_factor(base, k, falling)
+    enough = base >= k if falling else None
+    skip = None
+    # No factor exceeds max_base**k, so the guard is only needed when that bound is out of range.
+    if max_base > 1 and k * math.log(max_base) > math.log(limit):
+        with torch.no_grad():
+            if falling:
+                log_factor = torch.where(
+                    enough, torch.lgamma(base + 1) - torch.lgamma((base - k + 1).clamp_min(1)), -math.inf
+                )
+            else:
+                log_factor = k * base.abs().log()
+            skip = (prob == 0) & (log_factor > math.log(limit))
+    # Each chunk of ``step`` factors has magnitude at most ``max_base**step``, which fits the dtype. Chunks are
+    # built on ``base`` alone and applied to ``prob`` one at a time; usually a single chunk suffices.
+    log_max = math.log(torch.finfo(prob.dtype).max)
+    step = k if max_base <= 1 else max(1, min(k, int(log_max / math.log(max_base))))
+    if falling:
+        # Levels n < k have a zero factor. Every chunk is zero there, computed from the base k instead of n so
+        # that no chunk overflows, and the backward of these levels never multiplies an overflow by zero.
+        safe_base = torch.where(enough, base, torch.full_like(base, float(k)))
+        terms = prob
+        for start in range(0, k, step):
+            chunk = safe_base - start
+            for m in range(start + 1, min(start + step, k)):
+                chunk = chunk * (safe_base - m)
+            terms = terms * torch.where(enough, chunk, torch.zeros_like(chunk))
+    else:
+        terms = prob
+        for start in range(0, k, step):
+            terms = terms * base ** min(step, k - start)
+    if skip is not None and bool(skip.any()):
+        terms = _ReverseGradMask.apply(terms, skip)
+    return terms
 
 
 def photon_number_moments_fock(
@@ -1842,8 +1888,11 @@ def photon_number_moments_fock(
                     base = (num_acc[None, :] - means_acc[:, wire : wire + 1]).reshape(shape)
                 else:
                     base = num_acc.reshape(shape)
-                factor = _fock_moment_factor(p_act, base, row[wire], falling=normal_ordered, limit=limit)
-                p_act = (p_act * factor).sum(dim=-1)
+                # |n - mean| <= cutoff - 1 for physical probabilities, as for raw and factorial moments.
+                terms = _fock_level_terms(
+                    p_act, base, row[wire], falling=normal_ordered, limit=limit, max_base=cutoff - 1
+                )
+                p_act = terms.sum(dim=-1)
             cols.append(p_act)
         return torch.stack(cols, dim=-1)
 

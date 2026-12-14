@@ -1,5 +1,6 @@
 """2nd-order and higher-order multi-mode photon-number correlation moments across photonic backends."""
 
+import functools
 import math
 
 import pytest
@@ -606,6 +607,53 @@ def test_fock_high_order_overflow_on_zero_probability():
         loss = loss + val.sum()
     loss.backward()
     assert ket.grad is not None and torch.isfinite(ket.grad).all()
+
+
+def _rare_level_moment(t, k, **options):
+    # p[35] = 1e-10 t is zero at t = 0, and the moment is linear in t with slope 1e-10 * 35**k.
+    p = t.new_zeros(36)
+    p[35] = 1e-10 * t
+    p[0] = 1 - p[35]
+    cir = dq.QumodeCircuit(1, 'vac', cutoff=36, basis=False, den_mat=True).to(t.device)
+    cir(state=p.diag().to(torch.complex64)[None])
+    return cir.photon_number_moments(powers=[(k,)], normalize=False, **options).sum()
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_fock_directional_derivative_through_zero_probability(device):
+    # 35**26 * 1e-10 fits float32 although 35**26 does not: the value and the tangent of the zero probability
+    # at t = 0 must not overflow or be dropped by the overflow guard.
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is not available')
+    one = torch.tensor(1.0, device=device)
+    slope = torch.tensor(1e-10 * 35.0**26, device=device)
+    for options in ({}, {'centered': True}):
+        torch.testing.assert_close(_rare_level_moment(one, 26, **options), slope, rtol=1e-5, atol=0)
+        zero = torch.zeros_like(one)
+        _, tangent = torch.func.jvp(functools.partial(_rare_level_moment, k=26, **options), (zero,), (one,))
+        torch.testing.assert_close(tangent, slope, rtol=1e-5, atol=0)
+    # Every level of the 36th factorial moment is below 36, so it vanishes before any product overflows.
+    assert _rare_level_moment(one, 36, normal_ordered=True).item() == 0
+
+
+def test_fock_level_terms_with_float32_accumulation():
+    # MPS accumulates in float32: the factor 35**26 overflows there, so it must be applied in chunks.
+    from deepquantum.photonic.qmath import _fock_level_terms
+
+    num = torch.arange(36, dtype=torch.float32)
+    limit = torch.finfo(torch.float32).max
+
+    def total(t, k, falling=False):
+        p = t.new_zeros(36)
+        p[35] = 1e-10 * t
+        p[0] = 1 - p[35]
+        return _fock_level_terms(p, num, k, falling=falling, limit=limit, max_base=35).sum()
+
+    one, slope = torch.tensor(1.0), torch.tensor(1e-10 * 35.0**26)
+    torch.testing.assert_close(total(one, 26), slope, rtol=1e-5, atol=0)
+    _, tangent = torch.func.jvp(lambda t: total(t, 26), (torch.tensor(0.0),), (one,))
+    torch.testing.assert_close(tangent, slope, rtol=1e-5, atol=0)
+    assert total(one, 36, falling=True).item() == 0
 
 
 def _bosonic_cancelling_state(t):
