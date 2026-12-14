@@ -979,15 +979,27 @@ class FermionToBosonMapper:
         return self.h_fock
 
     def fci_energy(self) -> float:
-        """Return the full-system FCI ground-state energy in Hartree, computed by PySCF on demand.
+        """Return a full-system FCI energy in Hartree with the requested total spin, computed by PySCF on demand.
 
         The FCI runs over all electrons and spatial orbitals of the molecule in the SCF orbital
-        basis. It returns the lowest energy with total spin ``S = (multiplicity - 1) / 2``. The
-        unconstrained solver is tried first; if it does not converge or ends in a state of
-        another total spin (e.g. a nearby state in a stretched bond, or the triplet ground state
-        of O2 when ``multiplicity=1``), the FCI is solved again constrained to ``S`` with PySCF's
-        ``fci.addons.fix_spin_``. It ignores ``frozen_orbitals`` and ``active_orbitals``, and the
-        result is cached.
+        basis, for total spin ``S = (multiplicity - 1) / 2``. The unconstrained solver is tried
+        first; if it does not converge or ends in a state of another total spin (e.g. a nearby
+        state in a stretched bond, or the triplet ground state of O2 when ``multiplicity=1``), the
+        FCI is solved again constrained to ``S`` with PySCF's ``fci.addons.fix_spin_``. An energy is
+        returned only when the solver has converged and ``<S^2>`` matches ``S``. It ignores
+        ``frozen_orbitals`` and ``active_orbitals``, and the result is cached.
+
+        Even then the energy is not guaranteed to be the lowest one with total spin ``S``. The
+        PySCF Davidson solver follows a single root from its initial guess and can converge to an
+        excited state of the same spin, e.g. F2 at 1.8 Angstrom in ``sto-3g`` with
+        ``multiplicity=3`` gives an energy 0.021 Hartree above the lowest triplet. Where the lowest
+        state matters, check the result independently, e.g. by exact diagonalization for a small
+        system.
+
+        With 64 or more spatial orbitals (e.g. H2 in ``def2-qzvpd`` with 66), PySCF may not support
+        the FCI: its determinant-string helpers use 64-bit integers, so ``spin_square`` and
+        ``fix_spin_`` raise ``NotImplementedError`` and the spin check cannot run, even when the
+        unconstrained solver has converged.
 
         Only the SCF orbitals are needed, so it can be called on its own: it runs the SCF if
         needed (shared with :meth:`construct_h_fermion`), never builds ``h_matrix`` and is not
@@ -1005,6 +1017,8 @@ class FermionToBosonMapper:
         Raises:
             RuntimeError: If the FCI solver does not converge or does not reach the requested
                 total spin, also with the spin constraint. Nothing is cached in that case.
+            NotImplementedError: From PySCF, if the molecule has 64 or more spatial orbitals (see
+                above). Nothing is cached in that case.
 
         Warns:
             RuntimeWarning: Before solving, if the estimated solver memory exceeds
@@ -1018,10 +1032,10 @@ class FermionToBosonMapper:
             _warn_fci_memory(mo_coeff.shape[1], mol.nelec, fci.direct_spin1.FCISolver.max_space)
             spin = (self.multiplicity - 1) / 2
             target_ss = spin * (spin + 1)
-            # The unconstrained solver finds the lowest state with the spin projection set by
-            # ``multiplicity``. If that state also has the requested total spin, it is the lowest
-            # state of that spin. Otherwise solve again with a penalty on other spins, which is
-            # about twice as slow per iteration, so it is only used when needed.
+            # The unconstrained solver converges to a state with the spin projection set by
+            # ``multiplicity``, usually but not always the lowest one (see the docstring). Accept it
+            # if it also has the requested total spin. Otherwise solve again with a penalty on other
+            # spins, which is about twice as slow per iteration, so it is only used when needed.
             for constrained in (False, True):
                 solver = fci.FCI(mol, mo_coeff)
                 if constrained:
