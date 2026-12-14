@@ -2990,8 +2990,18 @@ class QumodeCircuit(Operation):
           components, high-order central moments of bright states whose components have similar
           mean photon numbers cancel terms of order :math:`\bar n^k` and lose relative accuracy of
           roughly :math:`\epsilon\,\bar n^k` divided by the moment, where :math:`\epsilon` is the
-          float64 machine epsilon.
+          machine epsilon of the accumulation dtype: float64, except on MPS, which accumulates in
+          float32. On MPS the 8th central moment of an equal mixture of :math:`|{+10}\rangle` and
+          :math:`|{-10}\rangle` (Poissonian, about :math:`1.1\times10^{10}`) already has a relative
+          error of order one.
         - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
+          The derivative of a moment with respect to a level probability is that level's factor,
+          e.g. :math:`35^{26}\approx1.4\times10^{40}` for :math:`\langle\hat n^{26}\rangle` at level 35,
+          which exceeds float32. Forward values and forward-mode directional derivatives are not
+          limited by it and only overflow when they are not representable themselves (e.g. the
+          derivative :math:`10^{-10}\cdot35^{26}` when that probability is :math:`10^{-10}t`). In
+          reverse mode, an out-of-range factor of a zero probability is dropped (its gradient is
+          ``0``) instead of producing ``inf`` or ``nan``.
 
         Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
         the selected ``wires`` in output order):
@@ -3056,10 +3066,15 @@ class QumodeCircuit(Operation):
                 be positive for every batch entry. With ``normalize=False``, raw unnormalized
                 moments add over mutually exclusive post-selected branches. Unnormalized centered
                 moments of order :math:`\ge 2` have a conical singularity at zero state weight:
-                forward evaluation returns ``0``, forward-mode JVP yields the directional right
-                derivative, and reverse-mode gradients are ``nan`` on zero-weight entries (use
-                ``centered=False`` or ``normal_ordered=True`` for reverse-mode differentiation
-                through zero-weight branches). Default: ``True``
+                forward evaluation returns ``0`` and forward-mode JVP yields the directional right
+                derivative. In general the right derivative depends on the direction in which the
+                state leaves zero, so no linear gradient holds for every perturbation, and
+                reverse-mode gradients are ``nan`` on zero-weight entries (use ``centered=False`` or
+                ``normal_ordered=True`` for reverse-mode differentiation through zero-weight
+                branches). A single Gaussian component (one ``bosonic`` component or one
+                ``bargmann`` Gaussian term) is the exception: its weighted central moments are the
+                weight times those of the component, linear in the weight, so reverse mode is
+                defined there as well. Default: ``True``
 
         Returns:
             ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,

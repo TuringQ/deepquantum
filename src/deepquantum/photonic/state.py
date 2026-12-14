@@ -869,8 +869,12 @@ class BargmannState(nn.Module):
         ``normalize=False`` keeps every moment scaled by :math:`w`: raw and normally ordered
         moments add linearly over mutually exclusive branches, and an all-zero row ``(0, ..., 0)``
         returns :math:`w`. Unnormalized centered moments of order :math:`\ge 2` vanish at
-        :math:`w = 0`, where forward-mode JVP yields the directional right derivative and
-        reverse-mode gradients are ``nan`` on zero-weight entries.
+        :math:`w = 0`, where forward-mode JVP yields the directional right derivative. In general
+        that derivative depends on the direction in which the branch leaves zero weight, so no
+        linear gradient holds for every perturbation of the state, and reverse-mode gradients are
+        ``nan`` on zero-weight entries. A single Gaussian term is the exception: its weighted
+        central moments are :math:`w` times those of the term, linear in :math:`w`, so reverse mode
+        is defined there as well.
 
         Args:
             wires: Distinct local modes in output order. Default: ``None`` (all modes)
