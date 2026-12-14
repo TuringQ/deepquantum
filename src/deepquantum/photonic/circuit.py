@@ -4127,12 +4127,15 @@ class QumodeCircuit(Operation):
         phase_angle = mzi_info[0]['phase_angle']
         assert len(phase_angle) == len(wires), 'Please check wires'
 
-        # The angles are internal values, so give them the precision and device of the existing circuit tensors
-        # (the initial state and earlier gates). A complex128 unitary then neither mixes dtypes with a float32
-        # circuit nor loses precision in a float64 one. Without such tensors, e.g. a Fock basis state and no
-        # gates, there is nothing to match and the angles keep the precision of the decomposition.
+        # Match the initial state first, then the optical gates for an integral Fock basis state.
+        # Hardware model parameters may use a different precision and device.
         reference = next(
-            (t for t in itertools.chain(self.parameters(), self.buffers()) if t.is_floating_point() or t.is_complex()),
+            (
+                t
+                for module in (self.init_state, self.operators)
+                for t in itertools.chain(module.parameters(), module.buffers())
+                if t.is_floating_point() or t.is_complex()
+            ),
             None,
         )
 

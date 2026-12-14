@@ -48,15 +48,17 @@ class Clements(QumodeCircuit):
         Args:
             angle_dict: Mapping from ``(mode, column)`` to an angle, where column ``k`` is the ``k``-th phase
                 shifter on that mode. Angles can be numbers or tensors of shape ``()`` or ``(batch,)``.
-            dtype: The dtype of the returned data. Every angle is converted with
-                ``torch.as_tensor(angle, dtype=dtype)``, which keeps the device of tensor angles.
-                Default: ``torch.float``
+            dtype: The dtype of the returned data. Tensor angles keep their device even when
+                the default device differs. Default: ``torch.float``
 
         Returns:
             A tensor of shape ``(nmode**2,)`` for scalar angles or ``(batch, nmode**2)`` for angles of shape
             ``(batch,)``, ordered like the encoded gates of the circuit with ``(theta, phi)`` for each MZI.
         """
-        angles = {key: torch.as_tensor(angle, dtype=dtype) for key, angle in angle_dict.items()}
+        angles = {
+            key: angle.to(dtype=dtype) if isinstance(angle, torch.Tensor) else torch.as_tensor(angle, dtype=dtype)
+            for key, angle in angle_dict.items()
+        }
         columns = [0] * self.nmode
         data = []
         for kind, wire in self._layout():

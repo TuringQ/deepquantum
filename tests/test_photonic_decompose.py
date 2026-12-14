@@ -381,6 +381,21 @@ def test_clements_with_complex128_unitary_in_default_circuit(backend, kwargs, in
     _assert_same_output(cir(), ref())
 
 
+@pytest.mark.parametrize('backend', ['gaussian', 'fock'])
+def test_clements_ignores_hardware_parameter_dtype(backend):
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend, cutoff=2)
+    model = dq.photonic.HardwareModel()
+    model.input(0).loss(t=torch.tensor(0.9, dtype=torch.double), requires_grad=True)
+    cir.set_hardware_model(model)
+    if backend == 'fock':
+        # The basis state is integral, so follow the existing optical gate.
+        cir.ps(0, 0.2)
+    cir.clements(torch.eye(2, dtype=torch.double))
+    assert {angle.dtype for angle in cir.operators.buffers()} == {torch.float32}
+    if backend == 'gaussian':
+        assert cir()[0].dtype == torch.float32
+
+
 def test_gbs_with_complex128_unitary_matches_any():
     u = torch.tensor(unitary_group.rvs(3, random_state=8), dtype=torch.cdouble)
     gbs = dq.GaussianBosonSampling(3, [0.1, 0.2, 0.3], u)
@@ -484,16 +499,17 @@ def test_singular_gradient_warning(method):
 
 
 def _coupler(t):
-    c, s = t.cos(), 1j * t.sin()
+    zero = torch.zeros_like(t)
+    c, s = torch.complex(t.cos(), zero), torch.complex(zero, t.sin())
     return torch.stack([c, s, s, c]).reshape(2, 2)
 
 
 @pytest.mark.parametrize('method', _METHODS)
-@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize(('device', 'dtype'), _DEVICE_DTYPES)
 @pytest.mark.parametrize('t0', [1e-20, 1e-30])
-def test_weak_coupling_gradient_is_finite(method, dtype, t0):
+def test_weak_coupling_gradient_is_finite(method, device, dtype, t0):
     # Both entries of the eliminated pair are nonzero, but |a * conj(b)|**2 underflows in single precision.
-    t = torch.tensor(t0, dtype=dtype, requires_grad=True)
+    t = torch.tensor(t0, dtype=dtype, device=device, requires_grad=True)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')  # |b| is below the tolerance of the singular-gradient warning
         info = dq.UnitaryDecomposer(_coupler(t), method).decomp()[0]
@@ -502,9 +518,40 @@ def test_weak_coupling_gradient_is_finite(method, dtype, t0):
     assert all(torch.isfinite(grad) for grad in grads)
     if method == 'cssr':
         # phi stays at 3 * pi / 2 near t0 and theta = pi - 2 * t for t > 0.
-        torch.testing.assert_close(phi.detach(), torch.tensor(1.5 * np.pi, dtype=dtype))
+        torch.testing.assert_close(phi.detach(), torch.tensor(1.5 * np.pi, dtype=dtype, device=device))
         assert grads[0].item() == 0
         assert grads[1].item() == -2
+
+
+@pytest.mark.parametrize('method', _METHODS)
+@pytest.mark.parametrize(('device', 'dtype'), _DEVICE_DTYPES)
+def test_theta_gradient_for_two_small_entries(method, device, dtype):
+    # The first elimination sees (-sin(e) sin(t), sin(e) cos(t)), so theta = 2t
+    # even when squaring both entries would underflow. Include a regular pair in the batch.
+    eps = [1e-20, 1e-30] if dtype == torch.float32 else [1e-160, 1e-200]
+    e = torch.tensor([*eps, 0.3], dtype=dtype, device=device)
+    a, b = e.cos(), e.sin()
+
+    def first_theta(t):
+        s, c = t.sin(), t.cos()
+        u = torch.stack([a * c, -a * s, -b, s, c, torch.zeros_like(t), b * c, -b * s, a], -1).reshape(-1, 3, 3)
+        if method.startswith('r'):
+            # Reck starts at the last column and transposes the input for left ordering.
+            u = u[..., [2, 0, 1]]
+            if method.endswith('l'):
+                u = u.mT
+        info = dq.UnitaryDecomposer(u, method).decomp()[0]
+        # Left-ordered Clements moves the first elimination past the diagonal layer.
+        index = -1 if method.startswith('c') and method.endswith('l') else 0
+        return info['MZI_list'][index][3]
+
+    t = torch.full_like(e, 0.4, requires_grad=True)
+    with pytest.warns(UserWarning, match='zero entry during the decomposition'):
+        theta = first_theta(t)
+        _, tangent = torch.func.jvp(first_theta, (t.detach(),), (torch.ones_like(t),))
+    torch.testing.assert_close(theta, 2 * t)
+    torch.testing.assert_close(torch.autograd.grad(theta.sum(), t)[0], torch.full_like(t, 2))
+    torch.testing.assert_close(tangent, torch.full_like(t, 2))
 
 
 # NumPy fast path for single CPU tensors and the PyTorch path for anything differentiable
@@ -719,3 +766,9 @@ def test_decomposed_angles_stay_on_input_device(method, kind):
     tensors += [info['phase_angle'], info['phase_angle_ori'], *(item for items in dic_mzi.values() for item in items)]
     tensors += [] if dic_pos is None else list(dic_pos.values())
     assert {tensor.device for tensor in tensors} == {u.device}
+    if dic_pos is not None:
+        cir = dq.Clements(3, [1, 0, 0], phi_first=method == 'cssr')
+        expected = cir.dict2data(dic_pos)
+        with torch.device('meta'):
+            data = cir.dict2data(dic_pos)
+        torch.testing.assert_close(data, expected)

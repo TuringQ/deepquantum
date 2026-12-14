@@ -154,15 +154,17 @@ def _plain_values(tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
     return tensor.detach(), vmapped
 
 
-def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+def _track_singular_pair(
+    singular: torch.Tensor | None, abs_a: torch.Tensor, abs_b: torch.Tensor
+) -> torch.Tensor | None:
     """Accumulate which batch entries eliminate a pair ``(a, b)`` with a (near-)zero entry.
 
     The MZI angles of such a pair sit at the origin of polar coordinates: the forward values are valid,
     but the angles only have direction-dependent derivatives, so reverse-mode gradients are not defined.
     """
     with torch.no_grad():
-        tol = 100 * torch.finfo(a.real.dtype).eps
-        hit = torch.minimum(a.abs(), b.abs()) <= tol
+        tol = 100 * torch.finfo(abs_a.dtype).eps
+        hit = torch.minimum(abs_a, abs_b) <= tol
     return hit if singular is None else singular | hit
 
 
@@ -248,6 +250,18 @@ class _NumpyWork:
         return np.array(phases, dtype=np.float64)
 
 
+def _magnitude_and_sign(z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return magnitude and unit phase without squaring tiny MPS components."""
+    if z.device.type != 'mps':
+        return z.abs(), torch.sgn(z)
+    # On MPS both abs and sgn can lose a nonzero complex input when x**2 + y**2
+    # underflows. Divide the real components separately: complex division also squares the divisor.
+    scale = torch.maximum(z.real.abs(), z.imag.abs()).detach()
+    scale = torch.where(scale == 0, 1.0, scale)
+    scaled = torch.complex(z.real / scale, z.imag / scale)
+    return scaled.abs() * scale, torch.sgn(scaled)
+
+
 class _TorchWork:
     """Batch of tensor matrices eliminated by replacing two rows or columns per step.
 
@@ -284,12 +298,18 @@ class _TorchWork:
         The phase is taken from the unit-modulus ``sgn(a) * conj(sgn(b))``: the backward of ``angle(z)`` divides
         by ``|z|**2``, which overflows in single precision for a small ``z = a * conj(b)`` and gives ``nan``.
         """
+        abs_a, sgn_a = _magnitude_and_sign(a)
+        abs_b, sgn_b = _magnitude_and_sign(b)
         if self.track:
-            self.singular = _track_singular_pair(self.singular, a, b)
-        sgn_a = torch.sgn(a)
-        q = torch.where(b == 0, sgn_a, sgn_a * torch.sgn(b).conj())  # phase of a / b without dividing
+            self.singular = _track_singular_pair(self.singular, abs_a, abs_b)
+        q = torch.where(b == 0, sgn_a, sgn_a * sgn_b.conj())  # phase of a / b without dividing
         phase = torch.angle(-q if negate_ratio else q)
-        return (-phase if negate_phase else phase), 2 * torch.atan2(a.abs(), b.abs())
+        # atan2 is invariant under common positive scaling. Normalize the pair so its
+        # squared norm cannot underflow in backward, keeping atan2(0, 0) unchanged.
+        scale = torch.maximum(abs_a, abs_b).detach()
+        scale = torch.where(scale == 0, 1.0, scale)
+        theta = 2 * torch.atan2(abs_a / scale, abs_b / scale)
+        return (-phase if negate_phase else phase), theta
 
     def rotate(
         self,
