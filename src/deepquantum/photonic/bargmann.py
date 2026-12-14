@@ -19,13 +19,13 @@ import deepquantum.photonic as dqp
 
 from .qmath import (
     _combine_factorial_moments,
-    _component_moments_about_reference,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _single_gaussian_moments,
     _single_gaussian_normalized_2nd,
     _wick_moments,
     _zero_weight_centered_second,
+    _zero_weight_component_covariance,
     fock_combinations,
     quadrature_to_ladder,
 )
@@ -859,8 +859,7 @@ def _photon_number_moments(
                 diff = first_c - mean_norm[:, None, :]
                 second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
                 if not normalize and bool((weight_real == 0).any()):
-                    raw_a, first_a = _component_moments_about_reference(cov_c, first_c, coeff)
-                    second = _zero_weight_centered_second(second, weight_real, raw_a, first_a)
+                    second = _zero_weight_component_covariance(second, weight_real, cov_c, first_c, coeff)
             else:
                 raw_c = g2_c + first_c.diag_embed()
                 second = (raw_c * coeff[..., None, None]).sum(1).real
@@ -902,7 +901,7 @@ def _photon_number_moments(
             first = first / weight_real[:, None]
         return second, first
 
-    if not generating.naux and generating.nlin == 1 and not normal_ordered:
+    if not generating.naux and generating.nlin == 1:
         if not bool(torch.isfinite(weight_real).all()):
             raise ValueError('Moments require a finite state weight')
         if normalize and bool((weight_real <= 0).any()):
@@ -913,6 +912,7 @@ def _photon_number_moments(
             weight_real,
             powers,
             centered=centered,
+            normal_ordered=normal_ordered,
             normalize=normalize,
             out_dtype=out_dtype,
         )

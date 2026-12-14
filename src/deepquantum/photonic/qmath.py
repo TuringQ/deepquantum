@@ -769,7 +769,9 @@ def _first_order_indices(powers: list[tuple[int, ...]]) -> list[int] | None:
     return None
 
 
-def _wick_moments(cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int, ...]]) -> torch.Tensor:
+def _wick_moments(
+    cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int, ...]], *, weight: torch.Tensor | None = None
+) -> torch.Tensor:
     """Evaluate raw Gaussian moments by removing a single factor or a Wick pair from each product."""
 
     def lower(order: tuple[int, ...], wire: int) -> tuple[int, ...]:
@@ -790,7 +792,9 @@ def _wick_moments(cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int,
         pending.append(rest)
         pending.extend(other for _, _, other in pairs)
 
-    moments = {zero: mean.new_ones(mean.shape[:-1])}
+    # Wick recursion is linear in the lower moments. Seed it with the weight so a large
+    # unweighted product never has to be formed before multiplying by a tiny or zero weight.
+    moments = {zero: mean.new_ones(mean.shape[:-1]) if weight is None else weight.to(mean.dtype)}
     for order in sorted(dependencies, key=sum):
         i, rest, pairs = dependencies[order]
         value = mean[..., i] * moments[rest]
@@ -1093,11 +1097,6 @@ def _zero_weight_centered_second(
     weight :math:`W`. A physical state has :math:`\rho = 0` at zero weight, so :math:`R`, :math:`F` and
     :math:`W` all vanish there and the centered moment :math:`R - F F^T / W` has the right derivative
     :math:`dR - dF\,dF^T / dW` along a direction with :math:`dW > 0`.
-
-    The derivative is unchanged when :math:`R` and :math:`F` are taken about a fixed reference :math:`a`,
-    i.e. of :math:`\hat n - a`. Callers with component moments pass them about a reference near the
-    component means (see :func:`_component_moments_about_reference`), so that bright states do not subtract
-    two numbers of order :math:`\bar n^2` and lose the variance.
     """
     zero_mask = weight == 0
     if not bool(zero_mask.any()):
@@ -1111,21 +1110,29 @@ def _zero_weight_centered_second(
     return _ZeroWeightCentered.apply(second, zero_mask, jvp_fn, weight, raw, first)
 
 
-def _component_moments_about_reference(
-    cov_c: torch.Tensor, first_c: torch.Tensor, weight: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Weighted raw 2nd-order and 1st-order photon-number moments about a fixed reference.
+def _zero_weight_component_covariance(
+    second: torch.Tensor, total: torch.Tensor, cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Differentiate the mixture covariance about the mean of the incoming direction.
 
-    For components with photon-number means :math:`\mu_j` (``first_c``, ``(batch, ncomp, K)``), covariances
-    :math:`V_j` (``cov_c``, ``(batch, ncomp, K, K)``) and weights :math:`w_j` (``(batch, ncomp)``), return
-    :math:`R_a = \sum_j w_j [V_j + (\mu_j - a)(\mu_j - a)^T]` and :math:`F_a = \sum_j w_j (\mu_j - a)`.
-    The reference :math:`a` is the average of the component means, detached so that it is a constant.
+    At zero state weight the directional mean is dF / dW. Centering each component there
+    avoids subtracting squared bright means and excludes components with no contribution.
+    The derivative of the center cancels because the centered first moment vanishes.
     """
-    ref = first_c.real.mean(1, keepdim=True).detach()
-    diff = first_c - ref
-    raw = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
-    first = (diff * weight[..., None]).sum(1).real
-    return raw, first
+
+    def jvp_fn(dw: torch.Tensor, dcov: torch.Tensor, dmean: torch.Tensor, dweight: torch.Tensor) -> torch.Tensor:
+        dfirst = (dweight[..., None] * mean + weight[..., None] * dmean).sum(1).real
+        center = dfirst / torch.where(dw > 0, dw, torch.ones_like(dw))[:, None]
+        diff = mean - center[:, None, :]
+        shifted = cov + diff.unsqueeze(-1) * diff.unsqueeze(-2)
+        cross = dmean.unsqueeze(-1) * diff.unsqueeze(-2)
+        derivative = dweight[..., None, None] * shifted + weight[..., None, None] * (
+            dcov + cross + cross.transpose(-1, -2)
+        )
+        value = derivative.sum(1).real
+        return _zero_dir_finalize(value, dw, dfirst, value)
+
+    return _ZeroWeightCentered.apply(second, total == 0, jvp_fn, total, cov, mean, weight)
 
 
 def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
@@ -1294,7 +1301,7 @@ def _gaussian_photon_number_moments_2nd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``(cov_n, g2_num, first)`` for reduced ``xxpp`` Gaussian components without vacuum cancellation."""
     nwire = cov.shape[-1] // 2
-    scale = cov.new_tensor(dqp.hbar / (4 * dqp.kappa**2))
+    scale = cov.new_full((), dqp.hbar / (4 * dqp.kappa**2))
     v = (cov / scale).to(mean.dtype)
     delta = v - torch.eye(2 * nwire, dtype=v.dtype, device=v.device)
     mu = mean.squeeze(-1) / scale.sqrt()
@@ -1346,7 +1353,7 @@ def _ladder_photon_number_moments_2nd(
 def _gaussian_ladder_normal_params(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Build normal-ordered ladder generating parameters in :math:`(\hat a^\dagger, \hat a)` order."""
     nwire = cov.shape[-1] // 2
-    scale = cov.new_tensor(dqp.hbar / (4 * dqp.kappa**2))
+    scale = cov.new_full((), dqp.hbar / (4 * dqp.kappa**2))
     delta = cov / scale - torch.eye(2 * nwire, dtype=cov.dtype, device=cov.device)
     dx = delta[..., :nwire, :nwire]
     dp = delta[..., nwire:, nwire:]
@@ -1391,8 +1398,8 @@ def _gaussian_cumulant_photon_moments(
 
     With ``weight`` of shape ``(batch,)``, return the weighted moments. The recurrence is linear in the
     moments, so it starts from the weight instead of ``1`` and every product includes the weight at the
-    accumulation precision. A weighted moment that fits ``out_dtype`` is then representable even when the
-    unweighted one is not, a zero weight gives zero, and the result is linear in the weight.
+    accumulation precision. On MPS, scale the intermediate cumulants as well, since even a single
+    thermal factorial cumulant can exceed float32 before entering the moment recurrence.
     """
     nwire = vec_b.shape[-1] // 2
     batch = mat_a.shape[0]
@@ -1414,6 +1421,18 @@ def _gaussian_cumulant_photon_moments(
         for sub in itertools.product(*(range(c + 1) if c else (0,) for c in row)):
             needed.add(sub)
     zero = (0,) * nact
+
+    # For a thermal mode P_k = k! nbar**k can exceed float32 before the weight enters.
+    # Using A/4 and b/2 scales each order-k cumulant by 4**(-k).
+    # The moment recurrence preserves this scaling because the degrees add.
+    scaled = weight is not None and acc_real == torch.float32
+    if scaled:
+        a_act = a_act * 0.25
+        b_act = b_act * 0.5
+        # Keep the highest requested moment near its natural scale to avoid amplifying
+        # reverse gradients. Cap the seed boost to leave room for lower moments.
+        offset = min(16, max(map(sum, reduced_powers)))
+        base = base * 4.0**offset
 
     a_col_s = [a_act[..., :, i + nact] for i in range(nact)]
     a_col_t = [a_act[..., :, i] for i in range(nact)]
@@ -1466,7 +1485,8 @@ def _gaussian_cumulant_photon_moments(
             for c, j in zip(r, m, strict=True):
                 if c:
                     coef *= stirling[c][j]
-            term = _scale_by_int(fac_cum[m], coef)
+            # The factorial cumulant is scaled by its own degree, not the target degree.
+            term = fac_cum[m] * (coef / 4 ** (deg - sum(m))) if scaled else _scale_by_int(fac_cum[m], coef)
             acc = term if acc is None else acc + term
         assert acc is not None
         cum[r] = acc
@@ -1492,7 +1512,12 @@ def _gaussian_cumulant_photon_moments(
             acc = term if acc is None else acc + term
         mom[r] = a_act.real.new_zeros(batch) if acc is None else acc
 
-    return torch.stack([mom[row] for row in reduced_powers], dim=-1).to(out_dtype)
+    result = torch.stack([mom[row] for row in reduced_powers], dim=-1)
+    if scaled:
+        result = result * torch.tensor(
+            [4.0 ** (sum(row) - offset) for row in reduced_powers], device=result.device, dtype=result.dtype
+        )
+    return result.to(out_dtype)
 
 
 def _single_gaussian_normalized_2nd(
@@ -1526,20 +1551,26 @@ def _single_gaussian_moments(
     powers: list[tuple[int, ...]],
     *,
     centered: bool,
+    normal_ordered: bool,
     normalize: bool,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Moments of a single Gaussian component with real weight ``weight`` of shape ``(batch,)``.
 
-    Unnormalized moments include the weight in the cumulant recurrence. Normalized moments do not depend
+    Unnormalized moments include the weight in the recurrence. Normalized moments do not depend
     on the weight, which stays in the graph with an exact zero derivative.
     """
+    seed = None if normalize else weight
+    if normal_ordered:
+        paired = [row + row for row in powers]
+        result = _wick_moments(mat_a, vec_b, paired, weight=seed).real.to(out_dtype)
+    else:
+        result = _gaussian_cumulant_photon_moments(
+            mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype, weight=seed
+        )
     if normalize:
-        result = _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype)
         return result + 0 * weight.to(out_dtype).unsqueeze(-1)
-    return _gaussian_cumulant_photon_moments(
-        mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype, weight=weight
-    )
+    return result
 
 
 def photon_number_moments_gaussian(
@@ -1593,9 +1624,10 @@ def photon_number_moments_bosonic(
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Get 2nd-order or arbitrary higher-order photon-number moments for Bosonic states.
 
-    A single real Gaussian component uses the cumulant recurrence of the Gaussian backend. Several
-    components combine Wick factorial moments, so high-order raw-to-central conversions of bright
-    states whose components have similar mean photon numbers lose accuracy.
+    A single real Gaussian component uses cumulants for raw and centered moments and a weighted
+    Wick recurrence for factorial moments. Several components combine Wick factorial moments,
+    so converting high-order moments to central moments loses accuracy for bright states
+    whose components have similar mean photon numbers.
     """
     resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
     if cov.ndim == 3:
@@ -1639,8 +1671,7 @@ def photon_number_moments_bosonic(
             diff = first_c - mean_norm[:, None, :]
             second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
             if not normalize and bool((total_weight == 0).any()):
-                raw_a, first_a = _component_moments_about_reference(cov_c, first_c, weight)
-                second = _zero_weight_centered_second(second, total_weight, raw_a, first_a)
+                second = _zero_weight_component_covariance(second, total_weight, cov_c, first_c, weight)
         else:
             raw_c = g2_c + first_c.diag_embed()
             second = (raw_c * weight[..., None, None]).sum(1).real
@@ -1652,7 +1683,7 @@ def photon_number_moments_bosonic(
     real_component = not (weight.is_complex() and bool(weight.imag.any())) and not (
         mean.is_complex() and bool(mean.imag.any())
     )
-    if ncomb == 1 and not normal_ordered and real_component:
+    if ncomb == 1 and real_component:
         # A single real Gaussian component: the cumulant recurrence avoids combining factorial moments
         # of order mean**k, which cancel catastrophically for raw and centered moments of bright states.
         if not bool(torch.isfinite(total_weight).all()):
@@ -1661,7 +1692,14 @@ def photon_number_moments_bosonic(
             raise ValueError('Normalized moments require a positive state weight')
         mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean.real if mean.is_complex() else mean)
         return _single_gaussian_moments(
-            mat_a, vec_b, total_weight, powers, centered=resolved_centered, normalize=normalize, out_dtype=out_dtype
+            mat_a,
+            vec_b,
+            total_weight,
+            powers,
+            centered=resolved_centered,
+            normal_ordered=normal_ordered,
+            normalize=normalize,
+            out_dtype=out_dtype,
         )
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
     acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
@@ -1685,24 +1723,27 @@ def photon_number_moments_bosonic(
 
 
 class _ReverseGradMask(torch.autograd.Function):
-    """Identity whose reverse-mode gradient is zero where ``mask`` is set; forward-mode tangents pass through."""
+    """Pass tangents through and suppress out-of-range reverse gradients on masked entries."""
 
     @staticmethod
-    def forward(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def forward(x: torch.Tensor, mask: torch.Tensor, limit: float | None) -> torch.Tensor:
         return x.clone()
 
     @staticmethod
     def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
         ctx.save_for_backward(inputs[1])
+        ctx.limit = inputs[2]
 
     @staticmethod
-    def jvp(ctx: Any, dx: torch.Tensor, _dmask: Any) -> torch.Tensor:
+    def jvp(ctx: Any, dx: torch.Tensor, _dmask: Any, _dlimit: Any) -> torch.Tensor:
         return dx
 
     @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None]:
         (mask,) = ctx.saved_tensors
-        return grad.masked_fill(mask, 0), None
+        if ctx.limit is not None:
+            mask = mask & (grad.abs() > ctx.limit)
+        return grad.masked_fill(mask, 0), None, None
 
 
 def _fock_level_terms(
@@ -1752,7 +1793,7 @@ def _fock_level_terms(
         for start in range(0, k, step):
             terms = terms * base ** min(step, k - start)
     if skip is not None and bool(skip.any()):
-        terms = _ReverseGradMask.apply(terms, skip)
+        terms = _ReverseGradMask.apply(terms, skip, None)
     return terms
 
 
@@ -1880,6 +1921,11 @@ def photon_number_moments_fock(
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
             p_act = marg_acc(active)
+            # Even when each wire factor fits, their product can overflow on the way back
+            # to the state dtype. Inspect the joint adjoint before casting it back, without
+            # constructing a dense grid of joint factors or suppressing finite gradients.
+            if len(active) > 1 and cutoff > 2 and sum(row) * math.log(cutoff - 1) > math.log(limit):
+                p_act = _ReverseGradMask.apply(p_act, p_act == 0, limit)
             for wire in reversed(active):
                 shape = [1] * (p_act.ndim - 1) + [cutoff]
                 if resolved_centered:

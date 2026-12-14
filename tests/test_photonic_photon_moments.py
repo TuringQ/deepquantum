@@ -636,6 +636,35 @@ def test_fock_directional_derivative_through_zero_probability(device):
     assert _rare_level_moment(one, 36, normal_ordered=True).item() == 0
 
 
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_joint_fock_zero_probability_gradients(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    # Each individual factor 9**21 fits, but their product would give 0 * inf in the ket gradient.
+    ket = torch.zeros(1, 10, 10, device=device, dtype=torch.cfloat)
+    ket[0, 0, 0] = 1
+    ket.requires_grad_()
+    cir = dq.QumodeCircuit(2, 'vac', cutoff=10, basis=False).to(device)
+    cir(state=ket)
+    value = cir.photon_number_moments(powers=[(21, 21)]).sum()
+    assert value.item() == 0
+    torch.testing.assert_close(torch.autograd.grad(value, ket)[0], torch.zeros_like(ket))
+
+    # The same joint exponent has a finite directional derivative for a small incoming probability.
+    def moment(t):
+        p = t.new_zeros(100)
+        p[-1] = t * t.new_full((), 1e-10)
+        p[0] = 1 - p[-1]
+        state = p.diag().cfloat().reshape(1, 10, 10, 10, 10)
+        circuit = dq.QumodeCircuit(2, 'vac', cutoff=10, basis=False, den_mat=True).to(device)
+        circuit(state=state)
+        return circuit.photon_number_moments(powers=[(21, 21)], normalize=False).sum()
+
+    one = torch.tensor(1.0, device=device)
+    _, tangent = torch.func.jvp(moment, (torch.zeros_like(one),), (one,))
+    torch.testing.assert_close(tangent, one * (1e-10 * 9**42), rtol=1e-5, atol=0)
+
+
 def test_fock_level_terms_with_float32_accumulation():
     # MPS accumulates in float32: the factor 35**26 overflows there, so it must be applied in chunks.
     from deepquantum.photonic.qmath import _fock_level_terms
@@ -751,6 +780,26 @@ def test_zero_weight_jvp_keeps_shot_noise_of_bright_components():
     torch.testing.assert_close(tangent.double(), expected, rtol=1e-6, atol=0)
 
 
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_zero_weight_jvp_ignores_unused_bright_component(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    # Padding the equal mixture of |+5000> and |-5000> with a zero-weight |20000>
+    # must not change the derivative of its unnormalized variance.
+    cov = torch.eye(2, device=device).expand(1, 3, 2, 2)
+    mean = torch.tensor([10000.0, 0.0, -10000.0, 0.0, 40000.0, 0.0], device=device, dtype=torch.cfloat).view(1, 3, 2, 1)
+    weights = torch.tensor([[0.5, 0.5, 0.0]], device=device)
+
+    def variance(t):
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+        cir(state=[cov, mean, t * weights])
+        return cir.photon_number_moments(normalize=False)[0].sum()
+
+    one = torch.tensor(1.0, device=device)
+    _, tangent = torch.func.jvp(variance, (torch.zeros_like(one),), (one,))
+    torch.testing.assert_close(tangent, one * 25000000, rtol=1e-5, atol=0)
+
+
 def test_bargmann_high_order_centered_moments_of_number_state():
     # Post-selection leaves the deterministic number state |8>, whose central moments all vanish.
     cir = dq.QumodeCircuit(2, [8, 0], backend='bargmann')
@@ -846,6 +895,60 @@ def _weighted_coherent(backend, w, alpha):
     return cir
 
 
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize(('nbar', 'weight'), [(10, 1e-6), (20, 1e-8)])
+def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    # Thermal factorial moments are j! nbar**j. Convert with exact integer Stirling numbers.
+    order = 20
+    stirling = [1]
+    for _ in range(order):
+        stirling = [0] + [j * stirling[j] + stirling[j - 1] for j in range(1, len(stirling))] + [1]
+    terms = [s * math.factorial(j) * nbar**j for j, s in enumerate(stirling)]
+    expected = weight * sum(terms)
+    slope = weight * sum(j * term for j, term in enumerate(terms)) / nbar
+
+    n = torch.tensor(float(nbar), device=device, requires_grad=True)
+    cov = (2 * n + 1) * torch.eye(2, device=device)[None, None]
+    mean = torch.zeros(1, 1, 2, 1, dtype=torch.cfloat, device=device)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, torch.tensor([[weight], [0.0]], device=device)])
+    result = cir.photon_number_moments(powers=[(order,)], normalize=False)
+    assert result[0].item() == pytest.approx(expected, rel=1e-5)
+    assert result[1].item() == 0
+    assert torch.autograd.grad(result.sum(), n)[0].item() == pytest.approx(slope, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_weighted_bright_coherent_moments_and_gradient(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    alpha = torch.tensor(10.0, device=device, requires_grad=True)
+    cov = torch.eye(2, device=device)[None, None]
+    mean = torch.stack([2 * alpha, torch.zeros_like(alpha)]).cfloat().reshape(1, 1, 2, 1)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, torch.tensor([[1e-6]], device=device)])
+    # The Poisson raw moment is a polynomial in lambda = alpha**2.
+    # Its derivative w.r.t. lambda is (M_{k+1} - lambda M_k) / lambda.
+    moment = _poisson_raw_moment(100.0, 20)
+    slope = 0.2 * (_poisson_raw_moment(100.0, 21) - 100 * moment)
+    result = cir.photon_number_moments(powers=[(0,), (1,), (20,)], normalize=False)
+    expected = torch.tensor([[1e-6, 1e-4, 1e-6 * moment]], device=device)
+    torch.testing.assert_close(result, expected, rtol=1e-5, atol=0)
+    assert torch.autograd.grad(result[0, 2], alpha)[0].item() == pytest.approx(1e-6 * slope, rel=1e-5)
+    factorial = cir.photon_number_moments(powers=[(20,)], normalize=False, normal_ordered=True)
+    assert factorial.item() == pytest.approx(1e34, rel=1e-5)
+
+
+@pytest.mark.parametrize(('backend', 'alpha', 'order'), [('bosonic', 10.0, 20), ('bargmann', 5.0, 28)])
+def test_weighted_coherent_factorial_moments(backend, alpha, order):
+    for weight in (1e-6, 0.0):
+        cir = _weighted_coherent(backend, torch.tensor(weight), alpha)
+        result = cir.photon_number_moments(powers=[(order,)], normal_ordered=True, normalize=False)
+        assert result.item() == pytest.approx(weight * alpha ** (2 * order), rel=1e-5, abs=0)
+
+
 @pytest.mark.parametrize(('backend', 'alpha', 'order'), [('bosonic', 10.0, 20), ('bargmann', 5.0, 26)])
 def test_single_gaussian_weighted_moments_beyond_float32(backend, alpha, order):
     # The unweighted moment exceeds float32 but the weighted one fits, so the weight must be applied
@@ -868,7 +971,8 @@ def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
         cir = _weighted_coherent(backend, w, 5.0)
         explicit = cir.photon_number_moments(powers=[(1,), (2,)], centered=True)
         second, first = cir.photon_number_moments()
-        for value in (explicit.sum(), second.sum() + first.sum()):
+        factorial = cir.photon_number_moments(powers=[(1,)], normal_ordered=True)
+        for value in (explicit.sum(), second.sum() + first.sum(), factorial.sum()):
             assert value.requires_grad
             assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
 
