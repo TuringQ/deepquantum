@@ -612,7 +612,7 @@ def test_fock_high_order_overflow_on_zero_probability():
 def _rare_level_moment(t, k, **options):
     # p[35] = 1e-10 t is zero at t = 0, and the moment is linear in t with slope 1e-10 * 35**k.
     p = t.new_zeros(36)
-    p[35] = 1e-10 * t
+    p[35] = t.new_full((), 1e-10) * t
     p[0] = 1 - p[35]
     cir = dq.QumodeCircuit(1, 'vac', cutoff=36, basis=False, den_mat=True).to(t.device)
     cir(state=p.diag().to(torch.complex64)[None])
