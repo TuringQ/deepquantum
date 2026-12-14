@@ -745,6 +745,55 @@ def test_single_gaussian_zero_weight_derivatives_are_linear():
         torch.testing.assert_close(fn(torch.tensor(0.3)), torch.tensor(0.3), msg=fn.__name__)
 
 
+def _poisson_raw_moment(lam: float, order: int) -> float:
+    # Touchard recurrence E[n^(k+1)] = lam * sum_i C(k, i) E[n^i], independent of the implementation.
+    moments = [1.0]
+    for k in range(order):
+        moments.append(lam * sum(math.comb(k, i) * moments[i] for i in range(k + 1)))
+    return moments[order]
+
+
+def _weighted_coherent(backend, w, alpha):
+    if backend == 'bargmann':
+        rho = dq.BargmannState(w.reshape(1, 1), nmode=1, den_mat=True)
+        cir = dq.QumodeCircuit(1, rho, backend='bargmann', den_mat=True)
+        cir.d(0, alpha, 0.0)
+        cir()
+        return cir
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+    cov, mean, _ = cir()
+    cir.d(0, alpha, 0.0)
+    cir(state=[cov, mean, w.reshape(1, 1)])
+    return cir
+
+
+@pytest.mark.parametrize(('backend', 'alpha', 'order'), [('bosonic', 10.0, 20), ('bargmann', 5.0, 26)])
+def test_single_gaussian_weighted_moments_beyond_float32(backend, alpha, order):
+    # The unweighted moment exceeds float32 but the weighted one fits, so the weight must be applied
+    # before casting to the output dtype; a zero weight gives zero, not 0 * inf.
+    expected = _poisson_raw_moment(alpha**2, order)
+    assert expected > torch.finfo(torch.float32).max > 1e-6 * expected
+    cir = _weighted_coherent(backend, torch.tensor(1e-6), alpha)
+    got = cir.photon_number_moments(powers=[(order,)], normalize=False)
+    torch.testing.assert_close(got.double(), torch.tensor([[1e-6 * expected]], dtype=torch.float64), rtol=1e-5, atol=0)
+    cir = _weighted_coherent(backend, torch.tensor(0.0), alpha)
+    assert cir.photon_number_moments(powers=[(order,)], normalize=False).item() == 0
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
+    # Normalized moments of one Gaussian component do not depend on its weight: the weight stays in the
+    # graph, also for explicit powers, and its derivative is exactly zero instead of rounding noise.
+    for weight in (1.0, 1e-6):
+        w = torch.tensor(weight, requires_grad=True)
+        cir = _weighted_coherent(backend, w, 5.0)
+        explicit = cir.photon_number_moments(powers=[(1,), (2,)], centered=True)
+        second, first = cir.photon_number_moments()
+        for value in (explicit.sum(), second.sum() + first.sum()):
+            assert value.requires_grad
+            assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
+
+
 @pytest.mark.parametrize(
     'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
 )

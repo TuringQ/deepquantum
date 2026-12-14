@@ -19,9 +19,10 @@ import deepquantum.photonic as dqp
 
 from .qmath import (
     _combine_factorial_moments,
-    _gaussian_cumulant_photon_moments,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
+    _single_gaussian_moments,
+    _single_gaussian_normalized_2nd,
     _wick_moments,
     _zero_weight_centered_second,
     fock_combinations,
@@ -839,6 +840,10 @@ def _photon_number_moments(
             raise ValueError('Normalized moments require a positive state weight')
         if not generating.naux:
             cov_c, g2_c, first_c = _ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b)
+            if normalize and generating.nlin == 1:
+                return _single_gaussian_normalized_2nd(
+                    cov_c[:, 0].real, g2_c[:, 0].real, first_c[:, 0].real, weight_real, normal_ordered, centered
+                )
             coeff = generating.coeff_c
             first = (first_c * coeff[..., None]).sum(1).real
             if normal_ordered:
@@ -901,10 +906,15 @@ def _photon_number_moments(
             raise ValueError('Moments require a finite state weight')
         if normalize and bool((weight_real <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
-        result = _gaussian_cumulant_photon_moments(
-            generating.mat_a[:, 0], generating.vec_b[:, 0], powers, centered=centered, out_dtype=out_dtype
+        return _single_gaussian_moments(
+            generating.mat_a[:, 0],
+            generating.vec_b[:, 0],
+            weight_real,
+            powers,
+            centered=centered,
+            normalize=normalize,
+            out_dtype=out_dtype,
         )
-        return result if normalize else result * weight_real[:, None]
 
     gen_eval = generating
     if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':

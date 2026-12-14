@@ -1363,16 +1363,24 @@ def _gaussian_cumulant_photon_moments(
     *,
     centered: bool,
     out_dtype: torch.dtype,
+    weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Evaluate raw or centered Gaussian photon-number moments via cumulants without mean-power cancellation."""
+    """Evaluate raw or centered Gaussian photon-number moments via cumulants without mean-power cancellation.
+
+    With ``weight`` of shape ``(batch,)``, return the weighted moments. The recurrence is linear in the
+    moments, so it starts from the weight instead of ``1`` and every product includes the weight at the
+    accumulation precision. A weighted moment that fits ``out_dtype`` is then representable even when the
+    unweighted one is not, a zero weight gives zero, and the result is linear in the weight.
+    """
     nwire = vec_b.shape[-1] // 2
     batch = mat_a.shape[0]
-    active = [i for i in range(nwire) if any(row[i] > 0 for row in powers)]
-    if not active:
-        return mat_a.real.new_ones(batch, len(powers), dtype=out_dtype)
-
     acc_real = torch.float64 if mat_a.device.type != 'mps' else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
+    base = mat_a.real.new_ones(batch, dtype=acc_real) if weight is None else weight.to(acc_real).expand(batch)
+    active = [i for i in range(nwire) if any(row[i] > 0 for row in powers)]
+    if not active:
+        return base.unsqueeze(-1).repeat(1, len(powers)).to(out_dtype)
+
     idx = active + [i + nwire for i in active]
     a_act = mat_a[..., idx, :][..., idx].to(acc_complex)
     b_act = vec_b[..., idx].to(acc_complex)
@@ -1441,7 +1449,7 @@ def _gaussian_cumulant_photon_moments(
         assert acc is not None
         cum[r] = acc
 
-    mom: dict[tuple[int, ...], torch.Tensor] = {zero: a_act.real.new_ones(batch)}
+    mom: dict[tuple[int, ...], torch.Tensor] = {zero: base}
     for r in sorted(needed, key=sum):
         if sum(r) == 0:
             continue
@@ -1463,6 +1471,53 @@ def _gaussian_cumulant_photon_moments(
         mom[r] = a_act.real.new_zeros(batch) if acc is None else acc
 
     return torch.stack([mom[row] for row in reduced_powers], dim=-1).to(out_dtype)
+
+
+def _single_gaussian_normalized_2nd(
+    cov: torch.Tensor,
+    g2: torch.Tensor,
+    first: torch.Tensor,
+    weight: torch.Tensor,
+    normal_ordered: bool,
+    centered: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalized 2nd-order moments of a single Gaussian component from its own moments.
+
+    They do not depend on the weight of shape ``(batch,)``, which stays in the graph with an exact zero
+    derivative. Dividing weighted moments by the weight instead leaves a rounding error in that derivative
+    of order ``moment / weight``.
+    """
+    if normal_ordered:
+        second = g2
+    elif centered:
+        second = cov
+    else:
+        second = g2 + first.diag_embed()
+    zero = 0 * weight.to(first.dtype)
+    return second + zero[:, None, None], first + zero[:, None]
+
+
+def _single_gaussian_moments(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    weight: torch.Tensor,
+    powers: list[tuple[int, ...]],
+    *,
+    centered: bool,
+    normalize: bool,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Moments of a single Gaussian component with real weight ``weight`` of shape ``(batch,)``.
+
+    Unnormalized moments include the weight in the cumulant recurrence. Normalized moments do not depend
+    on the weight, which stays in the graph with an exact zero derivative.
+    """
+    if normalize:
+        result = _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype)
+        return result + 0 * weight.to(out_dtype).unsqueeze(-1)
+    return _gaussian_cumulant_photon_moments(
+        mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype, weight=weight
+    )
 
 
 def photon_number_moments_gaussian(
@@ -1542,6 +1597,10 @@ def photon_number_moments_bosonic(
         if normalize and bool((total_weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
         cov_c, g2_c, first_c = _gaussian_photon_number_moments_2nd(cov, mean)
+        if normalize and ncomb == 1:
+            return _single_gaussian_normalized_2nd(
+                cov_c.real, g2_c.real, first_c.real, total_weight, normal_ordered, resolved_centered
+            )
         cov_c = cov_c.reshape(batch, ncomb, len(wires), len(wires))
         g2_c = g2_c.reshape(batch, ncomb, len(wires), len(wires))
         first_c = first_c.reshape(batch, ncomb, len(wires))
@@ -1580,10 +1639,9 @@ def photon_number_moments_bosonic(
         if normalize and bool((total_weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
         mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean.real if mean.is_complex() else mean)
-        result = _gaussian_cumulant_photon_moments(
-            mat_a, vec_b, powers, centered=resolved_centered, out_dtype=out_dtype
+        return _single_gaussian_moments(
+            mat_a, vec_b, total_weight, powers, centered=resolved_centered, normalize=normalize, out_dtype=out_dtype
         )
-        return result if normalize else result * total_weight.to(out_dtype)[:, None]
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
     acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
