@@ -159,27 +159,22 @@ def add_trainable_gates(circuit):
 
 def test_gradients(gpu):
     circuit = dq.QubitCircuit(4)
-    expected = dq.QubitCircuit(4)
     add_trainable_gates(circuit)
-    add_trainable_gates(expected)
-    expected.double()
-    values = torch.tensor([0.23, -0.41, 0.61, 0.37], device='cuda', requires_grad=True)
-    weights = torch.tensor([0.3, 0.7], device='cuda')
     with torch.no_grad():
-        for parameter, value in zip(expected.parameters(), values.cpu(), strict=True):
+        for parameter, value in zip(circuit.parameters(), (0.23, -0.41, 0.61, 0.37), strict=True):
             parameter.fill_(value)
-        for parameter, value in zip(circuit.parameters(), values.detach(), strict=True):
-            parameter.fill_(value)
+    expected = deepcopy(circuit).double()
+    weights = torch.tensor([0.3, 0.7], device='cuda')
     actual = gpu(circuit)
     expected()
     reference = (expected.expectation() * weights.cpu()).sum()
     reference.backward()
-    gradient = torch.cat([parameter.grad.reshape(-1) for parameter in expected.parameters()])
-    actual(parameters=values)
+    actual()
     value = (actual.expectation() * weights).sum()
     torch.testing.assert_close(value.cpu().double(), reference.detach(), atol=3e-5, rtol=3e-4)
     value.backward()
-    torch.testing.assert_close(values.grad.cpu().double(), gradient, atol=1e-4, rtol=1e-3)
+    for parameter, ref in zip(circuit.parameters(), expected.parameters(), strict=True):
+        torch.testing.assert_close(parameter.grad.double(), ref.grad, atol=1e-4, rtol=1e-3)
 
 
 def test_shared_inverse_parameters(gpu):
@@ -240,32 +235,46 @@ def test_non_default_stream(gpu):
     with torch.cuda.stream(torch.cuda.Stream()):
         circuit = dq.QubitCircuit(3)
         circuit.h(0)
-        circuit.ry(1, controls=0)
+        gate = dq.Ry(inputs=0.37, nqubit=3, wires=1, controls=0, requires_grad=True)
+        circuit.add(gate)
         circuit.observable(1)
         runner = gpu(circuit)
-        angles = torch.tensor([0.37], device='cuda', requires_grad=True)
-        runner(parameters=angles)
+        runner()
         value = runner.expectation().sum()
         value.backward()
         assert abs(value.item() - (1 + math.cos(0.37)) / 2) < 3e-5
-        assert abs(angles.grad.item() + math.sin(0.37) / 2) < 1e-4
+        assert abs(gate.theta.grad.item() + math.sin(0.37) / 2) < 1e-4
 
 
-@pytest.mark.parametrize('mutation', ['forward', 'close', 'packed_parameter'])
+@pytest.mark.parametrize('angle', [0.0, 0.37])
+def test_retained_backward_uses_forward_weights(gpu, angle):
+    circuit = dq.QubitCircuit(1)
+    circuit.add(dq.Ry(inputs=angle, wires=0, requires_grad=True))
+    circuit.observable(0, 'z')
+    circuit.cuda()
+    theta = next(circuit.parameters())
+    runner = gpu(circuit)
+    runner()
+    with torch.no_grad():
+        theta.fill_(math.pi / 2)
+    value = runner.expectation().sum()
+    assert value.item() == pytest.approx(math.cos(angle), abs=3e-5)
+    for retain_graph in (True, False):
+        (grad,) = torch.autograd.grad(value, theta, retain_graph=retain_graph)
+        assert grad.item() == pytest.approx(-math.sin(angle), abs=1e-4)
+
+
+@pytest.mark.parametrize('mutation', ['forward', 'close'])
 def test_stale_backward(gpu, mutation):
     circuit = dq.QubitCircuit(2)
     circuit.rx(0)
     circuit.observable(0)
     runner = gpu(circuit)
-    parameter = torch.tensor([0.37], device='cuda', requires_grad=True)
-    runner(parameters=parameter)
+    runner()
     value = runner.expectation()
     if mutation == 'forward':
         runner()
-    elif mutation == 'packed_parameter':
-        with torch.no_grad():
-            parameter.add_(0.1)
-    elif mutation == 'close':
+    else:
         runner.close()
     with pytest.raises(RuntimeError):
         value.sum().backward()
@@ -367,40 +376,41 @@ def test_conjugated_external_state(gpu):
 
 def test_negative_view_weights(gpu):
     circuit = dq.QubitCircuit(1)
-    circuit.ry(0)
+    gate = dq.Ry(inputs=0.37, wires=0, requires_grad=True)
+    circuit.add(gate)
     circuit.observable(0, 'z')
     runner = gpu(circuit)
-    parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
     weights = torch.tensor([1j], device='cuda').conj().imag
-    runner(parameters=parameters)
+    runner()
     runner.expectation().backward(weights)
-    assert parameters.grad.item() == pytest.approx(math.sin(0.37), abs=1e-4)
+    assert gate.theta.grad.item() == pytest.approx(math.sin(0.37), abs=1e-4)
 
 
 def test_forward_buffer_survives_inference_mode(gpu):
     circuit = dq.QubitCircuit(1)
-    circuit.ry(0)
+    gate = dq.Ry(inputs=0.37, wires=0, requires_grad=True)
+    circuit.add(gate)
     circuit.observable(0, 'z')
     runner = gpu(circuit)
-    parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
     with torch.inference_mode():
-        address = runner(parameters=parameters).data_ptr()
+        address = runner().data_ptr()
         assert runner.expectation().item() == pytest.approx(math.cos(0.37), abs=3e-5)
-    assert runner(parameters=parameters).data_ptr() == address
+    assert runner().data_ptr() == address
     runner.expectation().sum().backward()
-    assert parameters.grad.item() == pytest.approx(-math.sin(0.37), abs=1e-4)
+    assert gate.theta.grad.item() == pytest.approx(-math.sin(0.37), abs=1e-4)
 
 
 def test_stale_backward_preserves_new_state(gpu):
     circuit = dq.QubitCircuit(1)
-    circuit.ry(0)
+    gate = dq.Ry(inputs=0.37, wires=0, requires_grad=True)
+    circuit.add(gate)
     circuit.observable(0, 'z')
     runner = gpu(circuit)
-    parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
-    runner(parameters=parameters)
+    runner()
     old_value = runner.expectation()
     with torch.no_grad():
-        runner(parameters=torch.zeros_like(parameters))
+        gate.theta.zero_()
+        runner()
     with pytest.raises(RuntimeError, match='stale'):
         old_value.sum().backward()
     assert runner.measure(16) == {'0': 16}
@@ -411,8 +421,7 @@ def test_backward_rejects_inplace_edit_of_borrowed_state(gpu):
     circuit.ry(0)
     circuit.observable(0, 'z')
     runner = gpu(circuit)
-    parameters = torch.tensor([0.37], device='cuda', requires_grad=True)
-    state = runner(parameters=parameters)
+    state = runner()
     value = runner.expectation()
     state.zero_()
     with pytest.raises(RuntimeError, match='modified in place'):
@@ -686,22 +695,21 @@ def test_trainable_latent_compiled_in_inference_mode(gpu):
     torch.testing.assert_close(gate.latent.grad, next(reference.parameters()).grad, atol=1e-4, rtol=1e-3)
 
 
-def test_packed_weight_with_noncontiguous_encoder_data(gpu):
+def test_trainable_weight_with_noncontiguous_encoder_data(gpu):
     circuit = dq.QubitCircuit(1)
     circuit.ry(0, encode=True)
-    circuit.ry(0)
+    gate = dq.Ry(inputs=0.7, wires=0, requires_grad=True)
+    circuit.add(gate)
     circuit.observable(0)
     runner = gpu(circuit)
     rows = torch.tensor([[0.1, 0.3, -0.6], [0.5, 0.8, -0.9]], requires_grad=True)
-    angles = torch.tensor([0.7], device='cuda', requires_grad=True)
-    runner(data=rows.T, parameters=angles)
-    expected = rows[0].detach() + angles.item()
+    runner(data=rows.T)
+    expected = rows[0].detach() + gate.theta.item()
     values = runner.expectation().squeeze(-1)
     torch.testing.assert_close(values.cpu(), expected.cos())
     values.sum().backward()
     torch.testing.assert_close(rows.grad, torch.stack([-expected.sin(), torch.zeros_like(expected)]))
-    torch.testing.assert_close(angles.grad.cpu(), -expected.sin().sum().reshape(1))
-    assert next(circuit.parameters()).grad is None
+    torch.testing.assert_close(gate.theta.grad, -expected.sin().sum())
 
 
 def test_encoder_data_shape_errors(gpu):

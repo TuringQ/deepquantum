@@ -44,7 +44,6 @@ class CircuitExecutor:
         self.shots = circuit.shots
         plan = compile_circuit(circuit)
         self._parameter_sources = plan.parameter_sources
-        self._parameter_count = sum(p.numel() for p in plan.parameter_sources)
         self._observable_paulis = plan.observable_paulis
         self._observable_bits = plan.observable_bits
         self._encoding = plan.encoding
@@ -74,14 +73,17 @@ class CircuitExecutor:
             None if plan.initial_state is None else plan.initial_state.to(self.gpu_device),
         )
 
-    def __call__(self, data: torch.Tensor | None = None, *, parameters: torch.Tensor | None = None) -> torch.Tensor:
-        """Evolve one state or a batch with per-sample encoder data and shared weights.
+    def __call__(self, data: torch.Tensor | None = None) -> torch.Tensor:
+        """Evolve one state or a batch using encoder data and the current circuit weights.
 
         A one-dimensional input returns a borrowed state of shape (2**nqubit, 1);
         a two-dimensional input returns (batch, 2**nqubit, 1). Use expectation()
         for differentiable readout. Omitting data reuses the last encoded sample.
         """
-        weights = self._resolve_parameters(parameters)
+        if self._parameter_sources:
+            weights = torch.cat([p.reshape(-1).to(self.gpu_device, torch.float32) for p in self._parameter_sources])
+        else:
+            weights = torch.empty(0, dtype=torch.float32, device=self.gpu_device)
         encoding = self._encoding
         if encoding is None:
             # QubitCircuit ignores data on a circuit without encoders.
@@ -175,7 +177,6 @@ class CircuitExecutor:
         """Release the native resources and any references to bound parameters."""
         self._forget_forward()
         self._parameter_sources = ()
-        self._parameter_count = 0
         self._last_data = None
         self._encoding = None
         self._executor.close()
@@ -251,25 +252,6 @@ class CircuitExecutor:
             return self._executor.expectation_from_state(
                 state.reshape(-1), [list(value) for value in paulis], [list(value) for value in bits]
             )
-
-    def _resolve_parameters(self, parameters: torch.Tensor | None) -> torch.Tensor:
-        """Return the packed logical parameter vector used by the native plan."""
-        if parameters is None:
-            if not self._parameter_sources:
-                return torch.empty(0, dtype=torch.float32, device=self.gpu_device)
-            return torch.cat([p.reshape(-1).to(self.gpu_device, torch.float32) for p in self._parameter_sources])
-        if not isinstance(parameters, torch.Tensor):
-            raise TypeError('parameters must be a torch.Tensor')
-        if parameters.device != self.gpu_device:
-            raise ValueError(f'parameters must be on {self.gpu_device}')
-        if parameters.dtype != torch.float32:
-            raise TypeError('parameters must use torch.float32')
-        if parameters.ndim != 1 or not parameters.is_contiguous():
-            raise ValueError('parameters must be a contiguous one-dimensional tensor')
-        expected = self._parameter_count
-        if parameters.numel() != expected:
-            raise ValueError(f'expected {expected} logical parameters, got {parameters.numel()}')
-        return parameters
 
 
 class _GPUAdjointExpectation(torch.autograd.Function):
