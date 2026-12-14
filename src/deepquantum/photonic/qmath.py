@@ -1093,6 +1093,11 @@ def _zero_weight_centered_second(
     weight :math:`W`. A physical state has :math:`\rho = 0` at zero weight, so :math:`R`, :math:`F` and
     :math:`W` all vanish there and the centered moment :math:`R - F F^T / W` has the right derivative
     :math:`dR - dF\,dF^T / dW` along a direction with :math:`dW > 0`.
+
+    The derivative is unchanged when :math:`R` and :math:`F` are taken about a fixed reference :math:`a`,
+    i.e. of :math:`\hat n - a`. Callers with component moments pass them about a reference near the
+    component means (see :func:`_component_moments_about_reference`), so that bright states do not subtract
+    two numbers of order :math:`\bar n^2` and lose the variance.
     """
     zero_mask = weight == 0
     if not bool(zero_mask.any()):
@@ -1104,6 +1109,23 @@ def _zero_weight_centered_second(
         return _zero_dir_finalize(val_pos, dw, draw, dfirst)
 
     return _ZeroWeightCentered.apply(second, zero_mask, jvp_fn, weight, raw, first)
+
+
+def _component_moments_about_reference(
+    cov_c: torch.Tensor, first_c: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Weighted raw 2nd-order and 1st-order photon-number moments about a fixed reference.
+
+    For components with photon-number means :math:`\mu_j` (``first_c``, ``(batch, ncomp, K)``), covariances
+    :math:`V_j` (``cov_c``, ``(batch, ncomp, K, K)``) and weights :math:`w_j` (``(batch, ncomp)``), return
+    :math:`R_a = \sum_j w_j [V_j + (\mu_j - a)(\mu_j - a)^T]` and :math:`F_a = \sum_j w_j (\mu_j - a)`.
+    The reference :math:`a` is the average of the component means, detached so that it is a constant.
+    """
+    ref = first_c.real.mean(1, keepdim=True).detach()
+    diff = first_c - ref
+    raw = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
+    first = (diff * weight[..., None]).sum(1).real
+    return raw, first
 
 
 def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
@@ -1617,9 +1639,8 @@ def photon_number_moments_bosonic(
             diff = first_c - mean_norm[:, None, :]
             second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
             if not normalize and bool((total_weight == 0).any()):
-                raw_c = cov_c + first_c.unsqueeze(-1) * first_c.unsqueeze(-2)
-                raw = (raw_c * weight[..., None, None]).sum(1).real
-                second = _zero_weight_centered_second(second, total_weight, raw, first)
+                raw_a, first_a = _component_moments_about_reference(cov_c, first_c, weight)
+                second = _zero_weight_centered_second(second, total_weight, raw_a, first_a)
         else:
             raw_c = g2_c + first_c.diag_embed()
             second = (raw_c * weight[..., None, None]).sum(1).real

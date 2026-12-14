@@ -19,6 +19,7 @@ import deepquantum.photonic as dqp
 
 from .qmath import (
     _combine_factorial_moments,
+    _component_moments_about_reference,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _single_gaussian_moments,
@@ -858,8 +859,8 @@ def _photon_number_moments(
                 diff = first_c - mean_norm[:, None, :]
                 second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
                 if not normalize and bool((weight_real == 0).any()):
-                    raw = ((g2_c + first_c.diag_embed()) * coeff[..., None, None]).sum(1).real
-                    second = _zero_weight_centered_second(second, weight_real, raw, first)
+                    raw_a, first_a = _component_moments_about_reference(cov_c, first_c, coeff)
+                    second = _zero_weight_centered_second(second, weight_real, raw_a, first_a)
             else:
                 raw_c = g2_c + first_c.diag_embed()
                 second = (raw_c * coeff[..., None, None]).sum(1).real

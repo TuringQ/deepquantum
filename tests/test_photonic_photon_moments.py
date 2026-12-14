@@ -672,6 +672,37 @@ def test_zero_weight_jvp_includes_component_changes(shift):
             torch.testing.assert_close(tangent, torch.tensor(0.25, dtype=torch.float64), msg=fn.__name__)
 
 
+def test_zero_weight_jvp_keeps_shot_noise_of_bright_components():
+    # rho(w) = w * rho_0 has unnormalized covariance w * Cov(rho_0), so the right derivative at w = 0 is the
+    # covariance of rho_0. For bright components it is far below mean**2, which must not cancel in float32.
+    def bosonic(means, weights):
+        nmode = means.shape[-1] // 2
+        cov = torch.eye(2 * nmode).expand(1, len(weights), -1, -1)
+        mean = means.to(torch.cfloat).reshape(1, len(weights), 2 * nmode, 1)
+
+        def covariance(w):
+            cir = dq.QumodeCircuit(nmode, 'vac', backend='bosonic')
+            cir(state=[cov, mean, w * torch.tensor([weights], dtype=torch.cfloat)])
+            return cir.photon_number_moments(normalize=False)[0]
+
+        return covariance
+
+    # Review case: an equal mixture of |+5000> and |-5000> is Poissonian with variance 25000000.
+    covariance = bosonic(torch.tensor([[10000.0, 0.0], [-10000.0, 0.0]]), [0.5, 0.5])
+    _, tangent = torch.func.jvp(covariance, (torch.tensor(0.0),), (torch.tensor(1.0),))
+    torch.testing.assert_close(tangent, torch.tensor([[[25000000.0]]]))
+
+    # Three bright components on two modes, against the covariance from a float64 state.
+    means = torch.tensor([[8000.0, 3000.0, 0.0, 0.0], [-8000.0, -3000.0, 0.0, 0.0], [8000.0, -3000.0, 500.0, 0.0]])
+    weights = [0.25, 0.25, 0.5]
+    _, tangent = torch.func.jvp(bosonic(means, weights), (torch.tensor(0.0),), (torch.tensor(1.0),))
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic')
+    state = [torch.eye(4, dtype=torch.float64).expand(1, 3, 4, 4), means.to(torch.cdouble).reshape(1, 3, 4, 1)]
+    cir(state=[*state, torch.tensor([weights], dtype=torch.cdouble)])
+    expected = cir.photon_number_moments()[0]
+    torch.testing.assert_close(tangent.double(), expected, rtol=1e-6, atol=0)
+
+
 def test_bargmann_high_order_centered_moments_of_number_state():
     # Post-selection leaves the deterministic number state |8>, whose central moments all vanish.
     cir = dq.QumodeCircuit(2, [8, 0], backend='bargmann')
