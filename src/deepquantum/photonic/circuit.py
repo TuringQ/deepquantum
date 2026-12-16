@@ -2981,7 +2981,11 @@ class QumodeCircuit(Operation):
 
         - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
           non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
-          cumulant recurrence for raw and central ``powers``.
+          cumulant recurrence for raw and central ``powers``. For high orders, gradients with respect
+          to intermediate kernel coefficients can overflow complex64 even when the final gradient
+          is finite. On CPU, call ``cir.to(torch.float64)`` before running the circuit. On MPS,
+          scaling down the loss before differentiation and rescaling the resulting gradient can
+          help if the intermediate gradients remain representable.
         - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations. For arbitrary
           higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
           normally ordered moments use the ladder Wick recurrence, both without Fock truncation.

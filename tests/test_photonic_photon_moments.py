@@ -953,6 +953,81 @@ def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize('count', [1, 2])
+def test_weighted_factorial_amplitude_gradient(device, count):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    cov = torch.eye(2, device=device).expand(1, count, 2, 2)
+    weights = torch.full((1, count), 1e-6 / count, device=device)
+
+    def moment(alpha):
+        mean = torch.stack([2 * alpha, torch.zeros_like(alpha)]).cfloat().expand(1, count, 2).unsqueeze(-1)
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+        cir(state=[cov, mean, weights])
+        return cir.photon_number_moments(powers=[(20,)], normal_ordered=True, normalize=False).sum()
+
+    alpha = torch.tensor(10.0, device=device, requires_grad=True)
+    value, tangent = torch.func.jvp(moment, (alpha.detach(),), (torch.ones_like(alpha),))
+    assert value.item() == pytest.approx(1e34, rel=1e-5)
+    assert tangent.item() == pytest.approx(4e34, rel=1e-5)
+    grad = torch.autograd.grad(moment(alpha), alpha, create_graph=True)[0]
+    assert grad.item() == pytest.approx(4e34, rel=1e-5)
+    assert torch.autograd.grad(grad, alpha)[0].item() == pytest.approx(1.56e35, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_weighted_factorial_bright_and_dim_orders_together(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    alpha = torch.tensor([2.8, 0.35], device=device, requires_grad=True)
+    cov = torch.eye(4, device=device)[None, None]
+    mean = torch.cat([2 * alpha, torch.zeros_like(alpha)]).cfloat().reshape(1, 1, 4, 1)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, torch.tensor([[0.5]], device=device)])
+    values = cir.photon_number_moments(powers=[(40, 0), (0, 40)], normal_ordered=True, normalize=False)
+    # Both moments fit float32 even though their ratio does not. Check the small one with zero absolute tolerance.
+    expected = 0.5 * alpha.detach().cpu().double() ** 80
+    torch.testing.assert_close(values[0].cpu().double(), expected, rtol=1e-5, atol=0)
+    grad = torch.autograd.grad(values[0, 1], alpha)[0]
+    assert grad[1].item() == pytest.approx(40 * alpha[1].item() ** 79, rel=1e-5, abs=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_dim_factorial_weight_gradient_at_zero(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    cov = torch.eye(2, device=device).expand(1, 2, 2, 2)
+    mean = torch.tensor([0.2, 0.0], dtype=torch.complex64, device=device).expand(1, 2, 2).unsqueeze(-1)
+
+    def moment(weight):
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+        cir(state=[cov, mean, weight.expand(1, 2) / 2])
+        return cir.photon_number_moments(powers=[(12,)], normal_ordered=True, normalize=False).sum()
+
+    zero = torch.tensor(0.0, device=device, requires_grad=True)
+    value, tangent = torch.func.jvp(moment, (zero.detach(),), (torch.ones_like(zero),))
+    assert value.item() == 0.0
+    assert tangent.item() == pytest.approx(1e-24, rel=1e-5, abs=0)
+    assert torch.autograd.grad(moment(zero), zero)[0].item() == pytest.approx(1e-24, rel=1e-5, abs=0)
+
+
+@pytest.mark.parametrize('use_double', [False, True])
+def test_bargmann_high_order_gradient_scaling(use_double):
+    alpha = torch.tensor(5.0, requires_grad=True)
+    rho = dq.BargmannState(torch.tensor([[1e-6]]), nmode=1, den_mat=True)
+    cir = dq.QumodeCircuit(1, rho, backend='bargmann', den_mat=True)
+    cir.d(0, alpha, 0.0)
+    if use_double:
+        cir.to(torch.float64)
+    cir()
+    value = cir.photon_number_moments(powers=[(28,)], normal_ordered=True, normalize=False)
+    # For this displacement, the unscaled local kernel gradient exceeds the complex64 range.
+    scale = 1.0 if use_double else 2.0**-48
+    grad = torch.autograd.grad(value.sum() * scale, alpha)[0] / scale
+    assert grad.item() == pytest.approx(56e-6 * 5.0**55, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
 def test_weighted_bright_coherent_moments_and_gradient(device):
     if device == 'mps' and not torch.backends.mps.is_available():
         pytest.skip('MPS is unavailable')

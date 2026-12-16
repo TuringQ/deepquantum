@@ -780,12 +780,16 @@ def _wick_moments(
     # Follow only the lower orders needed by these requests, then evaluate them from the identity up.
     zero = (0,) * mean.shape[-1]
     pending = list(powers)
+    # The first-nonzero policy uses fewer entries up to (3, 3), then breaks even at (4, 4).
+    balance_pair = weight is not None and len(zero) == 2 and max(map(sum, powers)) > 8
     dependencies = {}
     while pending:
         order = pending.pop()
         if order == zero or order in dependencies:
             continue
-        i = next(j for j, count in enumerate(order) if count)
+        # For a pair starting at (k, k), removing from the larger entry keeps abs(i - j) <= 2.
+        # Only O(k) submoments are then needed, instead of a triangular O(k^2) table.
+        i = int(order[1] > order[0]) if balance_pair else next(j for j, count in enumerate(order) if count)
         rest = lower(order, i)
         pairs = [(j, count, lower(rest, j)) for j, count in enumerate(rest) if count]
         dependencies[order] = i, rest, pairs
@@ -795,11 +799,20 @@ def _wick_moments(
     # Wick recursion is linear in the lower moments. Seed it with the weight so a large
     # unweighted product never has to be formed before multiplying by a tiny or zero weight.
     moments = {zero: mean.new_ones(mean.shape[:-1]) if weight is None else weight.to(mean.dtype)}
+    # Reuse each selected view so backward does not scatter an identical index at every order.
+    singles = {}
+    entries = {}
     for order in sorted(dependencies, key=sum):
         i, rest, pairs = dependencies[order]
-        value = mean[..., i] * moments[rest]
+        if i not in singles:
+            singles[i] = mean[..., i]
+        value = singles[i] * moments[rest]
         for j, count, other in pairs:
-            value = value + count * cov[..., i, j] * moments[other]
+            # Keep the original upper-triangular source even when removing the larger index first.
+            key = (i, j) if i <= j else (j, i)
+            if key not in entries:
+                entries[key] = cov[..., key[0], key[1]]
+            value = value + count * entries[key] * moments[other]
         moments[order] = value
     return torch.stack([moments[order] for order in powers], dim=-1)
 
@@ -1544,6 +1557,46 @@ def _single_gaussian_normalized_2nd(
     return second + zero[:, None, None], first + zero[:, None]
 
 
+def _weighted_photon_wick(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    paired: list[tuple[int, ...]],
+    weight: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute weighted Wick moments without forming an unweighted high power."""
+    if weight is None:
+        return _wick_moments(mat_a, vec_b, paired)
+    if mat_a.device.type != 'mps':
+        return _wick_moments(mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight)
+    degree = max(map(sum, paired))
+    if not degree:
+        return _wick_moments(mat_a, vec_b, paired, weight=weight)
+
+    # A singleton costs one unit of degree, a covariance costs two. Estimate the growth
+    # per variable, leaving 16 exponent bits of headroom in float32. Cap the seed boost at
+    # 120 bits. These are range heuristics, not a guarantee for arbitrary orders.
+    # The algebraic rescaling cancels identically, so only the shift estimator is detached.
+    bound = vec_b.detach().abs() + ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
+    log_bound = bound.clamp_min(2.0**-60).log2()
+    shift = (log_bound.abs() - 112.0 / degree).ceil().clamp(0, 120.0 / degree) * log_bound.sign()
+    shift = torch.maximum(shift, -shift.amax(-1, keepdim=True).clamp_min(0))
+    # For S_ii = 2**(-shift_i), W_r(S A S, S b) = 2**(-r @ shift) W_r(A, b).
+    # Moving a common factor into the seed also reduces the early reverse adjoints.
+    orders = torch.tensor(paired, device=shift.device, dtype=shift.dtype)
+    row_shift = (shift.unsqueeze(-2) * orders).sum(-1)
+    # A shared boost can underflow the final correction or its reverse gradient for
+    # a dim order requested alongside a bright one. Use the original seed in that case.
+    boost = torch.where(row_shift.amin(-1) < 0, 0.0, row_shift.amax(-1))
+    s = torch.exp2(-shift)
+    values = _wick_moments(
+        mat_a * s.unsqueeze(-1) * s.unsqueeze(-2),
+        vec_b * s,
+        paired,
+        weight=weight * torch.exp2(boost),
+    )
+    return values * torch.exp2(row_shift - boost.unsqueeze(-1))
+
+
 def _single_gaussian_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -1563,7 +1616,7 @@ def _single_gaussian_moments(
     seed = None if normalize else weight
     if normal_ordered:
         paired = [row + row for row in powers]
-        result = _wick_moments(mat_a, vec_b, paired, weight=seed).real.to(out_dtype)
+        result = _weighted_photon_wick(mat_a, vec_b, paired, seed).real.to(out_dtype)
     else:
         result = _gaussian_cumulant_photon_moments(
             mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype, weight=seed
@@ -1701,21 +1754,22 @@ def photon_number_moments_bosonic(
             normalize=normalize,
             out_dtype=out_dtype,
         )
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
-    acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
-    acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
-    mat_a = mat_a.to(acc_complex)
-    vec_b = vec_b.to(acc_complex)
-    weight_e = weight.to(acc_complex if weight.is_complex() else acc_real)
+    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
+    acc_real = torch.float64 if cov.device.type != 'mps' else out_dtype
+    weight_e = (
+        weight.to(acc_real)
+        if not weight.is_complex()
+        else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
+    )
     paired = [order + order for order in factorial_orders]
-    vals = _wick_moments(mat_a, vec_b, paired).reshape(batch, ncomb, len(factorial_orders))
-    weighted = (vals * weight_e[..., None]).sum(1)
+    vals = _weighted_photon_wick(mat_a, vec_b, paired, weight_e.reshape(-1))
+    weighted = vals.reshape(batch, ncomb, len(factorial_orders)).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return _combine_factorial_moments(
         fmap,
         powers,
-        total_weight.to(acc_real),
+        weight_e.sum(-1).real,
         normal_ordered=normal_ordered,
         centered=resolved_centered,
         normalize=normalize,

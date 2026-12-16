@@ -23,6 +23,7 @@ from .qmath import (
     _required_factorial_orders,
     _single_gaussian_moments,
     _single_gaussian_normalized_2nd,
+    _weighted_photon_wick,
     _wick_moments,
     _zero_weight_centered_second,
     _zero_weight_component_covariance,
@@ -824,7 +825,7 @@ def _photon_number_moments(
     ) -> dict[tuple[int, ...], torch.Tensor]:
         if not gen.naux:
             paired = [order + order for order in orders]
-            vals = (_wick_moments(gen.mat_a, gen.vec_b, paired) * gen.coeff_c.unsqueeze(-1)).sum(1)
+            vals = _weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
             return {order: vals[..., idx] for idx, order in enumerate(orders)}
         result: dict[tuple[int, ...], torch.Tensor] = {}
         for order in orders:
