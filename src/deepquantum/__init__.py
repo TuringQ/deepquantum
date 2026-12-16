@@ -12,6 +12,7 @@ from . import (
     channel,
     circuit,
     communication,
+    custatevec,
     cutting,
     distributed,
     gate,
