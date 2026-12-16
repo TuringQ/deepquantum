@@ -609,6 +609,20 @@ def test_fock_high_order_overflow_on_zero_probability():
     assert ket.grad is not None and torch.isfinite(ket.grad).all()
 
 
+@pytest.mark.parametrize(('device', 'order'), [('cpu', 500), ('mps', 60)])
+def test_fock_centered_vacuum_gradient_across_multiple_chunks(device, order):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    # Even the gradient between two power chunks can overflow the accumulation dtype.
+    ket = torch.zeros(1, 64, device=device, dtype=torch.cfloat)
+    ket[0, 0] = 1
+    ket.requires_grad_()
+    cir = dq.QumodeCircuit(1, 'vac', cutoff=64, basis=False).to(device)
+    cir(state=ket)
+    moment = cir.photon_number_moments(powers=[(order,)], centered=True)
+    torch.testing.assert_close(torch.autograd.grad(moment.sum(), ket)[0], torch.zeros_like(ket))
+
+
 def _rare_level_moment(t, k, **options):
     # p[35] = 1e-10 t is zero at t = 0, and the moment is linear in t with slope 1e-10 * 35**k.
     p = t.new_zeros(36)
@@ -634,6 +648,25 @@ def test_fock_directional_derivative_through_zero_probability(device):
         torch.testing.assert_close(tangent, slope, rtol=1e-5, atol=0)
     # Every level of the 36th factorial moment is below 36, so it vanishes before any product overflows.
     assert _rare_level_moment(one, 36, normal_ordered=True).item() == 0
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize('normal_ordered', [False, True])
+def test_fock_scaled_reverse_gradient_at_zero_probability(device, normal_ordered):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    # The level factor overflows float32, but the gradient of the scaled loss fits.
+    # Its slope must be the same at zero and at a small positive probability.
+    t = torch.tensor([0.0, 1e-10], device=device, requires_grad=True)
+    p = t.new_zeros(2, 36)
+    p[:, 0], p[:, 35] = 1 - t, t
+    cir = dq.QumodeCircuit(1, 'vac', cutoff=36, basis=False, den_mat=True).to(device)
+    cir(state=p.diag_embed().cfloat())
+    k = 35 if normal_ordered else 26
+    factor = math.factorial(35) if normal_ordered else 35**26
+    moment = cir.photon_number_moments(powers=[(k,)], normal_ordered=normal_ordered, normalize=False)
+    grad = torch.autograd.grad(1e-10 * moment.sum(), t)[0]
+    torch.testing.assert_close(grad, torch.full_like(t, 1e-10 * factor), rtol=1e-5, atol=0)
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
@@ -670,13 +703,12 @@ def test_fock_level_terms_with_float32_accumulation():
     from deepquantum.photonic.qmath import _fock_level_terms
 
     num = torch.arange(36, dtype=torch.float32)
-    limit = torch.finfo(torch.float32).max
 
     def total(t, k, falling=False):
         p = t.new_zeros(36)
         p[35] = 1e-10 * t
         p[0] = 1 - p[35]
-        return _fock_level_terms(p, num, k, falling=falling, limit=limit, max_base=35).sum()
+        return _fock_level_terms(p, num, k, falling=falling, max_base=35).sum()
 
     one, slope = torch.tensor(1.0), torch.tensor(1e-10 * 35.0**26)
     torch.testing.assert_close(total(one, 26), slope, rtol=1e-5, atol=0)

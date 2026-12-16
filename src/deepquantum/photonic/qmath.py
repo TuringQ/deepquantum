@@ -1723,31 +1723,30 @@ def photon_number_moments_bosonic(
 
 
 class _ReverseGradMask(torch.autograd.Function):
-    """Pass tangents through and suppress out-of-range reverse gradients on masked entries."""
+    """Pass tangents through and drop only out-of-range reverse gradients at zero entries."""
 
     @staticmethod
-    def forward(x: torch.Tensor, mask: torch.Tensor, limit: float | None) -> torch.Tensor:
-        return x.clone()
+    def forward(prob: torch.Tensor, limit: float) -> torch.Tensor:
+        return prob.view_as(prob)
 
     @staticmethod
     def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
-        ctx.save_for_backward(inputs[1])
-        ctx.limit = inputs[2]
+        prob, limit = inputs
+        ctx.limit = limit
+        ctx.save_for_backward(prob == 0)
 
     @staticmethod
-    def jvp(ctx: Any, dx: torch.Tensor, _dmask: Any, _dlimit: Any) -> torch.Tensor:
-        return dx
+    def jvp(ctx: Any, dprob: torch.Tensor, _dlimit: Any) -> torch.Tensor:
+        return dprob.view_as(dprob)
 
     @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None, None]:
-        (mask,) = ctx.saved_tensors
-        if ctx.limit is not None:
-            mask = mask & (grad.abs() > ctx.limit)
-        return grad.masked_fill(mask, 0), None, None
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        (zero,) = ctx.saved_tensors
+        return grad.masked_fill(zero & (grad.abs() > ctx.limit), 0), None
 
 
 def _fock_level_terms(
-    prob: torch.Tensor, base: torch.Tensor, k: int, *, falling: bool, limit: float, max_base: float
+    prob: torch.Tensor, base: torch.Tensor, k: int, *, falling: bool, max_base: float
 ) -> torch.Tensor:
     """Return ``prob * base**k``, or ``prob`` times the falling factorial of ``base``, for every Fock level.
 
@@ -1756,24 +1755,8 @@ def _fock_level_terms(
     overflows if the term does. Falling factorials drop the levels ``base < k`` first, whose factor is
     zero. Forward-mode tangents of ``prob`` go through the same products, so a zero probability keeps a
     finite directional derivative whenever it is representable.
-
-    In reverse mode, the derivative with respect to a probability is the factor itself. Where it exceeds
-    ``limit`` (the largest value of the output dtype), it cannot be represented and would meet zero
-    derivatives of zero probabilities as ``0 * inf = nan``; for zero probabilities only, that gradient is
-    dropped. All other entries keep their gradients.
     """
     enough = base >= k if falling else None
-    skip = None
-    # No factor exceeds max_base**k, so the guard is only needed when that bound is out of range.
-    if max_base > 1 and k * math.log(max_base) > math.log(limit):
-        with torch.no_grad():
-            if falling:
-                log_factor = torch.where(
-                    enough, torch.lgamma(base + 1) - torch.lgamma((base - k + 1).clamp_min(1)), -math.inf
-                )
-            else:
-                log_factor = k * base.abs().log()
-            skip = (prob == 0) & (log_factor > math.log(limit))
     # Each chunk of ``step`` factors has magnitude at most ``max_base**step``, which fits the dtype. Chunks are
     # built on ``base`` alone and applied to ``prob`` one at a time; usually a single chunk suffices.
     log_max = math.log(torch.finfo(prob.dtype).max)
@@ -1792,8 +1775,10 @@ def _fock_level_terms(
         terms = prob
         for start in range(0, k, step):
             terms = terms * base ** min(step, k - start)
-    if skip is not None and bool(skip.any()):
-        terms = _ReverseGradMask.apply(terms, skip, None)
+            # For centered powers the base also needs a gradient. An infinite incoming
+            # gradient times a zero term would contaminate the mean of the entire batch row.
+            if base.requires_grad and start + step < k:
+                terms = _ReverseGradMask.apply(terms, torch.finfo(prob.dtype).max)
     return terms
 
 
@@ -1892,11 +1877,13 @@ def photon_number_moments_fock(
         return second, first
 
     num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
-    # Gradients flow back to the probabilities in their own dtype, so larger factors are not representable.
-    limit = torch.finfo(out_dtype).max
 
     def eval_fock_powers(w_in: torch.Tensor, p_in: torch.Tensor, target_rows: list[tuple[int, ...]]) -> torch.Tensor:
         p_acc = p_in.to(acc_dtype)
+        # Check the accumulated gradient just before it flows back to the probability dtype.
+        # Upstream scaling can make even a very large joint factor representable.
+        if p_acc.requires_grad:
+            p_acc = _ReverseGradMask.apply(p_acc, torch.finfo(out_dtype).max)
         w_acc = w_in.to(acc_dtype)
         safe_w = torch.where(w_acc <= 0, torch.ones_like(w_acc), w_acc)
 
@@ -1921,11 +1908,6 @@ def photon_number_moments_fock(
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
             p_act = marg_acc(active)
-            # Even when each wire factor fits, their product can overflow on the way back
-            # to the state dtype. Inspect the joint adjoint before casting it back, without
-            # constructing a dense grid of joint factors or suppressing finite gradients.
-            if len(active) > 1 and cutoff > 2 and sum(row) * math.log(cutoff - 1) > math.log(limit):
-                p_act = _ReverseGradMask.apply(p_act, p_act == 0, limit)
             for wire in reversed(active):
                 shape = [1] * (p_act.ndim - 1) + [cutoff]
                 if resolved_centered:
@@ -1935,9 +1917,7 @@ def photon_number_moments_fock(
                 else:
                     base = num_acc.reshape(shape)
                 # |n - mean| <= cutoff - 1 for physical probabilities, as for raw and factorial moments.
-                terms = _fock_level_terms(
-                    p_act, base, row[wire], falling=normal_ordered, limit=limit, max_base=cutoff - 1
-                )
+                terms = _fock_level_terms(p_act, base, row[wire], falling=normal_ordered, max_base=cutoff - 1)
                 p_act = terms.sum(dim=-1)
             cols.append(p_act)
         return torch.stack(cols, dim=-1)

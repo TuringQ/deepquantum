@@ -2995,13 +2995,11 @@ class QumodeCircuit(Operation):
           :math:`|{-10}\rangle` (Poissonian, about :math:`1.1\times10^{10}`) already has a relative
           error of order one.
         - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
-          The derivative of a moment with respect to a level probability is that level's factor,
-          e.g. :math:`35^{26}\approx1.4\times10^{40}` for :math:`\langle\hat n^{26}\rangle` at level 35,
-          which exceeds float32. Forward values and forward-mode directional derivatives are not
-          limited by it and only overflow when they are not representable themselves (e.g. the
-          derivative :math:`10^{-10}\cdot35^{26}` when that probability is :math:`10^{-10}t`). In
-          reverse mode, an out-of-range factor of a zero probability is dropped (its gradient is
-          ``0``) instead of producing ``inf`` or ``nan``.
+          For example, the factor :math:`35^{26}\approx1.4\times10^{40}` in the raw 26th moment
+          exceeds float32. Scaling the loss by :math:`10^{-10}` gives a representable gradient
+          of :math:`10^{-10}\cdot35^{26}` even at zero probability. In reverse mode, a zero
+          probability's gradient is set to zero only when the accumulated gradient exceeds the
+          range of the probability dtype. Forward-mode directional derivatives are unaffected.
 
         Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
         the selected ``wires`` in output order):
