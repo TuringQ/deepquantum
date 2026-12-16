@@ -19,6 +19,7 @@ import deepquantum.photonic as dqp
 
 from .qmath import (
     _combine_factorial_moments,
+    _component_centered_moments,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _single_gaussian_moments,
@@ -918,6 +919,10 @@ def _photon_number_moments(
             out_dtype=out_dtype,
         )
 
+    if not generating.naux and centered:
+        return _component_centered_moments(
+            generating.mat_a, generating.vec_b, generating.coeff_c, powers, normalize=normalize, out_dtype=out_dtype
+        )
     gen_eval = generating
     if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':
         gen_eval = BargmannPolyExp._from_tensors(

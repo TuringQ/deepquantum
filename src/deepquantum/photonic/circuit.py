@@ -2981,7 +2981,8 @@ class QumodeCircuit(Operation):
 
         - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
           non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
-          cumulant recurrence for raw and central ``powers``. For high orders, gradients with respect
+          cumulant recurrence for raw and central ``powers``. For sums of Gaussian terms, central
+          moments use a common mean as in ``bosonic``. For high orders, gradients with respect
           to intermediate kernel coefficients can overflow complex64 even when the final gradient
           is finite. On CPU, call ``cir.to(torch.float64)`` before running the circuit. On MPS,
           scaling down the loss before differentiation and rescaling the resulting gradient can
@@ -2990,14 +2991,9 @@ class QumodeCircuit(Operation):
           higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
           normally ordered moments use the ladder Wick recurrence, both without Fock truncation.
         - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
-          full state. A single real component uses the Gaussian cumulant recurrence. With several
-          components, high-order central moments of bright states whose components have similar
-          mean photon numbers cancel terms of order :math:`\bar n^k` and lose relative accuracy of
-          roughly :math:`\epsilon\,\bar n^k` divided by the moment, where :math:`\epsilon` is the
-          machine epsilon of the accumulation dtype: float64, except on MPS, which accumulates in
-          float32. On MPS the 8th central moment of an equal mixture of :math:`|{+10}\rangle` and
-          :math:`|{-10}\rangle` (Poissonian, about :math:`1.1\times10^{10}`) already has a relative
-          error of order one.
+          full state. For positive total weight, central moments use each component's cumulants
+          shifted to the common mean. Strong cancellation between signed or complex weights can
+          still limit accuracy, especially when the total weight is near zero.
         - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
           For example, the factor :math:`35^{26}\approx1.4\times10^{40}` in the raw 26th moment
           exceeds float32. Scaling the loss by :math:`10^{-10}` gives a representable gradient
