@@ -69,6 +69,11 @@ docs = [
     'sphinx',
     'turingq-sphinx-theme',
 ]
+qchem = [
+    'openfermion',
+    'openfermionpyscf',
+    'pyscf',
+]
 
 [project.urls]
 Homepage = 'https://deepquantum.turingq.com/'
