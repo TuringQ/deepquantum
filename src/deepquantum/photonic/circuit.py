@@ -4126,6 +4126,24 @@ class QumodeCircuit(Operation):
         dic_mzi = mzi_info[1]
         phase_angle = mzi_info[0]['phase_angle']
         assert len(phase_angle) == len(wires), 'Please check wires'
+
+        # Match the initial state first, then the optical gates for an integral Fock basis state.
+        # Hardware model parameters may use a different precision and device.
+        reference = next(
+            (
+                t
+                for module in (self.init_state, self.operators)
+                for t in itertools.chain(module.parameters(), module.buffers())
+                if t.is_floating_point() or t.is_complex()
+            ),
+            None,
+        )
+
+        def to_gate_input(angle: Any) -> Any:
+            if reference is None:
+                return angle
+            return torch.as_tensor(angle, dtype=reference.real.dtype, device=reference.device)
+
         wires1 = wires[1::2]
         wires2 = wires[2::2]
         shift = wires[0]  # clements decomposition starts from 0
@@ -4134,14 +4152,14 @@ class QumodeCircuit(Operation):
                 idx = i // 2
                 for j in range(len(wires1)):
                     phi, theta = dic_mzi[(wires1[j] - 1 - shift, wires1[j] - shift)][idx]
-                    self.mzi(wires=[wires1[j] - 1, wires1[j]], inputs=[theta, phi])
+                    self.mzi(wires=[wires1[j] - 1, wires1[j]], inputs=[to_gate_input(theta), to_gate_input(phi)])
             else:
                 idx = (i - 1) // 2
                 for j in range(len(wires2)):
                     phi, theta = dic_mzi[(wires2[j] - 1 - shift, wires2[j] - shift)][idx]
-                    self.mzi(wires=[wires2[j] - 1, wires2[j]], inputs=[theta, phi])
+                    self.mzi(wires=[wires2[j] - 1, wires2[j]], inputs=[to_gate_input(theta), to_gate_input(phi)])
         for wire in wires:
-            self.ps(wires=wire, inputs=phase_angle[wire - shift])
+            self.ps(wires=wire, inputs=to_gate_input(phase_angle[wire - shift]))
 
     def s(self, wires: int, r: Any = None, theta: Any = None, encode: bool = False) -> None:
         """Add a squeezing gate."""

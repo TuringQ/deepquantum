@@ -23,68 +23,54 @@ class Clements(QumodeCircuit):
     ) -> None:
         super().__init__(nmode=nmode, init_state=init_state, cutoff=cutoff, basis=basis, name='Clements')
         self.phi_first = phi_first
-        wires1 = self.wires[1::2]
-        wires2 = self.wires[2::2]
-        if not phi_first:
-            for wire in self.wires:
+        for kind, wire in self._layout():
+            if kind == 'ps':
                 self.ps(wire, encode=True)
-        for i in range(nmode):
-            if i % 2 == 0:
-                for j in range(len(wires1)):
-                    self.mzi([wires1[j] - 1, wires1[j]], phi_first=phi_first, encode=True)
             else:
-                for j in range(len(wires2)):
-                    self.mzi([wires2[j] - 1, wires2[j]], phi_first=phi_first, encode=True)
-        if phi_first:
-            for wire in self.wires:
-                self.ps(wire, encode=True)
+                self.mzi([wire, wire + 1], phi_first=phi_first, encode=True)
+
+    def _layout(self) -> list[tuple[str, int]]:
+        """List the gates in circuit order as ``('ps', wire)`` or ``('mzi', wire)`` acting on ``(wire, wire + 1)``.
+
+        The MZI layers alternate between the pairs ``(0, 1), (2, 3), ...`` and ``(1, 2), (3, 4), ...``, starting
+        with the first kind. The phase shifters come after the MZIs if ``phi_first`` and before them otherwise.
+        """
+        mzis = [('mzi', wire) for layer in range(self.nmode) for wire in range(layer % 2, self.nmode - 1, 2)]
+        shifters = [('ps', wire) for wire in range(self.nmode)]
+        return mzis + shifters if self.phi_first else shifters + mzis
 
     def dict2data(self, angle_dict: dict, dtype: torch.dtype = torch.float) -> torch.Tensor:
-        """Convert the dictionary of angles to the input data for the circuit."""
-        angle_dict = angle_dict.copy()
-        for key in angle_dict:
-            angle = angle_dict[key]
-            if not isinstance(angle, torch.Tensor):
-                angle = torch.tensor(angle)
-            angle_dict[key] = angle.reshape(-1)
+        """Convert the phase-shifter dictionary of a decomposition to the input data for the circuit.
+
+        Use the ``dic_pos`` returned by :meth:`~deepquantum.photonic.decompose.UnitaryDecomposer.decomp` with
+        ``'cssr'`` for ``phi_first=True`` or ``'cssl'`` for ``phi_first=False``.
+
+        Args:
+            angle_dict: Mapping from ``(mode, column)`` to an angle, where column ``k`` is the ``k``-th phase
+                shifter on that mode. Angles can be numbers or tensors of shape ``()`` or ``(batch,)``.
+            dtype: The dtype of the returned data. Tensor angles keep their device even when
+                the default device differs. Default: ``torch.float``
+
+        Returns:
+            A tensor of shape ``(nmode**2,)`` for scalar angles or ``(batch, nmode**2)`` for angles of shape
+            ``(batch,)``, ordered like the encoded gates of the circuit with ``(theta, phi)`` for each MZI.
+        """
+        angles = {
+            key: angle.to(dtype=dtype) if isinstance(angle, torch.Tensor) else torch.as_tensor(angle, dtype=dtype)
+            for key, angle in angle_dict.items()
+        }
+        columns = [0] * self.nmode
         data = []
-        columns = np.array([0] * self.nmode)
-        wires1 = self.wires[1::2]
-        wires2 = self.wires[2::2]
-        if not self.phi_first:
-            for i in range(self.nmode):
-                data.append(angle_dict[(i, columns[i])])
-                columns[i] += 1
-        for i in range(self.nmode):
-            if i % 2 == 0:
-                for j in range(len(wires1)):
-                    wire = wires1[j] - 1
-                    if self.phi_first:
-                        phi = angle_dict[(wire, columns[wire])]
-                        theta = angle_dict[(wire, columns[wire] + 1)]
-                    else:
-                        theta = angle_dict[(wire, columns[wire])]
-                        phi = angle_dict[(wire, columns[wire] + 1)]
-                    data.append(theta)
-                    data.append(phi)
-                    columns[wire] += 2
+        for kind, wire in self._layout():
+            if kind == 'ps':
+                data.append(angles[(wire, columns[wire])])
+                columns[wire] += 1
             else:
-                for j in range(len(wires2)):
-                    wire = wires2[j] - 1
-                    if self.phi_first:
-                        phi = angle_dict[(wire, columns[wire])]
-                        theta = angle_dict[(wire, columns[wire] + 1)]
-                    else:
-                        theta = angle_dict[(wire, columns[wire])]
-                        phi = angle_dict[(wire, columns[wire] + 1)]
-                    data.append(theta)
-                    data.append(phi)
-                    columns[wire] += 2
-        if self.phi_first:
-            for i in range(self.nmode):
-                data.append(angle_dict[(i, columns[i])])
-                columns[i] += 1
-        return torch.cat(data).to(dtype)
+                first, second = angles[(wire, columns[wire])], angles[(wire, columns[wire] + 1)]
+                # 'cssr' lists (phi, theta) for each MZI and 'cssl' lists (theta, phi); the circuit takes (theta, phi).
+                data += [second, first] if self.phi_first else [first, second]
+                columns[wire] += 2
+        return torch.stack(data, dim=-1)
 
 
 class GaussianBosonSampling(QumodeCircuit):
