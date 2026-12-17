@@ -1,0 +1,114 @@
+"""Analytic conversions between Gaussian sums and Bargmann density kernels."""
+
+import math
+
+import torch
+
+import deepquantum.photonic as dqp
+
+from ..bargmann import BargmannPolyExp
+from ..state import BargmannState, BosonicState
+
+
+def _basis(nmode: int, ref: torch.Tensor) -> torch.Tensor:
+    """Unitary change of basis from xxpp to ket/bra order, without the quadrature scale."""
+    eye = torch.eye(nmode, dtype=ref.dtype, device=ref.device)
+    top = torch.cat([eye, 1j * eye], dim=-1)
+    return torch.cat([top, top.conj()]) / math.sqrt(2)
+
+
+def _gaussian_inverse(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the inverse and log square root of the determinant of a real positive matrix."""
+    chol, info = torch.linalg.cholesky_ex(matrix)
+    if bool(info.any()):
+        raise ValueError('A singular or nonpositive Gaussian cannot be converted')
+    return torch.cholesky_inverse(chol), chol.diagonal(dim1=-2, dim2=-1).log().sum(-1)
+
+
+def _weight(coeff: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
+    """Split the exponential to avoid overflow when compensated by a tiny coefficient."""
+    factor = (exponent / 2).exp()
+    result = coeff * factor * factor
+    if not bool(torch.isfinite(result).all()) or bool(((coeff != 0) & (result == 0)).any()):
+        raise ValueError('Gaussian coefficient out of range; use higher precision or keep the original representation')
+    return result
+
+
+def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
+    r"""Convert a BosonicState (including GKPState) to a Bargmann density kernel.
+
+    Each term retains its complex weight and mean. With the unitary basis change
+    :math:`W` of :func:`deepquantum.photonic.bargmann.gaussian_to_bargmann`,
+    :math:`s=2\kappa^2/\hbar, G=sV+I/2` and :math:`x=\sqrt{s}\,d`, the parameters are
+
+    .. math::
+
+        A=W(I-G^{-1})W^T,\quad b=WG^{-1}x,\quad
+        c=w\,\exp(-x^T G^{-1} x/2)/\sqrt{\det G}.
+
+    The transpose in the exponent is essential for complex interference terms.
+    No Fock cutoff, renormalization or assumption of purity enters the conversion.
+
+    Args:
+        state: Gaussian sum in xxpp order, using the current photonic units.
+
+    Raises:
+        ValueError: Covariances are not real symmetric positive definite or the
+            weighted kernel coefficients exceed the working precision.
+    """
+    cov, mean, weight = state.cov, state.mean, state.weight
+    dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
+    scale = 2 * dqp.kappa**2 / dqp.hbar
+    x = mean.to(dtype) * math.sqrt(scale) + 0j
+    tol = 100 * torch.finfo(x.real.dtype).eps
+    if cov.is_complex() or not torch.allclose(cov, cov.mT, atol=tol, rtol=tol):
+        raise ValueError('Bosonic components require real symmetric covariance matrices')
+    cov = cov.to(x.real.dtype)
+    if bool(torch.linalg.cholesky_ex(cov).info.any()):
+        raise ValueError('Bosonic components require positive definite covariance matrices')
+    eye = torch.eye(2 * state.nmode, dtype=cov.dtype, device=cov.device)
+    basis = _basis(state.nmode, x)
+    inv, log_det = _gaussian_inverse(scale * cov + eye / 2)
+    linear = inv.to(x.dtype) @ x
+    mat_a = basis @ (eye - inv).to(x.dtype) @ basis.mT
+    vec_b = (basis @ linear).squeeze(-1)
+    coeff_c = _weight(weight, -log_det - (x * linear).sum((-2, -1)) / 2)
+    # BosonicState permits one shared covariance for all terms, e.g. for GKP states.
+    shape = coeff_c.shape
+    poly = BargmannPolyExp(mat_a.expand(*shape, -1, -1), vec_b.expand(*shape, -1), coeff_c)
+    return BargmannState(poly, den_mat=True, cutoff=state.cutoff)
+
+
+def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
+    """Convert an exponential Bargmann state to a sum of Gaussians without a Fock cutoff.
+
+    Kets are promoted to density operators, including all coherent cross terms.
+    The input is unchanged if conversion is not possible.
+
+    Args:
+        state: Bargmann ket or density operator in the current photonic units.
+
+    Raises:
+        ValueError: The kernel needs auxiliary derivatives, a complex or nonpositive
+            covariance, or coefficients outside the working precision.
+    """
+    if state.polyexp.naux:
+        raise ValueError('Auxiliary derivatives cannot be represented by a plain BosonicState')
+    dm = state.to_dm()
+    if not state.den_mat and bool((dm.coeff_c.count_nonzero(1) != state.coeff_c.count_nonzero(1).square()).any()):
+        raise ValueError('Ket outer product underflow; use higher precision or keep the original ket')
+    scale = 2 * dqp.kappa**2 / dqp.hbar
+    basis = _basis(dm.nmode, dm.mat_a)
+    eye = torch.eye(2 * dm.nmode, dtype=dm.mat_a.real.dtype, device=dm.mat_a.device)
+    precision = eye - basis.mH @ dm.mat_a @ basis.conj()
+    tol = 100 * torch.finfo(precision.real.dtype).eps
+    if bool((precision.imag.abs() > tol * (1 + precision.real.abs())).any()):
+        raise ValueError('A complex covariance cannot be represented by BosonicState')
+    gamma, log_det = _gaussian_inverse(precision.real)
+    cov = (gamma - eye / 2) / scale
+    if bool(torch.linalg.cholesky_ex(cov).info.any()):
+        raise ValueError('Bosonic components require positive definite covariance matrices')
+    linear = basis.mH @ dm.vec_b.unsqueeze(-1)
+    x = gamma.to(linear.dtype) @ linear
+    weight = _weight(dm.coeff_c, (x * linear).sum((-2, -1)) / 2 - log_det)
+    return BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff)

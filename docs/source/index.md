@@ -21,6 +21,7 @@ quick_start/introduction_cn.md
 quick_start/basic_usage_cn.md
 quick_start/basic_examples_cn.md
 quick_start/gpu_simulation.md
+quick_start/gkp_resources_cn.md
 ```
 
 ```{toctree}

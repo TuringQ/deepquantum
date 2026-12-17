@@ -260,6 +260,12 @@ class BargmannPolyExp:
             raise ValueError('One positive cutoff is required for each free variable')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         aux_shape = self.aux_shape
+        # A Fock tensor lifted by fock_to_bargmann already contains all Taylor
+        # coefficients. Avoid an O(cutoff^4) recurrence for imported density matrices.
+        if aux_shape == cutoffs and self.nfree > 0 and not self.mat_a.requires_grad and not self.vec_b.requires_grad:
+            exchange = torch.eye(self.nvar, dtype=self.dtype, device=self.device).roll(self.nfree, dims=0)
+            if torch.equal(self.mat_a, exchange.expand_as(self.mat_a)) and not self.vec_b.count_nonzero():
+                return self.coeff_c.sum(1)
         bounds = cutoffs + aux_shape
         ones = self.mat_a.new_ones(batch * nlin)
         # Explicit sizes: with no variables left (nvar == 0) a reshape with -1 would be ambiguous.
