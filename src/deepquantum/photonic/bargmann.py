@@ -17,7 +17,20 @@ from torch.nn import functional
 
 import deepquantum.photonic as dqp
 
-from .qmath import _wick_moments, fock_combinations, quadrature_to_ladder
+from .qmath import (
+    _combine_factorial_moments,
+    _component_centered_moments,
+    _ladder_photon_number_moments_2nd,
+    _required_factorial_orders,
+    _single_gaussian_moments,
+    _single_gaussian_normalized_2nd,
+    _weighted_photon_wick,
+    _wick_moments,
+    _zero_weight_centered_second,
+    _zero_weight_component_covariance,
+    fock_combinations,
+    quadrature_to_ladder,
+)
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
@@ -770,6 +783,162 @@ def _homodyne_moments(
     projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c)
     indices = [tuple(i for i, n in enumerate(row) for _ in range(n)) for row in powers]
     return torch.stack([_bargmann_derivative(projected, term) for term in indices], dim=-1).real
+
+
+def _generating_weight(generating: BargmannPolyExp) -> torch.Tensor:
+    r"""Evaluate the state weight :math:`G(0, 0) = \operatorname{Tr}\rho` of a moment generating function."""
+    if not generating.naux:
+        # Each Gaussian term equals its coefficient at the origin.
+        return generating.coeff_c.sum(1).real
+    return _bargmann_derivative(generating, ()).real
+
+
+def _photon_number_moments(
+    generating: BargmannPolyExp,
+    powers: list[tuple[int, ...]] | None,
+    weight: torch.Tensor,
+    *,
+    normal_ordered: bool,
+    centered: bool,
+    normalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
+    r"""Evaluate 2nd-order or arbitrary higher-order photon-number moments from :math:`G(s, t)`.
+
+    Differentiating the generating function :math:`G(s, t)` from :func:`_moment_generating`
+    :math:`k_i` times with respect to both :math:`s_i` and :math:`t_i` at the origin yields the
+    exact unnormalized factorial moment without a Fock cutoff:
+
+    .. math::
+
+        \left.\left(\prod_i \frac{\partial^{2k_i}}{\partial s_i^{k_i}\,\partial t_i^{k_i}}\right)
+        G(s, t)\right|_{s=t=0}
+        = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i} \hat a_i^{k_i}\right].
+
+    The mixed partial derivatives act on the same :math:`G`; the result is the joint moment, not a
+    product of single-mode moments.
+    """
+    nwire = generating.nfree // 2
+    weight_real = weight.real
+    out_dtype = weight_real.dtype
+
+    def eval_factorial(
+        gen: BargmannPolyExp, w_eval: torch.Tensor, orders: list[tuple[int, ...]]
+    ) -> dict[tuple[int, ...], torch.Tensor]:
+        if not gen.naux:
+            paired = [order + order for order in orders]
+            vals = _weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
+            return {order: vals[..., idx] for idx, order in enumerate(orders)}
+        result: dict[tuple[int, ...], torch.Tensor] = {}
+        for order in orders:
+            positions = tuple(i for i, k in enumerate(order) for _ in range(k)) + tuple(
+                i + nwire for i, k in enumerate(order) for _ in range(k)
+            )
+            result[order] = w_eval.to(gen.dtype) if not positions else _bargmann_derivative(gen, positions)
+        return result
+
+    if powers is None:
+        if not bool(torch.isfinite(weight_real).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((weight_real <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        if not generating.naux:
+            cov_c, g2_c, first_c = _ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b)
+            if normalize and generating.nlin == 1:
+                return _single_gaussian_normalized_2nd(
+                    cov_c[:, 0].real, g2_c[:, 0].real, first_c[:, 0].real, weight_real, normal_ordered, centered
+                )
+            coeff = generating.coeff_c
+            first = (first_c * coeff[..., None]).sum(1).real
+            if normal_ordered:
+                second = (g2_c * coeff[..., None, None]).sum(1).real
+            elif centered and generating.nlin == 1:
+                # A single Gaussian term has no conical singularity at zero weight: its unnormalized
+                # covariance is the weight times the term covariance, which is linear in the weight.
+                second = (cov_c * coeff[..., None, None]).sum(1).real
+            elif centered:
+                denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
+                mean_norm = first / denom[:, None]
+                diff = first_c - mean_norm[:, None, :]
+                second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
+                if not normalize and bool((weight_real == 0).any()):
+                    second = _zero_weight_component_covariance(second, weight_real, cov_c, first_c, coeff)
+            else:
+                raw_c = g2_c + first_c.diag_embed()
+                second = (raw_c * coeff[..., None, None]).sum(1).real
+            if normalize:
+                second = second / weight_real[:, None, None]
+                first = first / weight_real[:, None]
+            return second, first
+        orders: list[tuple[int, ...]] = []
+        unit_orders = [tuple(1 if j == i else 0 for j in range(nwire)) for i in range(nwire)]
+        sq_orders = [tuple(2 if j == i else 0 for j in range(nwire)) for i in range(nwire)]
+        orders.extend(unit_orders)
+        orders.extend(sq_orders)
+        pair_orders: dict[tuple[int, int], tuple[int, ...]] = {}
+        for i in range(nwire):
+            for j in range(i + 1, nwire):
+                pair = tuple(1 if m in (i, j) else 0 for m in range(nwire))
+                pair_orders[(i, j)] = pair
+                orders.append(pair)
+        fmap = eval_factorial(generating, weight, orders)
+        first = torch.stack([fmap[u].real for u in unit_orders], dim=-1)
+        g2 = first.new_zeros(first.shape[0], nwire, nwire)
+        for i in range(nwire):
+            g2[:, i, i] = fmap[sq_orders[i]].real
+            for j in range(i + 1, nwire):
+                val = fmap[pair_orders[(i, j)]].real
+                g2[:, i, j] = val
+                g2[:, j, i] = val
+        if normal_ordered:
+            second = g2
+        elif centered:
+            denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
+            second = (g2 - first.unsqueeze(-1) * (first / denom[:, None]).unsqueeze(-2)) + first.diag_embed()
+            if not normalize and bool((weight_real == 0).any()):
+                second = _zero_weight_centered_second(second, weight_real, g2 + first.diag_embed(), first)
+        else:
+            second = g2 + first.diag_embed()
+        if normalize:
+            second = second / weight_real[:, None, None]
+            first = first / weight_real[:, None]
+        return second, first
+
+    if not generating.naux and generating.nlin == 1:
+        if not bool(torch.isfinite(weight_real).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((weight_real <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        return _single_gaussian_moments(
+            generating.mat_a[:, 0],
+            generating.vec_b[:, 0],
+            weight_real,
+            powers,
+            centered=centered,
+            normal_ordered=normal_ordered,
+            normalize=normalize,
+            out_dtype=out_dtype,
+        )
+
+    if not generating.naux and centered:
+        return _component_centered_moments(
+            generating.mat_a, generating.vec_b, generating.coeff_c, powers, normalize=normalize, out_dtype=out_dtype
+        )
+    gen_eval = generating
+    if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':
+        gen_eval = BargmannPolyExp._from_tensors(
+            generating.mat_a.to(torch.complex128),
+            generating.vec_b.to(torch.complex128),
+            generating.coeff_c.to(torch.complex128),
+        )
+    # Central moments cancel terms of order mean**k, so a relative weight error eps becomes an absolute
+    # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
+    # precision as the factorial moments instead of upcasting the lower-precision state weight.
+    w_eval = _generating_weight(gen_eval)
+    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
+    fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
+    return _combine_factorial_moments(
+        fmap, powers, w_eval, normal_ordered=normal_ordered, centered=centered, normalize=normalize
+    ).to(out_dtype)
 
 
 # Conditional Fock readout for Gaussian states
