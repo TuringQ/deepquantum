@@ -65,6 +65,7 @@ from .qmath import (
     _project_quadrature_moments,
     _quadrature_angles,
     _quadrature_moments_from_raw,
+    _resolve_photon_moment_options,
     _wick_moments,
     align_shape,
     fock_combinations,
@@ -72,6 +73,9 @@ from .qmath import (
     permanent,
     photon_number_mean_var_cv,
     photon_number_mean_var_fock,
+    photon_number_moments_bosonic,
+    photon_number_moments_fock,
+    photon_number_moments_gaussian,
     product_factorial,
     quadrature_mean_fock,
     quadrature_moments_fock,
@@ -497,7 +501,7 @@ class QumodeCircuit(Operation):
                 result = self._forward_cv(data, state, is_prob, detector, stepwise or bool(self.sources))
             else:
                 result = self._forward_bargmann(data, state, is_prob)
-        if self.backend == 'gaussian':
+        if self.backend in ('gaussian', 'bosonic'):
             self._state_units = (dqp.hbar, dqp.kappa)
         self._state_detector = detector
         return result
@@ -2937,6 +2941,221 @@ class QumodeCircuit(Operation):
             exp = exp.reshape(batch, nwire)
             var = var.reshape(batch, nwire)
         return exp, var
+
+    @overload
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: None = None,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: Sequence[Sequence[int]] | torch.Tensor,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> torch.Tensor: ...
+
+    @_loss_readout
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: Sequence[Sequence[int]] | torch.Tensor | None = None,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
+        r"""Get 2nd-order photon-number correlations or arbitrary higher-order photon-number moments.
+
+        Dispatches by backend to compute exact photon-number moments (PNR operator semantics, not
+        threshold/click counts) from the latest forward state:
+
+        - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
+          non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
+          cumulant recurrence for raw and central ``powers``. For sums of Gaussian terms, central
+          moments use a common mean as in ``bosonic``. For high orders, gradients with respect
+          to intermediate kernel coefficients can overflow complex64 even when the final gradient
+          is finite. On CPU, call ``cir.to(torch.float64)`` before running the circuit. On MPS,
+          scaling down the loss before differentiation and rescaling the resulting gradient can
+          help if the intermediate gradients remain representable.
+        - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations. For arbitrary
+          higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
+          normally ordered moments use the ladder Wick recurrence, both without Fock truncation.
+        - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
+          full state. For positive total weight, central moments use each component's cumulants
+          shifted to the common mean. Strong cancellation between signed or complex weights can
+          still limit accuracy, especially when the total weight is near zero.
+        - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
+          For example, the factor :math:`35^{26}\approx1.4\times10^{40}` in the raw 26th moment
+          exceeds float32. Scaling the loss by :math:`10^{-10}` gives a representable gradient
+          of :math:`10^{-10}\cdot35^{26}` even at zero probability. In reverse mode, a zero
+          probability's gradient is set to zero only when the accumulated gradient exceeds the
+          range of the probability dtype. Forward-mode directional derivatives are unaffected.
+
+        Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
+        the selected ``wires`` in output order):
+
+        - **Default 2nd-order mode** (``powers=None``): returns ``(second, mean)`` of shapes
+          ``(batch, K, K)`` and ``(batch, K)``, where ``mean`` is :math:`\langle\hat n_{w_i}\rangle`
+          and ``second`` contains all pairwise 2nd-order moments:
+
+          - ``normal_ordered=False, centered=True`` (default): covariance
+            :math:`\operatorname{Cov}(\hat n_{w_i},\hat n_{w_j}) = \langle\hat n_{w_i}\hat n_{w_j}\rangle -
+            \langle\hat n_{w_i}\rangle\langle\hat n_{w_j}\rangle`.
+          - ``normal_ordered=False, centered=False``: raw 2nd moment
+            :math:`\langle\hat n_{w_i}\hat n_{w_j}\rangle`.
+          - ``normal_ordered=True``: normally ordered 2nd-order correlation
+            :math:`G^{(2)}_{ij} = \langle\hat a_{w_i}^\dagger\hat a_{w_j}^\dagger\hat a_{w_i}\hat a_{w_j}\rangle
+            = \langle\hat n_{w_i}\hat n_{w_j}\rangle - \delta_{ij}\langle\hat n_{w_i}\rangle`
+            (the numerator of :math:`g^{(2)}_{ij}`).
+
+        - **Arbitrary-order sparse mode** (``powers`` provided): specifies individual multi-mode
+          monomials instead of forming a dense :math:`K^d` tensor. Each row
+          :math:`(k_0,\dots,k_{K-1})` of nonnegative integers gives the exponent on each selected
+          wire (in ``wires`` order; total order :math:`\sum_i k_i`), returning a real tensor of
+          shape ``(batch, len(powers))`` whose column :math:`m` evaluates:
+
+          - ``normal_ordered=False, centered=False`` (default): raw moment
+            :math:`\langle\prod_i \hat n_{w_i}^{k_i}\rangle`, e.g. ``(2, 1, 0)`` computes
+            :math:`\langle\hat n_{w_0}^2 \hat n_{w_1}\rangle` and ``(1, 1, 1)`` computes
+            :math:`\langle\hat n_{w_0}\hat n_{w_1}\hat n_{w_2}\rangle`.
+          - ``normal_ordered=True``: normally ordered factorial moment
+            :math:`\langle\prod_i (\hat a_{w_i}^\dagger)^{k_i}\hat a_{w_i}^{k_i}\rangle =
+            \langle\prod_i \hat n_{w_i}(\hat n_{w_i}-1)\cdots(\hat n_{w_i}-k_i+1)\rangle`, e.g.
+            ``(2, 1)`` computes :math:`\langle\hat n_{w_0}(\hat n_{w_0}-1)\hat n_{w_1}\rangle`
+            (for :math:`G^{(k)}`, :math:`g^{(k)}`, and multi-photon coincidence rates).
+          - ``normal_ordered=False, centered=True``: central moment
+            :math:`\langle\prod_i (\hat n_{w_i}-\bar n_{w_i})^{k_i}\rangle` around the normalized
+            mode means :math:`\bar n_{w_i}=\langle\hat n_{w_i}\rangle`, e.g. ``(3, 0)`` computes
+            the 3rd central moment (skewness numerator) of mode :math:`w_0`.
+
+          An all-zero row ``(0, ..., 0)`` evaluates to ``1`` when ``normalize=True``, or to the
+          unnormalized state weight :math:`\operatorname{Tr}\rho` when ``normalize=False``.
+
+        Args:
+            wires: Distinct spatial modes in output order. Columns of ``powers`` align positionally
+                with ``wires``. Default: ``None`` (all modes in wire order)
+            powers: Optional 2D sequence or integer tensor of shape ``(n_terms, len(wires))`` with
+                nonnegative integer exponents in ``wires`` order. Each row requests one moment term
+                of total order :math:`\sum_i k_i`. When ``None``, returns the full 2nd-order
+                matrix and 1st-order mean pair. Default: ``None``
+            normal_ordered: If ``True``, compute normally ordered factorial moments
+                :math:`\langle\prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\rangle` (i.e.
+                :math:`G^{(2)}_{ij}` when ``powers=None``, or higher-order :math:`G^{(k)}`
+                numerators when ``powers`` is provided) instead of ordinary :math:`\hat n_i`
+                powers. Mutually exclusive with ``centered=True``. Default: ``False``
+            centered: If ``True``, subtract the normalized mode mean
+                :math:`\bar n_i = \langle\hat n_i\rangle` from each factor (giving covariance when
+                ``powers=None`` or central moments :math:`\langle\prod_i(\hat n_i-\bar n_i)^{k_i}\rangle`
+                when ``powers`` is provided). When ``None``, defaults to ``True`` for the default
+                2nd-order pair (``powers is None`` and ``normal_ordered=False``) and ``False``
+                when ``powers`` is provided or ``normal_ordered=True``. Mutually exclusive with
+                ``normal_ordered=True``. Default: ``None``
+            normalize: Divide by the state weight :math:`\operatorname{Tr}\rho`, which must then
+                be positive for every batch entry. With ``normalize=False``, raw unnormalized
+                moments add over mutually exclusive post-selected branches. Unnormalized centered
+                moments of order :math:`\ge 2` have a conical singularity at zero state weight:
+                forward evaluation returns ``0`` and forward-mode JVP yields the directional right
+                derivative. In general the right derivative depends on the direction in which the
+                state leaves zero, so no linear gradient holds for every perturbation, and
+                reverse-mode gradients are ``nan`` on zero-weight entries (use ``centered=False`` or
+                ``normal_ordered=True`` for reverse-mode differentiation through zero-weight
+                branches). A single Gaussian component (one ``bosonic`` component or one
+                ``bargmann`` Gaussian term) is the exception: its weighted central moments are the
+                weight times those of the component, linear in the weight, so reverse mode is
+                defined there as well. Default: ``True``
+
+        Returns:
+            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
+            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
+            provided.
+
+        Examples:
+            >>> cov, mean = cir.photon_number_moments(wires=[0, 1, 2])
+            >>> g2_num, mean = cir.photon_number_moments(wires=[0, 1, 2], normal_ordered=True)
+            >>> # Request specific 3rd- and 4th-order terms in wires order:
+            >>> #   (1, 1, 1) -> <n0 n1 n2>
+            >>> #   (2, 1, 0) -> <n0 (n0 - 1) n1>  (when normal_ordered=True)
+            >>> #   (2, 2, 0) -> <n0 (n0 - 1) n1 (n1 - 1)>
+            >>> g_high = cir.photon_number_moments(
+            ...     wires=[0, 1, 2],
+            ...     powers=[(1, 1, 1), (2, 1, 0), (2, 2, 0)],
+            ...     normal_ordered=True,
+            ... )
+            >>> # 3rd central moment of mode 0 and 2nd-order mixed central moment:
+            >>> central = cir.photon_number_moments(
+            ...     wires=[0, 1],
+            ...     powers=[(3, 0), (1, 1)],
+            ...     centered=True,
+            ... )
+        """
+        if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
+            raise NotImplementedError(
+                'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
+                '(Bargmann TDM delay loops are supported on current spatial outputs)'
+            )
+        if self.backend == 'fock' and self.basis:
+            raise NotImplementedError('Fock photon-number moments require basis=False')
+        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        wires = self.wires if wires is None else wires
+        state = self._get_output_state()
+        if self.backend in ('gaussian', 'bosonic') and self._state_units != (dqp.hbar, dqp.kappa):
+            raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
+        if self.backend == 'bargmann':
+            if self._with_delay:
+                wires = [self._unroll_dict[w][-1] for w in _moment_wires(wires, self.nmode)]
+            return state.photon_number_moments(
+                wires,
+                powers=powers,
+                normal_ordered=normal_ordered,
+                centered=resolved_centered,
+                normalize=normalize,
+            )
+        selected = _moment_wires(wires, self.nmode)
+        terms = None if powers is None else _moment_powers(powers, len(selected))
+        if self.backend == 'fock':
+            return photon_number_moments_fock(
+                state,
+                self.nmode,
+                self.cutoff,
+                selected,
+                self.den_mat,
+                powers=terms,
+                normal_ordered=normal_ordered,
+                centered=resolved_centered,
+                normalize=normalize,
+            )
+        if self.backend == 'gaussian':
+            return photon_number_moments_gaussian(
+                state[0],
+                state[1],
+                selected,
+                powers=terms,
+                normal_ordered=normal_ordered,
+                centered=resolved_centered,
+                normalize=normalize,
+            )
+        if self.backend == 'bosonic':
+            return photon_number_moments_bosonic(
+                state[0],
+                state[1],
+                state[2],
+                selected,
+                powers=terms,
+                normal_ordered=normal_ordered,
+                centered=resolved_centered,
+                normalize=normalize,
+            )
+        raise NotImplementedError(f'photon_number_moments does not support backend {self.backend!r}')
 
     def _quadrature_settings(self, wires: int | list[int] | None, phi: Any) -> tuple[list[int], Any]:
         """Resolve terminal quadrature coordinates, preserving registration or query order."""

@@ -24,6 +24,7 @@ from .bargmann import (
     _bargmann_derivative,
     _homodyne_moments,
     _moment_generating,
+    _photon_number_moments,
     _project_pnr,
     _project_spatial_pnr,
     _project_threshold,
@@ -41,6 +42,7 @@ from .qmath import (
     _quadrature_angles,
     _quadrature_mean_ladder,
     _quadrature_moments_ladder,
+    _resolve_photon_moment_options,
     cv_to_wigner,
     dirac_rep,
     fock_to_wigner,
@@ -1020,6 +1022,85 @@ class BargmannState(nn.Module):
         mean = torch.stack(mean, dim=-1).real / weight[:, None]
         factorial = torch.stack(factorial, dim=-1).real / weight[:, None]
         return mean, factorial + mean - mean.square()
+
+    @overload
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: None = None,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: Sequence[Sequence[int]] | torch.Tensor,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> torch.Tensor: ...
+
+    @_loss_readout
+    def photon_number_moments(
+        self,
+        wires: int | list[int] | None = None,
+        *,
+        powers: Sequence[Sequence[int]] | torch.Tensor | None = None,
+        normal_ordered: bool = False,
+        centered: bool | None = None,
+        normalize: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
+        r"""Get 2nd-order or arbitrary higher-order photon-number moments without a Fock cutoff.
+
+        Moment definitions, ``powers`` ordering, and ``normal_ordered`` / ``centered`` options match
+        :meth:`~deepquantum.photonic.circuit.QumodeCircuit.photon_number_moments`.
+
+        For an unnormalized conditional branch with state weight :math:`w = \operatorname{Tr}\rho`
+        (such as a state returned by ``post_select(..., normalize=False)``), setting
+        ``normalize=False`` keeps every moment scaled by :math:`w`: raw and normally ordered
+        moments add linearly over mutually exclusive branches, and an all-zero row ``(0, ..., 0)``
+        returns :math:`w`. Unnormalized centered moments of order :math:`\ge 2` vanish at
+        :math:`w = 0`, where forward-mode JVP yields the directional right derivative. In general
+        that derivative depends on the direction in which the branch leaves zero weight, so no
+        linear gradient holds for every perturbation of the state, and reverse-mode gradients are
+        ``nan`` on zero-weight entries. A single Gaussian term is the exception: its weighted
+        central moments are :math:`w` times those of the term, linear in :math:`w`, so reverse mode
+        is defined there as well.
+
+        Args:
+            wires: Distinct local modes in output order. Default: ``None`` (all modes)
+            powers: Optional 2D sequence or integer tensor of nonnegative exponents in ``wires``
+                order. Default: ``None`` (return the 2nd-order matrix and 1st-order mean pair)
+            normal_ordered: Compute normally ordered factorial moments instead of ordinary
+                :math:`\hat n_i` powers. Mutually exclusive with ``centered=True``. Default: ``False``
+            centered: Center around normalized mode means :math:`\bar n_i = \operatorname{Tr}(\rho\hat n_i)/w`.
+                Defaults to ``True`` for the default 2nd-order pair when ``normal_ordered=False``,
+                and ``False`` otherwise. Default: ``None``
+            normalize: Divide by the state weight :math:`w`, which must then be positive for every
+                batch entry. Default: ``True``
+
+        Returns:
+            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
+            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
+            provided.
+        """
+        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        generating, weight = self._prepare_moments(wires, require_positive=normalize)
+        nwire = generating.nfree // 2
+        terms = None if powers is None else _moment_powers(powers, nwire)
+        return _photon_number_moments(
+            generating,
+            terms,
+            weight,
+            normal_ordered=normal_ordered,
+            centered=resolved_centered,
+            normalize=normalize,
+        )
 
     @_loss_readout
     def to_fock(self, cutoff: int | None = None) -> torch.Tensor:
