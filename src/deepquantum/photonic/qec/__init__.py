@@ -1,6 +1,8 @@
 """Grid-state resources for photonic GKP quantum error correction."""
 
 from .bridge import bargmann_to_bosonic, bosonic_to_bargmann
+from .factorized import FactorizedBell
 from .ideal import IdealGKPState
+from .product import GKPProduct
 from .resource import GKPResource, gkp_bell, gkp_quality
 from .tomography import TomographyRecord, import_tomography

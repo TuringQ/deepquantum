@@ -13,8 +13,8 @@ from ..state import BargmannState, BosonicState
 _BOSONIC_BLOCK_BYTES = 64 << 20
 
 
-def bosonic_moments(state: BosonicState, freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Evaluate a normalized Gaussian sum in canonical units, retaining interference terms."""
+def bosonic_moments(state: BosonicState, freq: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate a normalized Gaussian sum. Omit frequencies to skip the two stabilizers."""
     cov, mean, weight = state.cov, state.mean, state.weight
     if cov.is_complex():
         raise ValueError('Bosonic diagnostics require real covariance matrices')
@@ -37,7 +37,7 @@ def bosonic_moments(state: BosonicState, freq: torch.Tensor) -> tuple[torch.Tens
 
 
 def _bosonic_block(
-    cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor, freq: torch.Tensor
+    cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor, freq: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute stabilizers and centered photon moments for a block of probes."""
     dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
@@ -47,9 +47,12 @@ def _bosonic_block(
     scale = 2 * dqp.kappa**2 / dqp.hbar
     v = cov * scale
     x = mean.squeeze(-1) * math.sqrt(scale)
-    # Splitting the exponential lets a small weight compensate a large complex-mean factor.
-    half = (0.5j * freq * x - freq.square() * v.diagonal(dim1=-2, dim2=-1) / 4).exp()
-    stabilizers = (weight[..., None] * half * half).sum(1)
+    if freq is None:
+        stabilizers = weight[:, :0]
+    else:
+        # Splitting the exponential lets a small weight compensate a large complex-mean factor.
+        half = (0.5j * freq * x - freq.square() * v.diagonal(dim1=-2, dim2=-1) / 4).exp()
+        stabilizers = (weight[..., None] * half * half).sum(1)
     if cov.shape[1] == 1:
         # Shared V: evaluate tr(V²)/2 - 1/4 + xᵀVx without repeating the matrix.
         # The complex interference means use a transpose, not a conjugate transpose.

@@ -10,6 +10,7 @@ import deepquantum.photonic as dqp
 from ..bargmann import BargmannPolyExp
 from ..state import BargmannState
 from ._grid import component_gram
+from .factorized import FactorizedBell, _bell_inputs
 
 
 def gkp_bell(
@@ -19,36 +20,45 @@ def gkp_bell(
     amp_cutoff: float = 1e-4,
     cutoff: int | None = None,
     max_memory: int | str | None = None,
-) -> BargmannState:
-    """Prepare a two-mode Bell resource using the native optical Bargmann gates.
+    factorized: bool = False,
+    target_accuracy: float | None = None,
+) -> BargmannState | FactorizedBell:
+    """Prepare a two-mode Bell resource in a native kernel or a factored input basis.
 
     Args:
         squeezing_db: One nominal squeezing or a pair in input mode order.
         method: 'qunaught_bs' mixes two qunaughts on a balanced beam splitter.
             'controlled' prepares the plus state by a Fourier transform of zero
             and couples it to another zero with a unit-gain optical SUM.
-        amp_cutoff: Relative peak threshold for each input comb. Joint peaks
-            outside double precision are also removed with a warning.
+        amp_cutoff: Relative peak threshold for each input comb. The default
+            native kernel warns before removing peaks outside double precision.
         cutoff: Default Fock readout dimension per mode.
         max_memory: Maximum dense kernel size in bytes or e.g. '8GiB'.
             The bound applies before removing joint peaks and is retained on the result.
+        factorized: Retain both input combs and the optical transformation for
+            linear-cost source moments, including peaks outside the native range.
+        target_accuracy: Convergence tolerance on source moments as for
+            FactorizedBell. A native result must preserve the selected support.
 
     Returns:
-        A normalized two-mode Bargmann ket. The preparation circuits agree in
-        the ideal limit but generally have different finite-energy envelopes.
+        A normalized two-mode Bargmann ket, or a FactorizedBell if requested.
+        The preparation circuits agree in the ideal limit but generally have
+        different finite-energy envelopes.
     """
     from .resource import GKPResource
 
-    if method not in ('qunaught_bs', 'controlled'):
-        raise ValueError("Expected 'qunaught_bs' or 'controlled'")
+    if factorized or target_accuracy is not None:
+        source = FactorizedBell(
+            squeezing_db,
+            method=method,
+            amp_cutoff=amp_cutoff,
+            cutoff=cutoff,
+            max_memory=max_memory,
+            target_accuracy=target_accuracy,
+        )
+        return source if factorized else source.to_bargmann()
+    levels, device = _bell_inputs(squeezing_db, method)
     label = 'qunaught' if method == 'qunaught_bs' else '0'
-    levels = squeezing_db if isinstance(squeezing_db, tuple) else (squeezing_db, squeezing_db)
-    if len(levels) != 2 or any(db is None for db in levels):
-        raise ValueError('Specify a squeezing level or a pair of squeezing levels')
-    devices = {db.device for db in levels if isinstance(db, torch.Tensor)}
-    if len(devices) > 1:
-        raise ValueError('Bell inputs must share a device')
-    device = next(iter(devices), None)
 
     def prepare(db: float | torch.Tensor) -> BargmannState:
         state = GKPResource(
@@ -66,7 +76,8 @@ def gkp_bell(
     keep = pair.coeff_c[0].abs() > math.sqrt(torch.finfo(pair.vec_b.real.dtype).tiny) * 100
     if not keep.all():
         warnings.warn(
-            f'Bell comb truncated by double precision. Kept {keep.sum().item()} of {keep.numel()} components',
+            f'Bell comb truncated by double precision. Kept {keep.sum().item()} of {keep.numel()} components. '
+            'Use factorized=True to retain the requested input combs.',
             RuntimeWarning,
             stacklevel=2,
         )
@@ -98,5 +109,9 @@ def gkp_bell(
     state = circuit()
     state._gkp_finite = True
     state._gkp_bell = True
-    state._prepared_grid_buffers = state._grid_buffer_versions()
+    # Preserve the input index map, never a computed moment or an autograd
+    # graph. A checkpoint, edited coefficients or subsequent gate invalidate it.
+    shape = left.polyexp.nlin, right.polyexp.nlin
+    mask = None if state.polyexp.nlin == math.prod(shape) else keep.view(shape)
+    state._set_bell_source(method, shape, mask)
     return state

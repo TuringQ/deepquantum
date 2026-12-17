@@ -386,6 +386,8 @@ class BargmannState(nn.Module):
         self.cutoff = 5 if cutoff is None else int(cutoff)
         for name in ('mat_a', 'vec_b', 'coeff_c'):
             self.register_buffer(name, getattr(polyexp, name))
+        if isinstance(state, BargmannState) and state._has_bell_source():
+            self._set_bell_source(*state._bell_source[:2], state._bell_mask)
 
     def _to_polyexp(self, state: Any, nmode: int | None) -> tuple[BargmannPolyExp, int]:
         """Convert the initial state to the requested ket or density representation."""
@@ -487,11 +489,14 @@ class BargmannState(nn.Module):
             target = fn(c.real.new_empty(0)).real.dtype
             self._check_comb_precision(c, target)
         prepared = self._has_prepared_buffers()
+        bell = self._has_bell_source()
         tensors = {name: self._buffers.pop(name) for name in ('mat_a', 'vec_b', 'coeff_c')}
         super()._apply(fn)
         for name, value in apply_complex_fix(fn, tensors).items():
             self.register_buffer(name, value)
-        if prepared:
+        if bell:
+            self._set_bell_source(*self._bell_source[:2], self._bell_mask)
+        elif prepared:
             self._prepared_grid_buffers = self._grid_buffer_versions()
         return self
 
@@ -522,7 +527,9 @@ class BargmannState(nn.Module):
             result._gkp_frequencies = self._gkp_frequencies
         result._gkp_grid = self._gkp_grid
         result._gkp_bell = self._gkp_bell
-        if self._has_prepared_buffers():
+        if self._has_bell_source() and result.vec_b is self.vec_b and result.coeff_c is self.coeff_c:
+            result._set_bell_source(*self._bell_source[:2], self._bell_mask)
+        elif self._has_prepared_buffers():
             result._prepared_grid_buffers = result._grid_buffer_versions()
         return result
 
@@ -778,8 +785,36 @@ class BargmannState(nn.Module):
             return False
         return torch.equal(a, a[:1, :1].real.expand_as(a)) and torch.equal(b, b[:1].real.expand_as(b))
 
+    def _set_bell_source(self, method: str, shape: tuple[int, int], mask: torch.Tensor | None) -> None:
+        """Track an unchanged input grid without serializing the derived support."""
+        # Inference tensors have no version counter. Give just the small final
+        # ket versioned storage so later edits invalidate the shortcut safely.
+        if self.mat_a.is_inference():
+            with torch.inference_mode(False), torch.no_grad():
+                self.mat_a, self.vec_b, self.coeff_c = self.mat_a.clone(), self.vec_b.clone(), self.coeff_c.clone()
+                if mask is not None:
+                    mask = mask.clone()
+        self._prepared_grid_buffers = self._grid_buffer_versions()
+        c = self.coeff_c
+        self._bell_source = (method, shape, id(c), c._version, c.requires_grad)
+        self.register_buffer('_bell_mask', mask, persistent=False)
+
+    def _has_bell_source(self) -> bool:
+        """Only unchanged source coefficients have the original joint support and parity."""
+        source = getattr(self, '_bell_source', None)
+        return (
+            source is not None
+            and self.mat_a.dtype == torch.cdouble
+            and self._has_prepared_buffers()
+            and id(self.coeff_c) == source[2]
+            and self.coeff_c._version == source[3]
+            and self.coeff_c.requires_grad == source[4]
+        )
+
     def _is_gkp_bell(self) -> bool:
         """Only fresh two-mode pure kernels with a shared quadratic form support the Bell shortcut."""
+        if self._has_bell_source():
+            return True
         return (
             self._gkp_bell
             and not self.den_mat
@@ -923,6 +958,18 @@ class BargmannState(nn.Module):
             :math:`\operatorname{Tr}(\rho O_k)`. An all-zero row returns the state weight.
             To retain the event probability in the state, also pass ``normalize=False`` to ``post_select``.
         """
+        if powers is None and centered is not False and normalize and (self._has_bell_source() or self._is_gkp_grid()):
+            from .qec._bell_moments import bell_quadrature_moments
+            from .qec._grid import grid_quadrature_moments
+
+            selected = _moment_wires(wires, self.nmode)
+            if self.nmode == 1:
+                cov, mean = grid_quadrature_moments(self)
+            else:
+                cov, mean = bell_quadrature_moments(self)
+                indices = selected + [i + self.nmode for i in selected]
+                cov, mean = cov[:, indices][:, :, indices], mean[:, indices]
+            return (cov, mean) if phi is None else _project_quadrature_moments(cov, mean, phi)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         nwire = generating.nfree // 2
         if centered is None:
@@ -1090,6 +1137,17 @@ class BargmannState(nn.Module):
             provided.
         """
         resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        if powers is None and resolved_centered and normalize and self._is_gkp_grid():
+            mean, var = self.photon_number_mean_var(wires)
+            return var.diag_embed(), mean
+        if powers is None and resolved_centered and normalize and self._has_bell_source():
+            from .qec._bell_moments import bell_number_moments
+
+            cov, mean = bell_number_moments(self)
+            if wires is None:
+                return cov, mean
+            selected = _moment_wires(wires, self.nmode)
+            return cov[:, selected][:, :, selected], mean[:, selected]
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         nwire = generating.nfree // 2
         terms = None if powers is None else _moment_powers(powers, nwire)

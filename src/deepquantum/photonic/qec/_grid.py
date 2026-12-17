@@ -5,7 +5,10 @@ import warnings
 
 import torch
 
+import deepquantum.photonic as dqp
+
 from ..bargmann import BargmannPolyExp
+from ..qmath import _quadrature_moments_from_raw
 from ..state import BargmannState
 
 _LABELS = {'0': (1, 0), '1': (0, 1), '+': (1, 1), '-': (1, -1), '+i': (1, 1j), '-i': (1, -1j)}
@@ -297,3 +300,34 @@ def _grid_moments(
     mean = integrate(overlap.real * number).real[:, None] / total
     second = integrate(overlap.real * (var + number.square())).real[:, None] / total
     return stabilizers, mean, second - mean.square()
+
+
+def _translated_gram(t: torch.Tensor, centers: torch.Tensor, kq: torch.Tensor, kp: torch.Tensor) -> torch.Tensor:
+    """Pair integrals of exp(i k^T r) between equal-width position packets."""
+    delta = centers[:, None] - centers
+    midpoint = (centers[:, None] + centers) / 2
+    return (1j * kq * midpoint - t * kq.square() / 4 - (delta - kp).square() / (4 * t)).exp()
+
+
+def grid_characteristic(ket: BargmannState, k: torch.Tensor) -> torch.Tensor:
+    """Return normalized characteristic functions on a common single-mode comb."""
+    t, y, u = _position_grid(ket)
+    gram = _translated_gram(t[0], y[0], k[0], k[1])
+    overlap = ((u @ gram) * u.conj()).sum(-1)
+    scale = (1 - ket.mat_a[:, 0, 0, 0].real.square()).sqrt()
+    return overlap / (scale * ket.norm())
+
+
+def grid_quadrature_moments(ket: BargmannState) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read the first and symmetrized second moments of the position comb."""
+    t, y, u = _position_grid(ket)
+    t = t[0]
+    delta = y.T - y
+    q, p = (y.T + y) / 2, -0.5j * delta / t
+    h = (-delta.square() / (4 * t)).exp()
+    kernels = torch.stack((h, h * q, h * p, h * (q.square() + t / 2), h * q * p, h * (p.square() + 0.5 / t)))
+    mass, x, y, xx, xy, yy = ((u @ kernels) * u.conj()).sum(-1).real.unbind()
+    unit = math.sqrt(dqp.hbar / 2) / dqp.kappa
+    mean = torch.stack((x, y), -1).unsqueeze(-1) * unit
+    second = torch.stack((xx, xy, xy, yy), -1).reshape(-1, 2, 2) * unit**2
+    return _quadrature_moments_from_raw(second, mean, mass)

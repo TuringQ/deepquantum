@@ -87,9 +87,21 @@ def prepare_grid(
             limited = False
             try:
                 if path == 'bargmann':
+                    # Auto can preserve the requested support in a native Wigner
+                    # lattice when vacuum coefficients would lose physical peaks.
+                    retry_bosonic = reference is None and paths[-1] == 'bosonic'
                     state, limited = damped_comb(
-                        ket, eps, threshold, cutoff, orthonormalize, warn=reference is None, max_memory=max_memory
+                        ket,
+                        eps,
+                        threshold,
+                        cutoff,
+                        orthonormalize,
+                        warn=reference is None and not retry_bosonic,
+                        max_memory=max_memory,
                     )
+                    if limited and retry_bosonic:
+                        failures.append('bargmann support exceeds double precision')
+                        break
                     count = state.polyexp.nlin
                 else:
                     state = bosonic_comb(ket, eps, threshold, cutoff, orthonormalize, max_memory)

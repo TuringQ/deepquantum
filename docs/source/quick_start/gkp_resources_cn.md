@@ -78,6 +78,8 @@ Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单
 有精度目标时，初始阈值取 `amp_cutoff` 与 `1e-4` 中较小者，逐次收紧。
 Bosonic 路径按波函数幅度阈值的平方截断 Wigner 包络。
 自动选择允许在当前表示无法满足目标时改用另一种可行表示。
+即使省略 `target_accuracy`，显式设置 `backend='auto'` 且 `task='state'` 时，如果 Bargmann 真空系数的双精度范围装不下所请求的梳齿，也会尝试 Bosonic 表示。
+省略后端的兼容路径、显式指定 Bargmann 和 Fock 任务仍保留原生核，此时应检查精度告警和 `precision_limited`。
 `metadata` 记录最终阈值、分量数、估算偏差及发生切换时的 `fallback`。
 这是源端数值收敛检查，不保证后续演化误差或逻辑错误率。
 
@@ -138,7 +140,9 @@ print(density.norm(), restored.weight.sum(-1))
 两条路线在有限能量下的包络一般不同。
 截断后的积态用两个单模重叠矩阵重新归一化。相同输入参数可复用，传入一对参数时分别保留梯度。
 对刚制备的单模 Bargmann 梳状 Ket 和双精度 Bell Ket，`norm()` 与 `photon_number_mean_var()` 可直接计算，无需先构造密度核。
-Bell 读出按块计算分量对，运算量仍随分量数的平方增长。经过光学门后，读出会使用通用积分路径。
+原生 Bell 态保留联合截断掩码，默认的 `photon_number_moments()` 返回两模光子数协方差与均值。
+当两臂各有约 $n$ 个输入梳齿时，利用输入重叠矩阵可将完整分量对的 $O(n^4)$ 读出降到 $O(n^3)$。
+无显式内存限制时，CUDA 上的范数和单臂光子数仍使用实测更快的分块积分。改变系数、替换内核或继续施加光学门后会重新选择适用路径。
 
 ```python
 data_state = dqp.GKPResource('+i', squeezing_db=10, max_memory='1GiB').state
@@ -156,6 +160,64 @@ Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用�
 `resource.to_dm('photon_loss')` 返回密度核，保留原态，并将提升原因与分量数写入 `resource.conversions`。
 双向转换保留有限高斯和的复均值、复权重及相干交叉项。
 若存在辅助求导变量、复协方差或普通浮点权重无法表示的远端干涉项，转换将报错，调用方可继续使用原 Bargmann 核。
+
+### 高压缩 Bell 资源的因子化读出
+
+强压缩时，远端梳齿在位置空间仍有可观的概率，Bargmann 真空系数却可能已经下溢。
+即使裁剪后重新归一化得到 1，光子数均值和方差仍可能偏离目标。
+只需源端观测量时，可用 `factorized=True` 直接保存两份输入梳状波包及制备光路。两个输入相互独立，两个输出模仍然保留纠缠。
+
+```python
+level = torch.tensor(30.0, dtype=torch.double, requires_grad=True)
+pair = dqp.qec.gkp_bell(level, factorized=True, target_accuracy=1e-7)
+cov_n, mean_n = pair.photon_number_moments()
+print(pair.input_components, pair.amp_cutoff, pair.estimated_error)
+print(mean_n)  # 双 qunaught，每臂约 499.5 个光子
+print(torch.autograd.grad(mean_n.sum(), level)[0])
+```
+
+对输入索引 $i,j$，令 $s=i+j$、$d=i-j$。若单臂保留 $-r$ 到 $r$ 的梳齿，则 $s,d$ 同奇偶，且 $|s|+|d|\leq 2r$。
+格距为 $a$、$t=\tanh\epsilon$ 时，包络与重叠的乘积为 $\exp[-a^2(ts^2+d^2/t)/4]$。
+按奇偶性累积前缀和，可在线性时间和空间内计算归一化、两模正交量矩、光子数均值与协方差，以及单个频率向量的特征函数。计算包含所选有限支撑内的交叉项。
+两种制备路线和不等压缩度均适用，例如 `gkp_bell((15, 20), method='controlled', factorized=True)`。
+
+Bell 的 `target_accuracy` 对照更细的输入梳齿，检查规范单位下的输入正交量方差、输出光子数均值和协方差的最大绝对差。离散支撑确定后保留梯度。
+如果要求严于双精度参考分辨率，会明确报错。仍可显式设置 `amp_cutoff` 做收敛对照。
+因子化表示用于资源分析。需要接入 `QumodeCircuit` 时，使用 `pair.to_bargmann()`。如果转换会再次裁剪支撑或超过内存预算，转换会中止。
+
+### 多模独立资源
+
+```python
+data = dqp.GKPResource('+i', squeezing_db=30, backend='auto', target_accuracy=1e-7)
+pair = dqp.qec.gkp_bell(30, factorized=True, target_accuracy=1e-7)
+register = dqp.qec.GKPProduct(data, pair, max_memory='1GiB')
+print(register.estimate_dm_bytes())  # 只估算等价密度核，不分配
+print(register.photon_number_mean_var()[0].shape)  # (1, 3)
+print(register.quadrature_moments([2, 0])[0].shape)  # (1, 4, 4)
+k_bell = math.sqrt(math.pi)
+print(register.characteristic([0, k_bell, -k_bell, 0, 0, 0]))  # Bell 两臂 q 差，约 0.9984
+print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p 和，约 0.9984
+```
+
+因子之间的协方差为零。每个因子内部的关联保留，批次大小为 1 的因子可以广播。
+上例的模式顺序是数据模、Bell 第一臂、Bell 第二臂。`characteristic` 采用真空方差为 1/2 的规范单位，频率顺序为所有 q 后接所有 p，每个批次返回一个复数。
+任意演化后的外部态可能需要本因子的局部密度核。
+只有需要跨因子施加光学门时才调用 `register.to_bargmann()`，传入 `den_mat=True` 可请求密度核。存在混态时会自动提升。
+组合默认限制联合核为 1 GiB，显式传入 `max_memory=None` 可仅保留各因子原有的限制。
+因子化优势适用于耦合前的独立资源，不能在耦合后继续假定这些因子相互独立。
+
+### 检查对称 Bell 态的 Schmidt 秩
+
+```python
+tight = dqp.qec.gkp_bell(30, factorized=True, amp_cutoff=1e-9)
+spec = tight.schmidt(tail_tolerance=1e-9, max_rank=2)
+print(spec['rank'], spec['tail_weight'])  # 2，丢弃权重约 1.24e-19
+```
+
+这项可选分析仅适用于等阻尼双 qunaught 和平衡分束器。输出梳齿重叠，因此先用物理 Gram 矩阵正交化，再利用正负格点及交换对称性求解。
+`left` 和 `right` 的列为局部归一化位置波包基中的系数，`singular_values` 保留截断前的归一化尺度。
+有限输入方形支撑变换后形成菱形，所需秩依赖截断和尾重目标。秩上限不足会报错，原因子化资源保持不变。
+该分析需要稠密矩阵和三次时间，不参与常规读出，也不对离散选秩或简并向量求导。
 
 ## 接入预示态
 
