@@ -1,0 +1,134 @@
+"""Direct single-mode resource diagnostics on native states."""
+
+import math
+
+import pytest
+import torch
+
+import deepquantum.photonic as dqp
+from deepquantum.photonic.qec._diagnostics import _fixed_displacements, bosonic_moments, fock_moments
+
+DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+def _moments(state, freq):
+    quality = dqp.qec.gkp_quality(state, frequencies=freq)
+    return quality['stabilizers'], quality['photon_mean'], quality['photon_var']
+
+
+def _kernel_reference(dm, freq):
+    values = []
+    for k, phase in zip(freq, (math.pi / 2, math.pi), strict=True):
+        op = dqp.Displacement([k / math.sqrt(2), k.new_tensor(phase)]).get_bargmann()
+        joint = dm.polyexp.tensor_product(op)
+        values.append(joint.contract([(0, 3), (1, 2)]).evaluate())
+    return torch.stack(values, -1), *dm.photon_number_mean_var()
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize(('hbar', 'kappa'), [(1.0, 2**-0.5), (2.0, 0.5)])
+def test_bosonic_interference_and_units(monkeypatch, device, hbar, kappa):
+    monkeypatch.setattr(dqp, 'hbar', hbar)
+    monkeypatch.setattr(dqp, 'kappa', kappa)
+    freq = torch.tensor([2 * math.pi / 1.86, 1.86], dtype=torch.double, device=device)
+    cat = dqp.CatState(r=torch.tensor(0.7, dtype=torch.double), theta=torch.tensor(0.4, dtype=torch.double))
+    cat.to(device=device, dtype=torch.double)
+    assert cat.mean.imag.abs().max() > 0
+    # A phase rotation of conjugate interference weights keeps the density Hermitian.
+    weights = cat.weight * torch.exp(0.2j * cat.mean.imag[:, :, 0, 0])
+    weights = weights / weights.sum(-1, keepdim=True)
+    state = dqp.BosonicState([cat.cov, cat.mean, weights])
+    assert state.weight.imag.abs().max() > 0
+    reference = _kernel_reference(dqp.qec.bosonic_to_bargmann(state), freq)
+    torch.testing.assert_close(_moments(state, freq), reference, rtol=1e-10, atol=1e-10)
+
+
+def test_bosonic_broadcast_weights_and_gradients(monkeypatch):
+    monkeypatch.setattr(dqp, 'hbar', 1.0)
+    monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
+    weights = torch.tensor([0.75, 0.25], dtype=torch.double)
+    cov = torch.eye(2, dtype=torch.double).expand(2, 1, 2, 2) / 2
+    centers = torch.tensor([[0.1, 0.0], [0.0, 0.3], [0.2, -0.1], [0.4, -0.2]], dtype=torch.double)
+    centers = centers.reshape(2, 2, 2, 1).requires_grad_()
+    freq = torch.tensor([3.1, 2.3], dtype=torch.double, requires_grad=True)
+
+    def evaluate(x, k):
+        return _moments(dqp.BosonicState([cov, x, weights]), k)
+
+    z, mean, var = evaluate(centers, freq)
+    assert z.shape == (2, 2)
+    assert mean.shape == var.shape == (2, 1)
+    n = centers.square().sum(-2) / 2
+    torch.testing.assert_close(mean, (weights[:, None] * n).sum(1))
+    torch.testing.assert_close(var, (weights[:, None] * (n + n.square())).sum(1) - mean.square())
+    assert torch.autograd.gradcheck(evaluate, (centers, freq))
+    invalid = dqp.BosonicState([cov + 0.3j, centers, weights])
+    with pytest.raises(ValueError, match='real covariance'):
+        bosonic_moments(invalid, freq)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
+def test_fock_moments_match_batched_kernel(device, dtype):
+    generator = torch.Generator().manual_seed(1701)
+    a = torch.randn(3, 6, 6, dtype=dtype, generator=generator).to(device)
+    rho = a @ a.mH
+    rho = rho / rho.diagonal(dim1=1, dim2=2).sum(-1).real[:, None, None]
+    dm = dqp.BargmannState(rho, nmode=1, cutoff=6, den_mat=True)
+    freq = rho.real.new_tensor([1.73, 2 * math.pi / 1.73])
+    torch.testing.assert_close(_moments(dm, freq), _kernel_reference(dm, freq), atol=1e-5, rtol=1e-5)
+
+
+def test_high_fock_coherences_from_quadrature_integrals():
+    # Avoid a truncated exponential of the ladder matrices, particularly at the upper edge.
+    n = 100
+    psi = torch.zeros(n, dtype=torch.cdouble)
+    psi[-4], psi[-1] = 0.6, 0.8j
+    dm = dqp.BargmannState(torch.outer(psi, psi.conj()), nmode=1, cutoff=n, den_mat=True)
+    freq = psi.real.new_tensor([2 * math.sqrt(math.pi), 1.86])
+    stabilizers, mean, var = _moments(dm, freq)
+    x = torch.linspace(-22, 22, 2049, dtype=torch.double)
+    waves = [math.pi**-0.25 * (-x.square() / 2).exp()]
+    waves.append(math.sqrt(2) * x * waves[0])
+    for j in range(1, n - 1):
+        waves.append((math.sqrt(2) * x * waves[j] - math.sqrt(j) * waves[j - 1]) / math.sqrt(j + 1))
+    for axis, k in enumerate(freq):
+        wave = sum(psi[j] * (-1j) ** (axis * j) * waves[j] for j in (n - 4, n - 1))
+        expected = torch.trapezoid(wave.abs().square() * (1j * k * x).exp(), x)
+        torch.testing.assert_close(stabilizers[0, axis], expected, atol=1e-11, rtol=0)
+    assert mean.item() == pytest.approx(96 * 0.36 + 99 * 0.64)
+    assert var.item() == pytest.approx(9 * 0.36 * 0.64)
+
+
+def test_fock_operator_cache_and_gradients():
+    def evaluate(theta, k):
+        psi = torch.stack([theta.cos(), 1j * theta.sin()])
+        rho = torch.outer(psi, psi.conj())
+        return _moments(dqp.BargmannState(rho, nmode=1, cutoff=2, den_mat=True), k)
+
+    theta = torch.tensor(0.3, dtype=torch.double, requires_grad=True)
+    freq = torch.tensor([1.2, 2.3], dtype=torch.double)
+    _fixed_displacements.cache_clear()
+    with torch.inference_mode():
+        evaluate(theta, freq)
+    assert torch.autograd.gradcheck(lambda x: evaluate(x, freq), theta)
+    assert _fixed_displacements.cache_info().hits > 0
+    evaluate(theta, freq.flip(0))
+    assert _fixed_displacements.cache_info().misses == 2
+    info = _fixed_displacements.cache_info()
+    assert torch.autograd.gradcheck(evaluate, (theta, freq.requires_grad_()))
+    assert _fixed_displacements.cache_info() == info
+
+
+def test_evolved_or_differentiable_kernel_is_not_raw_fock():
+    dm = dqp.BargmannState(torch.eye(3, dtype=torch.double) / 3, nmode=1, cutoff=3, den_mat=True)
+    freq = torch.tensor([1.2, 2.3], dtype=torch.double)
+    assert fock_moments(dm, freq) is not None
+    circuit = dqp.QumodeCircuit(1, dm)
+    circuit.d(0, 0.3, 0.1)
+    circuit.to(torch.double)
+    evolved = circuit()
+    assert evolved.polyexp.aux_shape == dm.polyexp.aux_shape
+    assert fock_moments(evolved, freq) is None
+    dm.vec_b.requires_grad_()
+    assert fock_moments(dm, freq) is None

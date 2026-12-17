@@ -1,7 +1,7 @@
 # GKP 资源态与表示转换
 
 `dqp.GKPResource` 保存单模资源、制备概率和来源信息。
-理想态使用解析跟踪器，有限能量态使用可以直接传给 `QumodeCircuit` 的 `BargmannState`。
+理想态使用解析跟踪器，有限能量态可直接作为 `BargmannState` 或 `BosonicState` 交给 `QumodeCircuit`。
 
 ## 选择输入态
 
@@ -41,9 +41,70 @@ print(out.to_fock(32).shape)  # (1, 32)
 
 有限能量态满足 $\tanh\epsilon=10^{-S/10}$，其中 $S$ 为名义压缩度（dB）。
 `amp_cutoff` 控制梳齿包络截断，`cutoff` 控制默认的 Fock 读出维数。
-制备使用双精度。`GKPResource` 会拒绝造成系数下溢的降精度操作，直接使用 `resource.state` 或光路时也需保持双精度。
+制备使用双精度。原生 Bargmann 态和引用该态的光路都会在危险的降精度操作前报错。
 超过双精度可表示范围时会告警，单模资源的 `metadata` 提供 `precision_limited` 与 `components`。
 改变截断条件后应复核能量、稳定子和读出收敛。
+
+## 选择后端与精度
+
+省略 `backend`、`target_accuracy` 并使用默认任务时，保留 M1 的返回类型，外部 Bosonic 态仍会转换成 Bargmann 密度核。
+使用 `backend='auto'` 可保留原生输入，单次制备按后续任务、精度与预算选路，不移动已有资源到另一设备。
+也可显式指定 `'bosonic'` 或 `'bargmann'`。指定的路径不可用时会报错。
+
+| 任务 | 自动选择的起点 |
+|---|---|
+| `task='state'` | 新制备的态优先使用紧凑的 Bargmann Ket。外部输入保持原表示 |
+| `task='gaussian'` | 新制备的态优先使用高斯和，便于执行连续高斯门和损耗。已有 Bargmann 核保留原表示 |
+| `task='fock'` | 使用 Bargmann，外部高斯和在入口转换一次。混态保留密度核 |
+
+```python
+native = dqp.GKPResource(
+    '+i', squeezing_db=10, backend='auto', task='gaussian',
+    target_accuracy=1e-7, max_memory='8GiB',
+)
+print(native.backend, native.metadata['estimated_error'])
+lossy = dqp.QumodeCircuit(1, native.for_circuit(loss=True))
+lossy.loss_t(0, 0.92)
+lossy.to(torch.double)
+lossy()
+print(lossy.photon_number_mean_var())
+```
+
+`for_circuit(loss=True)` 仅在传入有损光路前把 Bargmann Ket 提升为密度核，不改变原态。
+给光路设置 `den_mat=True` 无法替代这一步，光路会根据原生输入确定表示。
+Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。
+
+`target_accuracy` 比较两轴复稳定子、光子数均值和方差与更细位置梳齿参考值之间的最大绝对差。
+有精度目标时，初始阈值取 `amp_cutoff` 与 `1e-4` 中较小者，逐次收紧。
+Bosonic 路径按波函数幅度阈值的平方截断 Wigner 包络。
+自动选择允许在当前表示无法满足目标时改用另一种可行表示。
+`metadata` 记录最终阈值、分量数、估算偏差及发生切换时的 `fallback`。
+这是源端数值收敛检查，不保证后续演化误差或逻辑错误率。
+
+## 批量制备与保存
+
+```python
+probes = dqp.GKPResource.batch(
+    ['0', '1', '+', '-', '+i', '-i'],
+    squeezing_db=10, orthonormalize=True, backend='auto',
+)
+print(probes.quality()['stabilizers'].shape)  # (6, 2)
+print(probes.estimate_dm_bytes())  # 直接估算，不展开密度核
+
+grid = dqp.GKPResource('qunaught', squeezing_db=10)
+saved = grid.state_dict()
+restored = dqp.GKPResource('qunaught', squeezing_db=10)
+restored.load_state_dict(saved)
+torch.testing.assert_close(grid.quality(), restored.quality())
+```
+
+一个批次共享晶格、截断和正交化，支持逻辑标签和 Bloch 角。
+可训练参数在每次前向时重新制备，固定格点和常量算符可复用。
+选择截断与后端是离散决策，梯度只对应当前选择和固定支持集。
+
+保存资源包装器的 `state_dict()` 可保留晶格频率、标称参数、制备概率、事件和转换记录。
+恢复时使用形状与表示一致的资源。旧检查点缺少这些信息，加载时会告警并使用接收对象的元数据。
+重新包装同一个 qunaught 原生对象时会保留诊断频率。对来源不明的裸态，默认使用方格逻辑比特频率，必要时显式传入 `frequencies`。
 
 ## 组合资源与转换表示
 
@@ -61,6 +122,19 @@ print(density.norm(), restored.weight.sum(-1))
 默认 Bell 制备使用两份 qunaught 和平衡分束器。
 受控路线对第一份逻辑零态做 Fourier 变换，再以分束器和压缩门实现单位增益 SUM。
 两条路线在有限能量下的包络一般不同。
+截断后的积态用两个单模重叠矩阵重新归一化。相同输入参数可复用，传入一对参数时分别保留梯度。
+
+```python
+data_state = dqp.GKPResource('+i', squeezing_db=10, max_memory='1GiB').state
+joint = data_state.tensor_product(bell_bs)
+print(joint.estimate_dm_bytes())  # 2266426800，超过 1 GiB
+```
+
+以上例子只构造三模 Ket。在此预算下 `joint.to_dm()` 会在展开前报错。
+`max_memory` 可使用字节数或带单位的字符串，例如 `'8GB'` 与 `'8GiB'`。
+Bargmann 组合态沿用各输入和本次调用中最小的显式预算。
+估算针对稠密结果张量，不包含临时工作区、缓存或自动微分保存的中间量。
+未指定预算时，带精度保护的 CUDA 梳齿仍会拒绝超过设备总显存的密度展开。
 
 `resource.to_dm('photon_loss')` 返回密度核，保留原态，并将提升原因与分量数写入 `resource.conversions`。
 双向转换保留有限高斯和的复均值、复权重及相干交叉项。
@@ -108,6 +182,8 @@ print(quality['photon_mean'])        # [[5.2299]]
 ```
 
 可以从原始 Fock 矩阵独立计算两轴边缘分布，再积分核对复稳定子期望。
+未演化的 Fock 密度核可直接收缩位移算符矩阵与光子数对角元。
+固定频率的算符按维数、频率、精度和设备缓存。演化改变核的结构后会使用通用积分。
 
 ```python
 rho = torch.as_tensor(data[event], dtype=torch.cdouble)

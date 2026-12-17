@@ -10,6 +10,24 @@ from ..bargmann import BargmannPolyExp
 from ..state import BargmannState, BosonicState
 
 
+def _copy_calibration(source, result):
+    """A change of representation leaves the calibrated grid unchanged."""
+    if hasattr(source, '_gkp_frequencies'):
+        result._gkp_frequencies = source._gkp_frequencies
+    if getattr(source, '_gkp_finite', False):
+        result._gkp_finite = True
+    if isinstance(result, BosonicState):
+        result._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
+    return result
+
+
+def _check_units(state: BosonicState) -> None:
+    """A Bosonic mean and covariance are expressed in the units active at preparation."""
+    scale = 2 * dqp.kappa**2 / dqp.hbar
+    if not math.isclose(getattr(state, '_gkp_scale', scale), scale):
+        raise ValueError('Photonic units changed. Restore hbar and kappa before using this Bosonic grid')
+
+
 def _basis(nmode: int, ref: torch.Tensor) -> torch.Tensor:
     """Unitary change of basis from xxpp to ket/bra order, without the quadrature scale."""
     eye = torch.eye(nmode, dtype=ref.dtype, device=ref.device)
@@ -56,6 +74,7 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
         ValueError: Covariances are not real symmetric positive definite or the
             weighted kernel coefficients exceed the working precision.
     """
+    _check_units(state)
     cov, mean, weight = state.cov, state.mean, state.weight
     dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
     scale = 2 * dqp.kappa**2 / dqp.hbar
@@ -76,7 +95,7 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     # BosonicState permits one shared covariance for all terms, e.g. for GKP states.
     shape = coeff_c.shape
     poly = BargmannPolyExp(mat_a.expand(*shape, -1, -1), vec_b.expand(*shape, -1), coeff_c)
-    return BargmannState(poly, den_mat=True, cutoff=state.cutoff)
+    return _copy_calibration(state, BargmannState(poly, den_mat=True, cutoff=state.cutoff))
 
 
 def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
@@ -111,4 +130,4 @@ def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
     linear = basis.mH @ dm.vec_b.unsqueeze(-1)
     x = gamma.to(linear.dtype) @ linear
     weight = _weight(dm.coeff_c, (x * linear).sum((-2, -1)) / 2 - log_det)
-    return BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff)
+    return _copy_calibration(state, BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))

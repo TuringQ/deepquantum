@@ -9,49 +9,87 @@ from torch import nn
 
 import deepquantum.photonic as dqp
 
-from ..bargmann import BargmannPolyExp
 from ..gate import Displacement
-from ..state import BargmannState, BosonicState
-from ._grid import damped_comb, damping, logical_ket
-from .bridge import bosonic_to_bargmann
+from ..state import BargmannState, BosonicState, _memory_bytes
+from ._bell import gkp_bell as gkp_bell
+from ._diagnostics import bosonic_moments, fock_moments
+from ._grid import damping, grid_moments, logical_ket
+from ._prepare import prepare_grid
+from .bridge import _check_units, bargmann_to_bosonic, bosonic_to_bargmann
 from .ideal import IdealGKPState
 from .tomography import TomographyRecord
 
+_SQUARE = (2 * math.sqrt(math.pi),) * 2
+_QUNAUGHT = (math.sqrt(2 * math.pi),) * 2
 
-def gkp_quality(state: BargmannState, *, frequencies: tuple[float, float] = (2 * math.sqrt(math.pi),) * 2) -> dict:
-    r"""Measure grid stabilizers and energy without a Fock readout cutoff.
 
-    Args:
-        state: Normalized single-mode resource, optionally batched.
-        frequencies: Frequencies of the q and p modular observables in canonical units
-            (vacuum variance 1/2). For square qubits both are :math:`2\sqrt{\pi}`.
-            Use the appropriate calibrated pair for other lattices.
+def _frequencies(values, ref: torch.Tensor) -> torch.Tensor:
+    """Resolve fixed grid frequencies without synchronizing a GPU for constant inputs."""
+    if isinstance(values, tuple) and len(values) == 2 and all(isinstance(x, (int, float)) for x in values):
+        if all(math.isfinite(x) and x > 0 for x in values):
+            return ref.real.new_tensor(values)
+    else:
+        if isinstance(values, (tuple, list)) and any(torch.is_tensor(x) for x in values):
+            values = torch.stack([torch.as_tensor(x, device=ref.device) for x in values])
+        freq = torch.as_tensor(values, device=ref.device)
+        if not freq.is_complex() and freq.shape == (2,):
+            freq = torch.as_tensor(values, device=ref.device, dtype=ref.real.dtype)
+            if (torch.isfinite(freq) & (freq > 0)).all():
+                return freq
+    raise ValueError('Specify two finite positive stabilizer frequencies')
 
-    Returns:
-        Complex expectations of exp(i k q) and exp(i k p), equivalent Gaussian
-        peak standard deviations and squeezing in dB, all in (batch, 2) order,
-        plus photon-number moments. Widths refer to the original axes. Squeezing
-        uses the equivalent square grid (geometric mean frequency) for rectangular
-        inputs. Vanishing contrast gives infinite effective width.
-    """
-    if state.nmode != 1:
-        raise ValueError('Grid diagnostics require one mode')
+
+def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """General path for evolved, mixed and polynomial Bargmann kernels."""
+    if getattr(state, '_gkp_grid', False):
+        return grid_moments(state, freq)
+    if state.den_mat and state.polyexp.naux == 2:
+        direct = fock_moments(state, freq)
+        if direct is not None:
+            return direct
     dm = state.to_dm()
-    freq = dm.vec_b.real.new_tensor(frequencies)
-    if freq.shape != (2,) or not torch.isfinite(freq).all() or (freq <= 0).any():
-        raise ValueError('Specify two finite positive stabilizer frequencies')
     values = []
     # Trace rho D(alpha), contracting only one displacement, not D rho D†.
     for k, phase in zip(freq, (math.pi / 2, math.pi), strict=True):
         kernel = Displacement([k / math.sqrt(2), k.new_tensor(phase)]).get_bargmann()
         joint = dm.polyexp.tensor_product(kernel)
         values.append(joint.contract([(0, 3), (1, 2)]).evaluate())
-    stabilizers = torch.stack(values, -1)
+    return torch.stack(values, -1), *dm.photon_number_mean_var()
+
+
+def gkp_quality(
+    state: BargmannState | BosonicState, *, frequencies: tuple[float, float] | torch.Tensor | None = None
+) -> dict:
+    r"""Measure grid stabilizers and energy without introducing a Fock cutoff.
+
+    Args:
+        state: Normalized single-mode resource, optionally batched.
+        frequencies: Frequencies of q and p modular observables in canonical units
+            (vacuum variance 1/2). Defaults to the prepared grid or the square
+            qubit value :math:`2\sqrt{\pi}` for unlabelled external inputs.
+
+    Returns:
+        Complex expectations of exp(i k q) and exp(i k p), equivalent Gaussian
+        peak standard deviations and squeezing in dB in (batch, 2) order, plus
+        photon-number mean and variance in (batch, 1) order. Peak widths use
+        the original axes. Squeezing uses the equivalent square grid for rectangular
+        inputs. Vanishing contrast gives infinite effective width.
+    """
+    if not isinstance(state, (BosonicState, BargmannState)) or state.nmode != 1:
+        raise ValueError('Grid diagnostics require one mode')
+    if frequencies is None:
+        frequencies = getattr(state, '_gkp_frequencies', _SQUARE)
+    if isinstance(state, BosonicState):
+        _check_units(state)
+        freq = _frequencies(frequencies, state.cov)
+        stabilizers, mean, var = bosonic_moments(state, freq)
+    else:
+        freq = _frequencies(frequencies, state.vec_b)
+        stabilizers, mean, var = _kernel_moments(state, freq)
     contrast = stabilizers.abs()
-    if not torch.isfinite(contrast).all() or (contrast > 1 + 100 * torch.finfo(freq.dtype).eps).any():
+    if not (torch.isfinite(contrast) & (contrast <= 1 + 100 * torch.finfo(freq.dtype).eps)).all():
         raise ValueError('Invalid stabilizer magnitude. Check normalization and numerical precision')
     log_width = -2 * contrast.clamp_max(1).log()
-    mean, var = dm.photon_number_mean_var()
     return {
         'stabilizers': stabilizers,
         'peak_std': log_width.sqrt() / freq,
@@ -61,30 +99,53 @@ def gkp_quality(state: BargmannState, *, frequencies: tuple[float, float] = (2 *
     }
 
 
+def _check_bosonic(state: BosonicState) -> torch.Tensor:
+    """Validate an external one-mode Gaussian sum without materializing a Bargmann kernel."""
+    cov, mean, weight = state.cov, state.mean, state.weight
+    if cov.device != mean.device or cov.device != weight.device:
+        raise ValueError('Bosonic inputs must share a device')
+    if cov.is_complex() or not cov.is_floating_point() or not torch.allclose(cov, cov.mT):
+        raise ValueError('Expected real symmetric covariance matrices')
+    if not torch.isfinite(mean).all() or not torch.isfinite(cov).all() or torch.linalg.cholesky_ex(cov).info.any():
+        raise ValueError('Expected finite means and positive definite covariance matrices')
+    if cov.shape[1] not in (1, weight.shape[1]) or mean.shape[1] not in (1, weight.shape[1]):
+        raise ValueError('Gaussian sum has incompatible component counts')
+    batch = torch.broadcast_shapes(mean.shape[:1], weight.shape[:1])[0]
+    return weight.to(torch.promote_types(weight.dtype, cov.dtype)).sum(-1).expand(batch)
+
+
 class GKPResource(nn.Module):
-    r"""Prepare a single GKP resource, retaining the native state and preparation record.
+    r"""Prepare a single-mode GKP resource, retaining its state and preparation record.
 
-    Pass ``resource.state`` to ``QumodeCircuit`` for finite-energy inputs. An ideal grid
-    can only be used for analytic tracking. Use ``epsilon_reg`` to explicitly regularize
-    it at preparation. The factory does not change global photonic units. Set
-    ``dqp.set_hbar(1)`` and ``dqp.set_kappa(2**-0.5)`` for canonical q and p readouts.
-
-    Damped combs use complex128. Move these resources to the desired device
-    without downcasting. The resource rejects unsafe conversions before mutation.
+    Pass 'resource.state' to 'QumodeCircuit' for finite-energy inputs. Use
+    'resource.for_circuit(loss=True)' when a channel needs a density kernel.
+    Damped combs use double precision. Set 'dqp.set_hbar(1)' and
+    'dqp.set_kappa(2**-0.5)' for canonical q and p readouts.
 
     Args:
         state: Logical label ('0', '1', '+', '-', '+i', '-i'), 'qunaught', or a Bloch
-            pair (theta, phi) with amplitudes (cos(theta/2), exp(-i phi) sin(theta/2)), as in GKPState.
-            Also accepts normalized Bargmann or Bosonic states and aligned tomography records.
+            pair (theta, phi) with amplitudes (cos(theta/2), exp(-i phi) sin(theta/2)).
+            Also accepts a list of qubit probes, a normalized native state or aligned tomography.
         squeezing_db: Nominal peak squeezing S, with tanh(epsilon) = 10**(-S/10).
         epsilon: Finite energy damping. Omit both energy parameters for an ideal grid.
-        amp_cutoff: Minimum relative envelope amplitude for comb peaks.
-        cutoff: Default finite Fock readout dimension for generated states.
+        amp_cutoff: Wave amplitude threshold. Bosonic lattice weights use its square.
+        cutoff: Default Fock readout dimension for generated states.
         orthonormalize: Use symmetric orthonormalization of the damped logical basis.
-        force_bargmann: Require an optical state instead of an ideal tracker.
+        force_bargmann: Require a Bargmann state, including for external inputs.
         epsilon_reg: Explicit positive damping when regularizing an ideal input.
-        probability: Preparation probability returned by ``post_select``, or None if unknown.
+        probability: Preparation probability returned by post_select, or None if unknown.
         event: Photon-count pattern or other source-side record for an external state.
+        backend: 'auto', 'bargmann' or 'bosonic'. Omitting this option preserves M1's
+            Bargmann output, unless a task or accuracy target requests automatic selection.
+        task: 'state' for native state access, 'gaussian' for Gaussian gates and loss,
+            or 'fock' for subsequent Fock readout. Used for automatic selection.
+        target_accuracy: Optional absolute tolerance on changes to both complex stabilizers,
+            photon mean and variance against a finer position comb. A numerical convergence
+            check for generated grids, not a bound on future circuit outputs.
+        max_memory: Optional dense state size limit in bytes or e.g. '8GiB'. Does not
+            include temporary tensors or autograd. Propagates through Bargmann products.
+        frequencies: Optional pair of fixed, calibrated diagnostic frequencies for
+            an external resource. Direct queries can override them.
 
     Example:
         >>> resource = GKPResource('+i', squeezing_db=10, orthonormalize=True)
@@ -94,7 +155,7 @@ class GKPResource(nn.Module):
 
     def __init__(
         self,
-        state: str | tuple | BargmannState | BosonicState | TomographyRecord = '0',
+        state: str | tuple | list | BargmannState | BosonicState | TomographyRecord = '0',
         *,
         squeezing_db: float | torch.Tensor | None = None,
         epsilon: float | torch.Tensor | None = None,
@@ -105,46 +166,42 @@ class GKPResource(nn.Module):
         epsilon_reg: float | torch.Tensor | None = None,
         probability: float | torch.Tensor | None = None,
         event: Any = None,
+        backend: str | None = None,
+        task: str = 'state',
+        target_accuracy: float | None = None,
+        max_memory: int | str | None = None,
+        frequencies: tuple[float, float] | None = None,
     ) -> None:
         super().__init__()
-        self.metadata: dict[str, Any] = {'hbar': dqp.hbar, 'kappa': dqp.kappa}
+        if backend not in (None, 'auto', 'bargmann', 'bosonic') or task not in ('state', 'gaussian', 'fock'):
+            raise ValueError('Invalid GKP backend or task')
+        if backend == 'bosonic' and (force_bargmann or task == 'fock'):
+            raise ValueError('The requested Fock or Bargmann output conflicts with the Bosonic backend')
+        self.metadata: dict[str, Any] = {'hbar': dqp.hbar, 'kappa': dqp.kappa, 'task': task}
         self.conversions = []
-        if isinstance(state, (str, tuple)):
+        self.max_memory = _memory_bytes(max_memory)
+        if force_bargmann:
+            backend = 'bargmann'
+        if backend is None and (target_accuracy is not None or task != 'state'):
+            backend = 'auto'
+        self.metadata['requested_backend'] = backend
+        if isinstance(state, (str, tuple, list)):
             if cutoff is not None and (not isinstance(cutoff, int) or cutoff < 1):
                 raise ValueError('cutoff must be a positive integer')
-            if probability is not None or event is not None:
-                raise ValueError('Preparation records require an external state')
+            if probability is not None or event is not None or frequencies is not None:
+                raise ValueError('Preparation records and frequency overrides require an external state')
             if epsilon_reg is not None:
                 if epsilon is not None or squeezing_db is not None:
                     raise ValueError('epsilon_reg is only for ideal inputs')
                 epsilon = epsilon_reg
-            self.metadata.update(label=state, regularized=epsilon_reg is not None)
-            params = (squeezing_db, epsilon, *(state if isinstance(state, tuple) else ()))
-            devices = {x.device for x in params if isinstance(x, torch.Tensor)}
-            if len(devices) > 1:
-                raise ValueError('Resource parameters must share a device')
-            device = next(iter(devices), None)
-            if epsilon is None and squeezing_db is None:
-                if force_bargmann or orthonormalize:
-                    raise ValueError('An ideal grid requires explicit epsilon_reg for finite-energy calculations')
-                self.state = IdealGKPState(logical_ket(state, device))
-            else:
-                eps = damping(squeezing_db, epsilon, device)
-                ket = logical_ket(state, eps.device)
-                if ket is None and orthonormalize:
-                    raise ValueError('A qunaught has no logical qubit basis')
-                self.state, limited = damped_comb(ket, eps, amp_cutoff, cutoff, orthonormalize)
-                self.metadata.update(
-                    epsilon=eps.detach().item(),
-                    squeezing_db=-10 * math.log10(eps.tanh().detach().item()),
-                    amp_cutoff=amp_cutoff,
-                    precision_limited=limited,
-                    components=self.state.polyexp.nlin,
-                    orthonormalize=orthonormalize,
-                )
+            self._generate(state, squeezing_db, epsilon, amp_cutoff, cutoff, orthonormalize, backend, target_accuracy)
+            self.metadata['regularized'] = epsilon_reg is not None
         else:
-            if any(x is not None for x in (squeezing_db, epsilon, epsilon_reg, cutoff)) or orthonormalize:
-                raise ValueError('Cannot change damping, cutoff or encoding of an external input')
+            if (
+                any(x is not None for x in (squeezing_db, epsilon, epsilon_reg, cutoff, target_accuracy))
+                or orthonormalize
+            ):
+                raise ValueError('Cannot change damping, cutoff, accuracy or encoding of an external input')
             if isinstance(state, TomographyRecord):
                 if probability is not None or event is not None:
                     raise ValueError('Use the preparation record supplied by tomography')
@@ -153,117 +210,244 @@ class GKPResource(nn.Module):
                 state = state.for_qec()
             else:
                 self.metadata.update(event=event)
-            from_bosonic = isinstance(state, BosonicState)
-            if from_bosonic:
-                self.conversions.append(('bosonic', 'dm', 'import', state.weight.shape[-1], state.weight.shape[-1]))
-                state = bosonic_to_bargmann(state)
-            if not isinstance(state, BargmannState) or state.nmode != 1:
-                raise ValueError('Expected a single-mode Bargmann or Bosonic resource')
-            # Validate the native kernel, including auxiliary derivatives, without re-expanding it.
-            norm = state.norm()
-            # GKPState weights can already have been normalized in single precision.
-            tol = max(1e-6 if from_bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
-            self.metadata.update(normalization_error=(norm - 1).abs().max().item(), aux_shape=state.polyexp.aux_shape)
-            if not torch.allclose(norm, torch.ones_like(norm), atol=tol, rtol=0):
-                raise ValueError('External resources must be normalized')
-            self.state = state
-            if probability is not None:
-                if torch.as_tensor(probability).is_complex():
-                    raise ValueError('Preparation probability must be real')
-                probability = torch.as_tensor(probability, dtype=norm.dtype, device=norm.device)
-                if probability.ndim == 0:
-                    probability = probability.expand_as(norm)
-                if probability.shape != norm.shape or not ((probability > 0) & (probability <= 1)).all():
-                    raise ValueError('Expected one preparation probability per batch element in (0, 1]')
+            probability = self._external(state, backend, probability, frequencies)
+        self.metadata['backend'] = self.backend
+        if isinstance(self.state, BosonicState):
+            self.state._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
         self.register_buffer('probability', probability)
 
-    def _apply(self, fn: Any) -> 'GKPResource':
-        if 'components' in self.metadata and isinstance(self.state, BargmannState) and not self.state.den_mat:
-            # A ket coefficient and its conjugate must survive the outer product.
-            coeff = self.state.coeff_c
-            target = fn(coeff.real.new_empty(0)).real.dtype
-            tiny = torch.finfo(target).tiny
-            if tiny > torch.finfo(coeff.real.dtype).tiny and ((coeff != 0) & (coeff.abs() < math.sqrt(tiny))).any():
-                raise ValueError('Comb coefficients would underflow. Keep the resource in double precision')
-        return super()._apply(fn)
+    @classmethod
+    def batch(cls, states: list[str | tuple], **kwargs) -> 'GKPResource':
+        """Prepare probes on one shared grid. Each batch element is a separate normalized state."""
+        if not isinstance(states, (list, tuple)) or not states:
+            raise ValueError('Expected a nonempty sequence of qubit probes')
+        return cls(list(states), **kwargs)
 
-    def to_dm(self, reason: str = 'explicit') -> BargmannState:
-        """Get the density kernel for a channel, logging promotions without changing the input."""
+    @property
+    def backend(self) -> str:
+        """The actual representation, including the analytic ideal tracker."""
         if isinstance(self.state, IdealGKPState):
+            return 'ideal'
+        return 'bosonic' if isinstance(self.state, BosonicState) else 'bargmann'
+
+    def _generate(self, label, db, epsilon, threshold, cutoff, ortho, backend, target):
+        batch = isinstance(label, list)
+        labels = label if batch else [label]
+        if not labels or (batch and 'qunaught' in labels):
+            raise ValueError('A probe batch requires a nonempty list of qubit states')
+        params = [db, epsilon]
+        for item in labels:
+            if isinstance(item, tuple):
+                params.extend(item)
+        devices = {x.device for x in params if isinstance(x, torch.Tensor)}
+        if len(devices) > 1:
+            raise ValueError('Resource parameters must share a device')
+        device = next(iter(devices), None)
+        kets = [logical_ket(item, device) for item in labels]
+        ket = torch.stack(kets) if batch else kets[0]
+        # Keep calibration independent of live optimization parameters and their graphs.
+        saved = [
+            tuple(x.detach().clone() if torch.is_tensor(x) else x for x in v) if isinstance(v, tuple) else v
+            for v in labels
+        ]
+        self.metadata.update(label=saved if batch else saved[0], frequencies=_QUNAUGHT if ket is None else _SQUARE)
+        if epsilon is None and db is None:
+            if (
+                backend in ('bargmann', 'bosonic')
+                or ortho
+                or batch
+                or target is not None
+                or self.metadata['task'] != 'state'
+            ):
+                raise ValueError('An ideal grid requires explicit epsilon_reg for finite-energy calculations')
+            self.state = IdealGKPState(ket)
+            return
+        if ket is None and ortho:
+            raise ValueError('A qunaught has no logical qubit basis')
+        eps = damping(db, epsilon, device)
+        self.state = prepare_grid(
+            ket,
+            eps,
+            backend=backend or 'bargmann',
+            task=self.metadata['task'],
+            amp_cutoff=threshold,
+            cutoff=cutoff,
+            orthonormalize=ortho,
+            target_accuracy=target,
+            max_memory=self.max_memory,
+            metadata=self.metadata,
+        )
+        self.state._gkp_frequencies = self.metadata['frequencies']
+        self.state._gkp_finite = True
+        damping_value = eps.detach().item()
+        self.metadata.update(
+            epsilon=damping_value,
+            squeezing_db=-10 * math.log10(math.tanh(damping_value)),
+            orthonormalize=ortho,
+            requested_amp_cutoff=threshold,
+        )
+
+    def _external(self, state, backend, probability, frequencies):
+        if not isinstance(state, (BargmannState, BosonicState)) or state.nmode != 1:
+            raise ValueError('Expected a single-mode Bargmann or Bosonic resource')
+        if frequencies is None:
+            frequencies = getattr(state, '_gkp_frequencies', _SQUARE)
+        if (
+            not isinstance(frequencies, (tuple, list))
+            or len(frequencies) != 2
+            or not all(isinstance(x, (float, int)) and math.isfinite(x) and x > 0 for x in frequencies)
+        ):
+            raise ValueError('Specify two finite positive stabilizer frequencies')
+        self.metadata['frequencies'] = tuple(float(x) for x in frequencies)
+        bosonic = isinstance(state, BosonicState)
+        if bosonic:
+            _check_units(state)
+            norm = _check_bosonic(state)
+        else:
+            if (
+                self.max_memory is not None
+                and not state.den_mat
+                and (backend == 'bosonic' or not getattr(state, '_gkp_grid', False))
+            ):
+                state._check_product(True, self.max_memory)
+            norm = state.norm()
+        tol = max(1e-6 if bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
+        if not torch.allclose(norm, torch.ones_like(norm), atol=tol, rtol=0):
+            raise ValueError('External resources must be normalized')
+        self.metadata['normalization_error'] = (norm - 1).abs().max().item()
+        self.metadata['aux_shape'] = () if bosonic else state.polyexp.aux_shape
+        self.state = state
+        if bosonic and (backend in (None, 'bargmann') or self.metadata['task'] == 'fock'):
+            self.state = self.to_dm('import')
+        elif not bosonic and backend == 'bosonic':
+            self.state = bargmann_to_bosonic(state)
+            self.conversions.append(
+                ('dm' if state.den_mat else 'ket', 'bosonic', 'import', state.polyexp.nlin, self.state.weight.shape[1])
+            )
+        calibrated = self.metadata['frequencies']
+        if self.state is state and (
+            calibrated != getattr(state, '_gkp_frequencies', _SQUARE) or (self.max_memory is not None and not bosonic)
+        ):
+            # Attach per-resource options to a wrapper, never to another caller's state.
+            if bosonic:
+                self.state = BosonicState([state.cov, state.mean, state.weight], cutoff=state.cutoff)
+                self.state._gkp_finite = getattr(state, '_gkp_finite', False)
+            else:
+                self.state = state._new(state.polyexp)
+                self.state._gkp_grid = getattr(state, '_gkp_grid', False)
+        if self.state is not state:
+            self.state._gkp_frequencies = calibrated
+        if isinstance(self.state, BargmannState):
+            old = self.state._max_memory
+            if self.max_memory is None:
+                self.max_memory = old
+            elif old is not None:
+                self.max_memory = min(old, self.max_memory)
+            self.state._max_memory = self.max_memory
+        if probability is not None:
+            if torch.as_tensor(probability).is_complex():
+                raise ValueError('Preparation probability must be real')
+            probability = torch.as_tensor(probability, dtype=norm.real.dtype, device=norm.device)
+            if probability.ndim == 0:
+                probability = probability.expand_as(norm).clone()
+            if probability.shape != norm.shape or not ((probability > 0) & (probability <= 1)).all():
+                raise ValueError('Expected one preparation probability per batch element in (0, 1]')
+        return probability
+
+    def estimate_dm_bytes(self) -> int:
+        """Return the size of a dense equivalent Bargmann density kernel without constructing it."""
+        if isinstance(self.state, IdealGKPState):
+            raise ValueError('Prepare the ideal grid with epsilon_reg first')
+        if isinstance(self.state, BosonicState):
+            cov, mean, weight = self.state.cov, self.state.mean, self.state.weight
+            batch = max(mean.shape[0], weight.shape[0])
+            width = max(t.real.element_size() for t in (cov, mean, weight))
+            return batch * weight.shape[1] * 7 * 2 * width
+        return self.state.estimate_dm_bytes()
+
+    def to_dm(self, reason: str = 'explicit', *, max_memory: int | str | None = None) -> BargmannState:
+        """Get a Bargmann density kernel and log promotions without replacing the source."""
+        state = self.state
+        if isinstance(state, IdealGKPState):
             raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
-        dm = self.state.to_dm()
-        if not self.state.den_mat:
-            self.conversions.append(('ket', 'dm', reason, self.state.polyexp.nlin, dm.polyexp.nlin))
+        budget = _memory_bytes(max_memory)
+        if self.max_memory is not None:
+            budget = self.max_memory if budget is None else min(budget, self.max_memory)
+        if isinstance(state, BosonicState):
+            if budget is not None and self.estimate_dm_bytes() > budget:
+                raise MemoryError(f'Bargmann density requires {self.estimate_dm_bytes()} bytes, exceeding max_memory')
+            dm = bosonic_to_bargmann(state)
+            dm._max_memory = budget
+            self.conversions.append(('bosonic', 'dm', reason, state.weight.shape[-1], dm.polyexp.nlin))
+        else:
+            dm = state.to_dm(max_memory=budget)
+            if not state.den_mat:
+                self.conversions.append(('ket', 'dm', reason, state.polyexp.nlin, dm.polyexp.nlin))
         return dm
 
-    def quality(self) -> dict:
-        """Return measured diagnostics, or unavailable values for ideal infinite-energy grids."""
+    def for_circuit(self, *, loss: bool = False) -> BargmannState | BosonicState:
+        """Return a native circuit input, promoting only a Bargmann ket for a lossy circuit."""
+        if isinstance(self.state, IdealGKPState):
+            raise ValueError('A native circuit requires explicit epsilon_reg for an ideal grid')
+        if loss and isinstance(self.state, BargmannState):
+            return self.to_dm('loss')
+        if isinstance(self.state, BosonicState):
+            _check_units(self.state)
+        return self.state
+
+    def quality(self, *, frequencies: tuple[float, float] | torch.Tensor | None = None) -> dict:
+        """Return diagnostics using the prepared lattice or explicit calibrated frequencies."""
         if isinstance(self.state, IdealGKPState):
             return dict.fromkeys(('stabilizers', 'peak_std', 'squeezing_db', 'photon_mean', 'photon_var'))
-        if self.metadata.get('label') == 'qunaught':
-            return gkp_quality(self.state, frequencies=(math.sqrt(2 * math.pi),) * 2)
-        return gkp_quality(self.state)
+        return gkp_quality(self.state, frequencies=self.metadata['frequencies'] if frequencies is None else frequencies)
 
+    def get_extra_state(self) -> dict:
+        """Persist the preparation and lattice data alongside the optical tensors."""
+        return {
+            'version': 1,
+            'metadata': self.metadata.copy(),
+            'conversions': list(self.conversions),
+            'max_memory': self.max_memory,
+            'cutoff': getattr(self.state, 'cutoff', None),
+            'grid': getattr(self.state, '_gkp_grid', False),
+            'finite': getattr(self.state, '_gkp_finite', False),
+            'den_mat': getattr(self.state, 'den_mat', None),
+            'unit_scale': getattr(self.state, '_gkp_scale', None),
+        }
 
-def gkp_bell(
-    squeezing_db: float | torch.Tensor | tuple,
-    *,
-    method: str = 'qunaught_bs',
-    amp_cutoff: float = 1e-4,
-    cutoff: int | None = None,
-) -> BargmannState:
-    """Prepare a two-mode Bell resource using the native optical Bargmann gates.
+    def set_extra_state(self, record: dict) -> None:
+        """Restore a record into a compatible native representation."""
+        if record['version'] != 1 or record['metadata']['backend'] != self.backend:
+            raise ValueError('Incompatible GKP checkpoint version or backend')
+        if record['den_mat'] != getattr(self.state, 'den_mat', None):
+            raise ValueError('GKP checkpoint ket/density mismatch')
+        self.metadata = record['metadata'].copy()
+        self.conversions = list(record['conversions'])
+        self.max_memory = record['max_memory']
+        if not isinstance(self.state, IdealGKPState):
+            self.state.cutoff = record['cutoff']
+            self.state._gkp_frequencies = self.metadata['frequencies']
+            self.state._gkp_finite = record['finite']
+        if isinstance(self.state, BargmannState):
+            self.state._max_memory = self.max_memory
+            self.state._gkp_grid = record['grid']
+        if isinstance(self.state, BosonicState):
+            self.state._gkp_scale = record['unit_scale']
 
-    Args:
-        squeezing_db: One nominal squeezing or a pair in input mode order.
-        method: 'qunaught_bs' mixes two qunaughts on a balanced beam splitter.
-            'controlled' prepares the plus state by a Fourier transform of zero
-            and couples it to another zero with a unit-gain optical SUM.
-        amp_cutoff: Relative peak threshold for each input comb. Joint peaks
-            outside double precision are also removed with a warning.
-        cutoff: Default Fock readout dimension per mode.
-
-    Returns:
-        A normalized two-mode Bargmann ket. The preparation circuits agree in
-        the ideal limit but generally have different finite-energy envelopes.
-    """
-    if method not in ('qunaught_bs', 'controlled'):
-        raise ValueError("Expected 'qunaught_bs' or 'controlled'")
-    label = 'qunaught' if method == 'qunaught_bs' else '0'
-    levels = squeezing_db if isinstance(squeezing_db, tuple) else (squeezing_db, squeezing_db)
-    if len(levels) != 2 or any(db is None for db in levels):
-        raise ValueError('Specify a squeezing level or a pair of squeezing levels')
-    devices = {db.device for db in levels if isinstance(db, torch.Tensor)}
-    if len(devices) > 1:
-        raise ValueError('Bell inputs must share a device')
-    device = next(iter(devices), None)
-    left, right = [
-        GKPResource(label, squeezing_db=db, amp_cutoff=amp_cutoff, cutoff=cutoff).to(device).state for db in levels
-    ]
-    pair = left.tensor_product(right)
-    # The two individually representable combs may have unrepresentable corner
-    # terms in their outer product. Both have real positive vacuum amplitudes.
-    keep = pair.coeff_c[0].abs() > math.sqrt(torch.finfo(pair.vec_b.real.dtype).tiny) * 100
-    if not keep.all():
-        warnings.warn(
-            f'Bell comb truncated by double precision. Kept {keep.sum().item()} of {keep.numel()} components',
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        terms = BargmannPolyExp(pair.mat_a[:, keep], pair.vec_b[:, keep], pair.coeff_c[:, keep])
-        pair = BargmannState(terms, cutoff=cutoff)
-        pair = pair._normalize(pair.norm())
-    circuit = dqp.QumodeCircuit(2, pair)
-    zero = pair.vec_b.real.new_zeros(())
-    if method == 'qunaught_bs':
-        circuit.bs([0, 1], [zero + math.pi / 4, zero])
-    else:
-        # ControlledX's BS--squeezing--BS decomposition, retaining a pure ket.
-        circuit.ps(0, zero + math.pi / 2)
-        r = -torch.asinh(zero + 0.5)
-        theta = torch.atan2(-1 / r.cosh(), -r.tanh()) / 2
-        circuit.bs([0, 1], [theta, zero])
-        circuit.s(0, r, zero)
-        circuit.s(1, -r, zero)
-        circuit.bs([0, 1], [theta + math.pi / 2, zero])
-    return circuit()
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # The bridge broadcasts a shared covariance along the component axis.
+        # Materialize writable buffers only on restore, not on every conversion.
+        for name, tensor in self.state.named_buffers(recurse=False):
+            if 0 in tensor.stride():
+                setattr(self.state, name, tensor.contiguous())
+        if prefix + '_extra_state' not in state_dict:
+            warnings.warn('Legacy GKP checkpoint lacks calibration. Keeping the receiving metadata.', stacklevel=3)
+            state_dict[prefix + '_extra_state'] = self.get_extra_state()
+        # An optional probability is absent from state_dict when it is unknown.
+        key = prefix + 'probability'
+        if key in state_dict and self.probability is None:
+            ref = next(self.state.buffers())
+            self.probability = ref.real.new_empty(state_dict[key].shape)
+        elif key not in state_dict:
+            self.probability = None
+        super()._load_from_state_dict(state_dict, prefix, *args)

@@ -1,6 +1,9 @@
 """Quantum states"""
 
+import math
+import re
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any, overload
 
 import matplotlib.pyplot as plt
@@ -305,6 +308,22 @@ class GaussianState(nn.Module):
         return graph_visualizer
 
 
+def _memory_bytes(max_memory: int | str | None) -> int | None:
+    """Parse positive byte counts, allowing decimal SI and binary IEC units."""
+    if max_memory is None:
+        return None
+    if isinstance(max_memory, str):
+        match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([KMGT]I?)?B', max_memory.strip().upper())
+        if match:
+            value, unit = match.groups()
+            power = 'BKMGT'.index(unit[0]) if unit else 0
+            scale = 1024 if unit and unit.endswith('I') else 1000
+            max_memory = int(Decimal(value) * scale**power)
+    if not isinstance(max_memory, int) or isinstance(max_memory, bool) or max_memory <= 0:
+        raise ValueError("max_memory must be a positive number of bytes or a size such as '8GB' or '8GiB'")
+    return max_memory
+
+
 class BargmannState(nn.Module):
     r"""A Bargmann state of n modes, represented by a polynomial-exponential function.
 
@@ -344,6 +363,9 @@ class BargmannState(nn.Module):
         To convert a batch of one-mode kets, wrap it in ``FockState(..., basis=False)`` first.
     """
 
+    _max_memory: int | None = None
+    _gkp_finite = False
+
     def __init__(
         self, state: Any = 'vac', nmode: int | None = None, cutoff: int | None = None, den_mat: bool = False
     ) -> None:
@@ -361,6 +383,12 @@ class BargmannState(nn.Module):
         if isinstance(state, BargmannState):
             if state.den_mat != den_mat:
                 raise ValueError('den_mat does not match the representation of the given BargmannState')
+            self._max_memory = state._max_memory
+            self._gkp_finite = state._gkp_finite
+            if hasattr(state, '_gkp_frequencies'):
+                self._gkp_frequencies = state._gkp_frequencies
+            if getattr(state, '_gkp_grid', False):
+                self._gkp_grid = True
             return state.polyexp, state.nmode
         if isinstance(state, BargmannPolyExp):
             if nmode is None:
@@ -431,6 +459,18 @@ class BargmannState(nn.Module):
         return fock_to_bargmann(tensor, tensor.ndim - 1)
 
     def _apply(self, fn: Any) -> 'BargmannState':
+        # A circuit can share this module with its GKP resource. Check before
+        # removing or casting any buffer, including when the circuit owns the cast.
+        if self._gkp_finite:
+            c = self.coeff_c
+            target = fn(c.real.new_empty(0)).real.dtype
+            if target not in (torch.float32, torch.float64):
+                raise ValueError('GKP kernels require single or double precision')
+            if torch.finfo(target).tiny > torch.finfo(c.real.dtype).tiny:
+                # For kets, the coefficient and its conjugate must survive the outer product.
+                floor = torch.finfo(target).tiny if self.den_mat else math.sqrt(torch.finfo(target).tiny)
+                if ((c != 0) & (c.abs() < floor)).any():
+                    raise ValueError('Comb coefficients would underflow. Keep the state in double precision')
         tensors = {name: self._buffers.pop(name) for name in ('mat_a', 'vec_b', 'coeff_c')}
         super()._apply(fn)
         for name, value in apply_complex_fix(fn, tensors).items():
@@ -441,6 +481,8 @@ class BargmannState(nn.Module):
         """Wrap an evolution result with the same default readout cutoff."""
         den_mat = self.den_mat if den_mat is None else den_mat
         state = BargmannState(polyexp, den_mat=den_mat, cutoff=self.cutoff)
+        state._max_memory = self._max_memory
+        state._gkp_finite = self._gkp_finite
         if fields := getattr(self, '_loss_fields', None):
             state._loss_fields = fields
         return state
@@ -512,23 +554,83 @@ class BargmannState(nn.Module):
         polyexp = _apply_bargmann(self.polyexp, kernel, pos + [p + self.nmode for p in pos])
         return self._new(polyexp)
 
-    def to_dm(self) -> 'BargmannState':
-        r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket."""
+    def _kernel_bytes(self, den_mat: bool, other: 'BargmannState | None' = None) -> int:
+        """Count dense coefficients after broadcasting and any ket promotions."""
+        batch, terms, nvar, orders = 1, 1, 0, 1
+        for state in (self,) if other is None else (self, other):
+            copies = 2 if den_mat and not state.den_mat else 1
+            batch = max(batch, state.mat_a.shape[0])
+            terms *= state.mat_a.shape[1] ** copies
+            nvar += copies * state.mat_a.shape[-1]
+            orders *= math.prod(state.coeff_c.shape[2:]) ** copies
+        return batch * terms * (nvar**2 + nvar + orders) * self.mat_a.element_size()
+
+    def estimate_dm_bytes(self) -> int:
+        """Return the dense density kernel size in bytes, including auxiliary coefficients.
+
+        Counts the three output buffers, excluding temporary storage and autograd.
+        This estimate does not materialize the kernel.
+        """
+        return self._kernel_bytes(True)
+
+    def _check_product(
+        self, den_mat: bool, max_memory: int | str | None = None, other: 'BargmannState | None' = None
+    ) -> int | None:
+        """Reject oversized products before forming either mixed input or the joint kernel."""
+        budget = self._max_memory
+        if other is not None and other._max_memory is not None:
+            budget = other._max_memory if budget is None else min(budget, other._max_memory)
+        if max_memory is not None:
+            limit = _memory_bytes(max_memory)
+            budget = limit if budget is None else min(budget, limit)
+        limit = budget
+        if self.mat_a.is_cuda and (self._gkp_finite or (other is not None and other._gkp_finite)):
+            capacity = torch.cuda.get_device_properties(self.mat_a.device).total_memory
+            limit = capacity if limit is None else min(capacity, limit)
+        if limit is not None and (size := self._kernel_bytes(den_mat, other)) > limit:
+            kind = 'density' if den_mat else 'ket'
+            raise MemoryError(
+                f'Bargmann {kind} kernel requires {size} bytes before temporaries, exceeding the {limit} byte limit. '
+                'Reduce the batch size or keep independent states factored.'
+            )
+        return budget
+
+    def to_dm(self, *, max_memory: int | str | None = None) -> 'BargmannState':
+        r"""Get the density kernel, forming :math:`|\psi\rangle\langle\psi|` for a ket.
+
+        Args:
+            max_memory: Optional limit on newly materialized kernel buffers in bytes
+                or with units such as ``'8GB'`` or ``'8GiB'``. Existing density operators
+                are returned unchanged. This does not bound temporary storage.
+        """
         if self.den_mat:
             return self
+        budget = self._check_product(True, max_memory)
         polyexp = self.polyexp
-        return self._new(polyexp.tensor_product(polyexp.conj()), den_mat=True)
+        density = self._new(polyexp.tensor_product(polyexp.conj()), den_mat=True)
+        density._max_memory = budget
+        if hasattr(self, '_gkp_frequencies'):
+            density._gkp_frequencies = self._gkp_frequencies
+        return density
 
-    def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
+    def tensor_product(self, other: 'BargmannState', *, max_memory: int | str | None = None) -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
 
         The result uses this state's default readout cutoff. Coefficients must
         have the same dtype and device. State weights multiply.
-        """
-        return self._tensor_product(other, None)
 
-    def _tensor_product(self, other: 'BargmannState', order: list[int] | None) -> 'BargmannState':
+        Args:
+            other: Independent state to append.
+            max_memory: Limit on dense output buffers as for ``to_dm``. New kernels
+                inherit the smallest explicit limit from this call and both inputs.
+        """
+        return self._tensor_product(other, None, max_memory)
+
+    def _tensor_product(
+        self, other: 'BargmannState', order: list[int] | None, max_memory: int | str | None = None
+    ) -> 'BargmannState':
         """Form the tensor product in the requested permutation of the concatenated modes."""
+        budget = self._check_product(self.den_mat or other.den_mat, max_memory, other)
         first, second = self, other
         if first.den_mat or second.den_mat:
             first, second = first.to_dm(), second.to_dm()
@@ -543,7 +645,10 @@ class BargmannState(nn.Module):
             order = ket + bra
         if order is not None:
             polyexp = polyexp.reorder(order)
-        return self._new(polyexp, den_mat=first.den_mat)
+        result = self._new(polyexp, den_mat=first.den_mat)
+        result._max_memory = budget
+        result._gkp_finite = self._gkp_finite or other._gkp_finite
+        return result
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
         """Permute modes so new mode :math:`i` is old mode ``wires[i]``, reordering both ket and bra variables."""
@@ -626,10 +731,16 @@ class BargmannState(nn.Module):
         Returns:
             The squared norm or trace, with shape ``(batch,)``.
         """
-        polyexp = self.polyexp
-        if not self.den_mat:
-            polyexp = polyexp.tensor_product(polyexp.conj())
-        value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
+        if getattr(self, '_gkp_grid', False):
+            from .qec._grid import grid_norm
+
+            value = grid_norm(self)
+        else:
+            polyexp = self.polyexp
+            if not self.den_mat:
+                self._check_product(True)
+                polyexp = polyexp.tensor_product(polyexp.conj())
+            value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(value.real.dtype).eps * (1 + value.real.abs())
