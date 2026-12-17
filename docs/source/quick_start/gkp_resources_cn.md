@@ -99,12 +99,24 @@ torch.testing.assert_close(grid.quality(), restored.quality())
 ```
 
 一个批次共享晶格、截断和正交化，支持逻辑标签和 Bloch 角。
+扫描角度时可以直接传入形状为 `(batch, 2)` 的实浮点张量，每行依次为弧度制 `theta`、`phi`，无需逐个拆成 Python 元组。
+角度张量和压缩度张量应在同一设备上，两个有限能量后端均支持反向传播。
+
+```python
+angles = torch.tensor([[0.3, -0.4], [1.2, 0.7]], dtype=torch.double, requires_grad=True)
+scan = dqp.GKPResource.batch(angles, squeezing_db=10, backend='auto', orthonormalize=True)
+energy = scan.quality()['photon_mean']
+grad, = torch.autograd.grad(energy.mean(), angles)
+print(energy.shape, grad.shape)  # (2, 1), (2, 2)
+```
+
 可训练参数在每次前向时重新制备，固定格点和常量算符可复用。
 选择截断与后端是离散决策，梯度只对应当前选择和固定支持集。
 
 保存资源包装器的 `state_dict()` 可保留晶格频率、标称参数、制备概率、事件和转换记录。
 恢复时使用形状与表示一致的资源。旧检查点缺少这些信息，加载时会告警并使用接收对象的元数据。
-重新包装同一个 qunaught 原生对象时会保留诊断频率。对来源不明的裸态，默认使用方格逻辑比特频率，必要时显式传入 `frequencies`。
+重新包装同一个 qunaught 原生对象时会保留诊断频率。仅保存 `resource.state.state_dict()` 会丢失制备记录，跨晶格恢复时需要显式指定 `frequencies`。
+恢复有限能量 Bargmann 资源时，如果接收对象的精度会使梳齿系数下溢，加载会报错。可先将接收对象转为 `torch.double`。
 
 ## 组合资源与转换表示
 
@@ -112,6 +124,8 @@ torch.testing.assert_close(grid.quality(), restored.quality())
 bell_bs = dqp.qec.gkp_bell(10)
 bell_sum = dqp.qec.gkp_bell((10, 12), method='controlled')
 print(bell_bs.norm(), bell_sum.norm())
+mean, variance = bell_bs.photon_number_mean_var()
+print(mean.shape, variance.shape)  # (1, 2), (1, 2)
 
 source = dqp.GKPState(theta=0.7, phi=0.2, epsilon=0.1).to(torch.double)
 density = dqp.qec.bosonic_to_bargmann(source)
@@ -123,6 +137,8 @@ print(density.norm(), restored.weight.sum(-1))
 受控路线对第一份逻辑零态做 Fourier 变换，再以分束器和压缩门实现单位增益 SUM。
 两条路线在有限能量下的包络一般不同。
 截断后的积态用两个单模重叠矩阵重新归一化。相同输入参数可复用，传入一对参数时分别保留梯度。
+对刚制备的单模 Bargmann 梳状 Ket 和双精度 Bell Ket，`norm()` 与 `photon_number_mean_var()` 可直接计算，无需先构造密度核。
+Bell 读出按块计算分量对，运算量仍随分量数的平方增长。经过光学门后，读出会使用通用积分路径。
 
 ```python
 data_state = dqp.GKPResource('+i', squeezing_db=10, max_memory='1GiB').state
@@ -132,7 +148,8 @@ print(joint.estimate_dm_bytes())  # 2266426800，超过 1 GiB
 
 以上例子只构造三模 Ket。在此预算下 `joint.to_dm()` 会在展开前报错。
 `max_memory` 可使用字节数或带单位的字符串，例如 `'8GB'` 与 `'8GiB'`。
-Bargmann 组合态沿用各输入和本次调用中最小的显式预算。
+Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用中最小的显式预算。
+从资源检查点恢复时，保留检查点与接收资源中更严格的预算。
 估算针对稠密结果张量，不包含临时工作区、缓存或自动微分保存的中间量。
 未指定预算时，带精度保护的 CUDA 梳齿仍会拒绝超过设备总显存的密度展开。
 

@@ -230,3 +230,44 @@ def test_frequencies_follow_bare_conversions():
         torch.testing.assert_close(gkp_quality(state), expected)
     with pytest.raises(ValueError, match='frequencies'):
         gkp_quality(grid.state, frequencies=(1.0, -1.0))
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_rotated_checkpoint_does_not_reuse_position_comb(legacy):
+    target = GKPResource('+i', squeezing_db=10)
+    circuit = dqp.QumodeCircuit(1, target.state)
+    circuit.ps(0, 0.37)
+    rotated = circuit.to(torch.double)()
+    if legacy:
+        record = GKPResource(rotated).state_dict()
+        record.pop('_extra_state')
+        with pytest.warns(UserWarning, match='Legacy'):
+            target.load_state_dict(record)
+    else:
+        target.state.load_state_dict(rotated.state_dict())
+    torch.testing.assert_close(target.state.norm(), rotated.norm())
+    torch.testing.assert_close(target.quality(), gkp_quality(rotated))
+    torch.testing.assert_close(target.state.photon_number_mean_var(), rotated.photon_number_mean_var())
+
+
+def test_qunaught_calibration_on_mode_and_batch_operations():
+    state = GKPResource('qunaught', squeezing_db=10).state
+    expected = gkp_quality(state)
+    for same in (state.reorder([0]), state._select_batch(0), state._cat_batch([state, state])._select_batch(1)):
+        torch.testing.assert_close(gkp_quality(same), expected)
+
+
+def test_checkpoint_rejects_unsafe_cast_before_changing_target():
+    source = GKPResource('+i', squeezing_db=15)
+    a = torch.zeros_like(source.state.mat_a, dtype=torch.cfloat)
+    poly = dqp.BargmannPolyExp(a, a[..., 0].clone(), a[..., 0, 0] + 1 / a.shape[1])
+    target = GKPResource(dqp.BargmannState(poly))
+    before = copy.deepcopy(target.state_dict())
+    with pytest.raises(ValueError, match='double precision'):
+        target.load_state_dict(source.state_dict())
+    assert target.metadata == before['_extra_state']['metadata']
+    torch.testing.assert_close(target.state.mat_a, before['state.mat_a'])
+    # assign=True keeps the checkpoint dtype instead of casting to the receiver.
+    target.load_state_dict(source.state_dict(), assign=True)
+    assert target.state.mat_a.dtype == torch.cdouble
+    torch.testing.assert_close(target.state.norm(), source.state.norm())

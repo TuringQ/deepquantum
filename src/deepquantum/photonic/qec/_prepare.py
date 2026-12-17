@@ -87,16 +87,13 @@ def prepare_grid(
             limited = False
             try:
                 if path == 'bargmann':
-                    state, limited = damped_comb(ket, eps, threshold, cutoff, orthonormalize, warn=reference is None)
-                    state._max_memory = max_memory
+                    state, limited = damped_comb(
+                        ket, eps, threshold, cutoff, orthonormalize, warn=reference is None, max_memory=max_memory
+                    )
                     count = state.polyexp.nlin
                 else:
                     state = bosonic_comb(ket, eps, threshold, cutoff, orthonormalize, max_memory)
                     count = state.weight.shape[-1]
-                if path == 'bargmann' and max_memory is not None:
-                    size = sum(t.numel() * t.element_size() for t in state.buffers())
-                    if size > max_memory:
-                        raise MemoryError(f'{path} grid requires {size} bytes, exceeding max_memory={max_memory}')
             except MemoryError as exc:
                 if len(paths) == 1:
                     raise

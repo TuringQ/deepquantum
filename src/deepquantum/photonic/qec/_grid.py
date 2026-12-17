@@ -21,12 +21,39 @@ def _scalar(value, device: torch.device | None = None) -> torch.Tensor:
     return x
 
 
+def _bloch(theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
+    """Encode Bloch angles with the phase convention of GKPState."""
+    half = theta / 2
+    return torch.stack([half.cos(), (-1j * phi).exp() * half.sin()], dim=-1)
+
+
+def logical_batch(labels: list | torch.Tensor, device: torch.device | None = None) -> torch.Tensor:
+    """Prepare all angles or fixed labels in one operation, keeping mixed lists compatible."""
+    if isinstance(labels, torch.Tensor):
+        if labels.ndim != 2 or labels.shape[1] != 2 or not len(labels) or not labels.is_floating_point():
+            raise ValueError('Expected a nonempty real floating-point tensor of Bloch angles with shape (batch, 2)')
+        if not torch.isfinite(labels).all():
+            raise ValueError('Bloch angles must be finite')
+        return _bloch(*labels.double().unbind(-1))
+    if not labels or 'qunaught' in labels:
+        raise ValueError('A probe batch requires a nonempty list of qubit states')
+    if all(isinstance(x, str) and x in _LABELS for x in labels):
+        kets = torch.tensor([_LABELS[x] for x in labels], dtype=torch.complex128, device=device)
+        return kets / torch.linalg.vector_norm(kets, dim=-1, keepdim=True)
+    if all(isinstance(x, tuple) and len(x) == 2 for x in labels):
+        if all(isinstance(a, (int, float)) for row in labels for a in row):
+            return logical_batch(torch.tensor(labels, dtype=torch.double, device=device))
+        if all(torch.is_tensor(a) and a.ndim == 0 and a.is_floating_point() for row in labels for a in row):
+            return logical_batch(torch.stack([a for row in labels for a in row]).reshape(-1, 2))
+    return torch.stack([logical_ket(x, device) for x in labels])
+
+
 def logical_ket(label: str | tuple, device: torch.device | None = None) -> torch.Tensor | None:
     """Use the phase convention of GKPState, returning None for a qunaught."""
     if isinstance(label, tuple) and len(label) == 2:
         theta = _scalar(label[0], device)
         phi = _scalar(label[1], theta.device)
-        return torch.stack([(theta / 2).cos(), (-1j * phi).exp() * (theta / 2).sin()])
+        return _bloch(theta, phi)
     if label == 'qunaught':
         return None
     if not isinstance(label, str) or label not in _LABELS:
@@ -72,6 +99,7 @@ def damped_comb(
     orthonormalize: bool,
     *,
     warn: bool = True,
+    max_memory: int | None = None,
 ) -> tuple[BargmannState, bool]:
     r"""Build a pure damped comb without a Fock expansion.
 
@@ -117,13 +145,20 @@ def damped_comb(
         if orthonormalize:
             ket = orthonormalize_basis(ket, gram)
         mass = ((ket @ gram.to(ket.dtype)) * ket.conj()).sum(-1).real
-        weights = weights * ket[:, parity]
         # Preserve coefficients that vanish only at a particular trainable angle.
         if not ket.requires_grad and not orthonormalize and ket.shape[0] == 1:
             keep = ket[0, parity] != 0
-            x, weights = x[keep], weights[:, keep]
+            x, weights, parity = x[keep], weights[:, keep], parity[keep]
+    # The dense single-mode ket has one A, b and c per peak and probe.
+    # Check the exact support before expanding the coefficient table.
+    if max_memory is not None:
+        size = 3 * x.numel() * mass.numel() * weights.element_size()
+        if size > max_memory:
+            raise MemoryError(f'bargmann grid requires {size} bytes, exceeding max_memory={max_memory}')
     if not ((mass > 0) & torch.isfinite(mass)).all():
         raise ValueError('GKP comb has zero or nonfinite norm at this precision')
+    if ket is not None:
+        weights = weights * ket[:, parity]
     decay = (-epsilon).exp()
     coeff = weights * ((1 - decay.pow(4)).sqrt() / mass).sqrt()[:, None]
     # Use writable buffers for state_dict restores, including the shared widths.
@@ -132,13 +167,17 @@ def damped_comb(
     state = BargmannState(BargmannPolyExp._from_tensors(a, b, coeff), cutoff=cutoff)
     state._gkp_finite = True
     state._gkp_grid = True
+    state._max_memory = max_memory
+    state._prepared_grid_buffers = state._grid_buffer_versions()
     return state, limited
 
 
 def _position_grid(ket: BargmannState) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Recover real peak centers and amplitudes of a freshly prepared damped comb."""
-    a = ket.mat_a[:, 0, 0, 0].real[:, None]
-    b = ket.vec_b[..., 0].real
+    # The batch is generated from one physical grid. Public callers check
+    # that the widths and centers still match before selecting this path.
+    a = ket.mat_a[:1, 0, 0, 0].real[:, None]
+    b = ket.vec_b[:1, :, 0].real
     t = ((1 + a) / (1 - a)).unsqueeze(-1)
     y = math.sqrt(2) * b / (1 - a)
     # Weight of each peak in position space, up to one common scale per state.
@@ -163,9 +202,12 @@ def component_gram(state: BargmannState) -> torch.Tensor:
 def grid_norm(state: BargmannState) -> torch.Tensor:
     """Evaluate the unnormalized ket overlap without building a dense density kernel."""
     t, y, u = _position_grid(state)
-    block = _block_size(u, state._max_memory)
-    chunks = zip(t.split(block), y.split(block), u.split(block), strict=True)
-    mass = torch.cat([_grid_pairs(*chunk)[-1].sum((-1, -2)) for chunk in chunks])
+    if len(u) == 1 or (u.is_cuda and len(u) <= _block_size(u, state._max_memory)):
+        mass = _grid_pairs(t, y, u)[-1].sum((-1, -2))
+    else:
+        delta = y.T - y
+        kernel = (-delta.square() / (4 * t[0])).exp().to(u.dtype)
+        mass = ((u @ kernel) * u.conj()).sum(-1)
     return mass / (1 - state.mat_a[:, 0, 0, 0].real.square()).sqrt()
 
 
@@ -175,8 +217,8 @@ def _block_size(u: torch.Tensor, max_memory: int | None) -> int:
     return max(1, budget // (12 * u.element_size() * u.shape[-1] ** 2))
 
 
-def grid_moments(ket: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Get complex stabilizers and photon moments of original real-width, real-center combs."""
+def grid_moments(ket: BargmannState, freq: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Get stabilizers and photon moments. With no frequencies return the overlap weight instead."""
     return position_moments(*_position_grid(ket), freq, max_memory=ket._max_memory)
 
 
@@ -184,7 +226,7 @@ def position_moments(
     t: torch.Tensor,
     y: torch.Tensor,
     u: torch.Tensor,
-    freq: torch.Tensor,
+    freq: torch.Tensor | None,
     *,
     max_memory: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -192,11 +234,22 @@ def position_moments(
 
     The common peak variance t/2 has shape (batch, 1, 1). Both t and y may
     have a singleton batch dimension when all probes share the same grid.
-    Split large batches to limit the pairwise intermediates. The working-set
+    Shared grids need only one matrix per observable. Split other batches
+    to limit the pairwise intermediates. The working-set
     estimate excludes autograd and always allows at least one probe.
     """
     batch = u.shape[0]
     block = _block_size(u, max_memory)
+    # A broadcast reduction needs fewer GPU launches for small pair tables.
+    # On CPU, prefer matrix products once the table no longer fits comfortably
+    # in cache. Switch on either device if the pair workspace would overflow.
+    if len(t) == len(y) == 1 and batch >= 16 and (batch > block or (not u.is_cuda and batch >= 64)):
+        # u @ K needs one row of length n per probe in place of n² products.
+        block *= u.shape[-1]
+        if block >= batch:
+            return _grid_moments(t, y, u, freq, shared=True)
+        chunks = [_grid_moments(t, y, chunk, freq, shared=True) for chunk in u.split(block)]
+        return tuple(torch.cat(items) for items in zip(*chunks, strict=True))
     if block >= batch:
         return _grid_moments(t, y, u, freq)
     t, y = t.expand(batch, 1, 1), y.expand_as(u)
@@ -206,7 +259,7 @@ def position_moments(
 
 
 def _grid_moments(
-    t: torch.Tensor, y: torch.Tensor, u: torch.Tensor, freq: torch.Tensor
+    t: torch.Tensor, y: torch.Tensor, u: torch.Tensor, freq: torch.Tensor | None, *, shared: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate one batch block without forming a density kernel.
 
@@ -215,18 +268,32 @@ def _grid_moments(
     the translated overlap directly to avoid multiplying tiny weights by
     exponentially large phase-space factors.
     """
-    delta, pair, overlap = _grid_pairs(t, y, u)
+    if shared:
+        delta = y[:, :, None] - y[:, None, :]
+        overlap = (-delta.square() / (4 * t)).exp()
+    else:
+        delta, pair, overlap = _grid_pairs(t, y, u)
+
+    def integrate(values):
+        if shared:
+            return ((u @ values[0].to(u.dtype)) * u.conj()).sum(-1)
+        return values.sum((-1, -2))
+
     midpoint = (y[:, :, None] + y[:, None, :]) / 2
-    total = overlap.real.sum((-1, -2))[:, None]
-    q = (overlap * (1j * freq[0] * midpoint - freq[0].square() * t / 4).exp()).sum((-1, -2))
-    p = (pair * (-(delta - freq[1]).square() / (4 * t)).exp()).sum((-1, -2))
-    stabilizers = torch.stack((q, p), dim=-1) / total
+    total = integrate(overlap.real).real[:, None]
+    if freq is None:
+        stabilizers = total
+    else:
+        q = integrate(overlap * (1j * freq[0] * midpoint - freq[0].square() * t / 4).exp())
+        shifted = (-(delta - freq[1]).square() / (4 * t)).exp()
+        p = integrate(shifted if shared else pair * shifted)
+        stabilizers = torch.stack((q, p), dim=-1) / total
 
     # Gaussian photon moments per pair, combined via the raw second moment.
     vq, vp = t / 2, 1 / (2 * t)
     q2, p2 = midpoint.square(), -(delta / (2 * t)).square()
     number = (q2 + p2 + vq + vp - 1) / 2
     var = (vq.square() + vp.square()) / 2 + vq * q2 + vp * p2 - 0.25
-    mean = (overlap.real * number).sum((-1, -2))[:, None] / total
-    second = (overlap.real * (var + number.square())).sum((-1, -2))[:, None] / total
+    mean = integrate(overlap.real * number).real[:, None] / total
+    second = integrate(overlap.real * (var + number.square())).real[:, None] / total
     return stabilizers, mean, second - mean.square()

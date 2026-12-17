@@ -128,3 +128,41 @@ def test_circuit_cast_rejected_before_shared_state_mutation(device):
     with pytest.raises(ValueError, match='double precision'):
         vacuum.tensor_product(state).float()
     assert vacuum.float().mat_a.dtype == torch.cfloat
+
+
+def test_batch_and_checkpoint_preserve_stricter_budget():
+    limited = dqp.GKPResource('+i', squeezing_db=10, max_memory='2KiB')
+    other = dqp.GKPResource('-i', squeezing_db=10)
+    for pair in ([limited.state, other.state], [other.state, limited.state]):
+        joined = dqp.BargmannState._cat_batch(pair)
+        assert joined._max_memory == 2048 and joined._gkp_finite
+        with pytest.raises(MemoryError):
+            joined.to_dm()
+    limited.load_state_dict(other.state_dict())
+    assert limited.max_memory == 2048
+    with pytest.raises(MemoryError):
+        limited.to_dm()
+    assert other.state._max_memory is None
+
+
+def test_budget_survives_both_native_bridges():
+    source = dqp.GKPResource('+i', squeezing_db=8, max_memory=20000).state
+    bosonic = dqp.GKPResource(source, backend='bosonic')
+    assert bosonic.max_memory == 20000
+    native = dqp.qec.bargmann_to_bosonic(source)
+    for density in (bosonic.to_dm(), dqp.qec.bosonic_to_bargmann(native)):
+        with pytest.raises(MemoryError, match='20000'):
+            density.tensor_product(dqp.BargmannState('vac'))
+    with pytest.raises(MemoryError):
+        dqp.GKPResource(native, backend='auto', max_memory=12000).to_dm()
+    assert native._max_memory == 20000
+
+
+@pytest.mark.parametrize('label', ['0', 'qunaught', ['+', '-i'] * 16])
+def test_grid_budget_checked_before_dense_kernel(label, monkeypatch):
+    kwargs = dict(squeezing_db=10, backend='bargmann')
+    size = _dense_bytes(dqp.GKPResource(label, **kwargs).state)
+    assert _dense_bytes(dqp.GKPResource(label, **kwargs, max_memory=size).state) == size
+    monkeypatch.setattr(dqp.BargmannPolyExp, '_from_tensors', lambda *args: pytest.fail('Allocated the dense kernel'))
+    with pytest.raises(MemoryError, match=str(size)):
+        dqp.GKPResource(label, **kwargs, max_memory=size - 1)

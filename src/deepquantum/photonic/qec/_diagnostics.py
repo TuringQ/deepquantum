@@ -10,28 +10,64 @@ import deepquantum.photonic as dqp
 from ..qmath import photon_number_mean_var_cv, photon_number_mean_var_fock
 from ..state import BargmannState, BosonicState
 
+_BOSONIC_BLOCK_BYTES = 64 << 20
+
 
 def bosonic_moments(state: BosonicState, freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate a normalized Gaussian sum in canonical units, retaining interference terms."""
     cov, mean, weight = state.cov, state.mean, state.weight
     if cov.is_complex():
         raise ValueError('Bosonic diagnostics require real covariance matrices')
+    batch = max(mean.shape[0], weight.shape[0])
+    nterms = max(cov.shape[1], mean.shape[1], weight.shape[1])
+    # Budget about 12 complex temporaries per term. As with position grids,
+    # at least one probe is processed and the estimate excludes autograd.
+    element_size = 2 * max(4, cov.element_size(), mean.real.element_size(), weight.real.element_size())
+    block = max(1, _BOSONIC_BLOCK_BYTES // (12 * element_size * nterms))
+    if block >= batch:
+        stabilizers, mu, var = _bosonic_block(cov, mean, weight, freq)
+    else:
+        arrays = [t.expand(batch, *t.shape[1:]).split(block) for t in (cov, mean, weight)]
+        parts = [_bosonic_block(*tensors, freq) for tensors in zip(*arrays, strict=True)]
+        stabilizers, mu, var = (torch.cat(values) for values in zip(*parts, strict=True))
+    # Check both observables in a single host read, including all blocks.
+    if not (torch.stack((mu, var)).imag.abs() <= 1e-6).all():
+        raise ValueError('Bosonic photon moments must be real')
+    return stabilizers, mu.real, var.real
+
+
+def _bosonic_block(
+    cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor, freq: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute stabilizers and centered photon moments for a block of probes."""
     dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
     dtype = torch.promote_types(dtype, torch.cfloat)
     mean, weight = mean.to(dtype), weight.to(dtype)
     cov = cov.to(mean.real.dtype)
     scale = 2 * dqp.kappa**2 / dqp.hbar
-    v = cov.diagonal(dim1=-2, dim2=-1) * scale
+    v = cov * scale
     x = mean.squeeze(-1) * math.sqrt(scale)
     # Splitting the exponential lets a small weight compensate a large complex-mean factor.
-    half = (0.5j * freq * x - freq.square() * v / 4).exp()
+    half = (0.5j * freq * x - freq.square() * v.diagonal(dim1=-2, dim2=-1) / 4).exp()
     stabilizers = (weight[..., None] * half * half).sum(1)
-    batch = max(mean.shape[0], weight.shape[0])
-    nterms = max(cov.shape[1], mean.shape[1], weight.shape[1])
-    mu, var = photon_number_mean_var_cv(
-        cov.expand(batch, nterms, 2, 2), mean.expand(batch, nterms, 2, 1), weight.expand(batch, nterms)
-    )
-    return stabilizers, mu[:, None], var[:, None]
+    if cov.shape[1] == 1:
+        # Shared V: evaluate tr(V²)/2 - 1/4 + xᵀVx without repeating the matrix.
+        # The complex interference means use a transpose, not a conjugate transpose.
+        a, b, c, d = v.flatten(-2).unbind(-1)
+        q, p = x.unbind(-1)
+        q2, p2 = q.square(), p.square()
+        number = (a + d - 1 + q2 + p2) / 2
+        intrinsic = (a.square() + d.square()) / 2 + b * c - 0.25 + a * q2 + d * p2 + (b + c) * q * p
+    else:
+        shape = cov.shape[:2]
+        number, intrinsic = photon_number_mean_var_cv(cov, mean.expand(*shape, 2, 1))
+        number, intrinsic = number.reshape(shape), intrinsic.reshape(shape)
+    mu = (weight * number).sum(-1, keepdim=True)
+    # Center each term first to avoid cancellation for bright coherent states.
+    var = (weight * (intrinsic + (number - mu).square())).sum(-1, keepdim=True)
+    # Preserve the unnormalized moment convention and its weight derivatives.
+    var = var + mu * ((1 - weight.sum(-1, keepdim=True)) * mu)
+    return stabilizers, mu, var
 
 
 def _displacements(size: int, freq: torch.Tensor) -> torch.Tensor:

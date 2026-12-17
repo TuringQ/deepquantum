@@ -10,12 +10,12 @@ from torch import nn
 import deepquantum.photonic as dqp
 
 from ..gate import Displacement
-from ..state import BargmannState, BosonicState, _memory_bytes
+from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell import gkp_bell as gkp_bell
 from ._diagnostics import bosonic_moments, fock_moments
-from ._grid import damping, grid_moments, logical_ket
+from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
-from .bridge import _check_units, bargmann_to_bosonic, bosonic_to_bargmann
+from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
 from .ideal import IdealGKPState
 from .tomography import TomographyRecord
 
@@ -41,7 +41,7 @@ def _frequencies(values, ref: torch.Tensor) -> torch.Tensor:
 
 def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """General path for evolved, mixed and polynomial Bargmann kernels."""
-    if getattr(state, '_gkp_grid', False):
+    if state._is_gkp_grid():
         return grid_moments(state, freq)
     if state.den_mat and state.polyexp.naux == 2:
         direct = fock_moments(state, freq)
@@ -125,7 +125,8 @@ class GKPResource(nn.Module):
     Args:
         state: Logical label ('0', '1', '+', '-', '+i', '-i'), 'qunaught', or a Bloch
             pair (theta, phi) with amplitudes (cos(theta/2), exp(-i phi) sin(theta/2)).
-            Also accepts a list of qubit probes, a normalized native state or aligned tomography.
+            Also accepts a list of qubit probes, a real floating-point tensor of Bloch
+            angles of shape (batch, 2), a normalized native state or aligned tomography.
         squeezing_db: Nominal peak squeezing S, with tanh(epsilon) = 10**(-S/10).
         epsilon: Finite energy damping. Omit both energy parameters for an ideal grid.
         amp_cutoff: Wave amplitude threshold. Bosonic lattice weights use its square.
@@ -155,7 +156,7 @@ class GKPResource(nn.Module):
 
     def __init__(
         self,
-        state: str | tuple | list | BargmannState | BosonicState | TomographyRecord = '0',
+        state: str | tuple | list | torch.Tensor | BargmannState | BosonicState | TomographyRecord = '0',
         *,
         squeezing_db: float | torch.Tensor | None = None,
         epsilon: float | torch.Tensor | None = None,
@@ -185,7 +186,7 @@ class GKPResource(nn.Module):
         if backend is None and (target_accuracy is not None or task != 'state'):
             backend = 'auto'
         self.metadata['requested_backend'] = backend
-        if isinstance(state, (str, tuple, list)):
+        if isinstance(state, (str, tuple, list, torch.Tensor)):
             if cutoff is not None and (not isinstance(cutoff, int) or cutoff < 1):
                 raise ValueError('cutoff must be a positive integer')
             if probability is not None or event is not None or frequencies is not None:
@@ -217,8 +218,10 @@ class GKPResource(nn.Module):
         self.register_buffer('probability', probability)
 
     @classmethod
-    def batch(cls, states: list[str | tuple], **kwargs) -> 'GKPResource':
-        """Prepare probes on one shared grid. Each batch element is a separate normalized state."""
+    def batch(cls, states: list[str | tuple] | tuple | torch.Tensor, **kwargs) -> 'GKPResource':
+        """Prepare normalized probes on a shared grid from labels or (batch, 2) Bloch angles in radians."""
+        if isinstance(states, torch.Tensor):
+            return cls(states, **kwargs)
         if not isinstance(states, (list, tuple)) or not states:
             raise ValueError('Expected a nonempty sequence of qubit probes')
         return cls(list(states), **kwargs)
@@ -231,26 +234,26 @@ class GKPResource(nn.Module):
         return 'bosonic' if isinstance(self.state, BosonicState) else 'bargmann'
 
     def _generate(self, label, db, epsilon, threshold, cutoff, ortho, backend, target):
-        batch = isinstance(label, list)
-        labels = label if batch else [label]
-        if not labels or (batch and 'qunaught' in labels):
-            raise ValueError('A probe batch requires a nonempty list of qubit states')
-        params = [db, epsilon]
-        for item in labels:
-            if isinstance(item, tuple):
-                params.extend(item)
+        batch = isinstance(label, (list, torch.Tensor))
+        labels = label if isinstance(label, list) else [label]
+        params = [db, epsilon, label]
+        params.extend(x for item in labels if isinstance(item, tuple) for x in item)
         devices = {x.device for x in params if isinstance(x, torch.Tensor)}
         if len(devices) > 1:
             raise ValueError('Resource parameters must share a device')
         device = next(iter(devices), None)
-        kets = [logical_ket(item, device) for item in labels]
-        ket = torch.stack(kets) if batch else kets[0]
+        ket = logical_batch(label, device) if batch else logical_ket(label, device)
         # Keep calibration independent of live optimization parameters and their graphs.
-        saved = [
-            tuple(x.detach().clone() if torch.is_tensor(x) else x for x in v) if isinstance(v, tuple) else v
-            for v in labels
-        ]
-        self.metadata.update(label=saved if batch else saved[0], frequencies=_QUNAUGHT if ket is None else _SQUARE)
+        if isinstance(label, torch.Tensor):
+            saved = label.detach().clone()
+        else:
+            saved = [
+                tuple(x.detach().clone() if torch.is_tensor(x) else x for x in v) if isinstance(v, tuple) else v
+                for v in labels
+            ]
+            if not batch:
+                saved = saved[0]
+        self.metadata.update(label=saved, frequencies=_QUNAUGHT if ket is None else _SQUARE)
         if epsilon is None and db is None:
             if (
                 backend in ('bargmann', 'bosonic')
@@ -279,6 +282,7 @@ class GKPResource(nn.Module):
         )
         self.state._gkp_frequencies = self.metadata['frequencies']
         self.state._gkp_finite = True
+        self.state._max_memory = self.max_memory
         damping_value = eps.detach().item()
         self.metadata.update(
             epsilon=damping_value,
@@ -300,15 +304,13 @@ class GKPResource(nn.Module):
             raise ValueError('Specify two finite positive stabilizer frequencies')
         self.metadata['frequencies'] = tuple(float(x) for x in frequencies)
         bosonic = isinstance(state, BosonicState)
+        inherited = getattr(state, '_max_memory', None)
+        self.max_memory = _min_memory(self.max_memory, inherited)
         if bosonic:
             _check_units(state)
             norm = _check_bosonic(state)
         else:
-            if (
-                self.max_memory is not None
-                and not state.den_mat
-                and (backend == 'bosonic' or not getattr(state, '_gkp_grid', False))
-            ):
+            if self.max_memory is not None and not state.den_mat and (backend == 'bosonic' or not state._is_gkp_grid()):
                 state._check_product(True, self.max_memory)
             norm = state.norm()
         tol = max(1e-6 if bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
@@ -326,23 +328,16 @@ class GKPResource(nn.Module):
             )
         calibrated = self.metadata['frequencies']
         if self.state is state and (
-            calibrated != getattr(state, '_gkp_frequencies', _SQUARE) or (self.max_memory is not None and not bosonic)
+            calibrated != getattr(state, '_gkp_frequencies', _SQUARE) or self.max_memory != inherited
         ):
             # Attach per-resource options to a wrapper, never to another caller's state.
             if bosonic:
                 self.state = BosonicState([state.cov, state.mean, state.weight], cutoff=state.cutoff)
                 self.state._gkp_finite = getattr(state, '_gkp_finite', False)
             else:
-                self.state = state._new(state.polyexp)
-                self.state._gkp_grid = getattr(state, '_gkp_grid', False)
+                self.state = state._reindexed(state.polyexp)
         if self.state is not state:
             self.state._gkp_frequencies = calibrated
-        if isinstance(self.state, BargmannState):
-            old = self.state._max_memory
-            if self.max_memory is None:
-                self.max_memory = old
-            elif old is not None:
-                self.max_memory = min(old, self.max_memory)
             self.state._max_memory = self.max_memory
         if probability is not None:
             if torch.as_tensor(probability).is_complex():
@@ -359,10 +354,7 @@ class GKPResource(nn.Module):
         if isinstance(self.state, IdealGKPState):
             raise ValueError('Prepare the ideal grid with epsilon_reg first')
         if isinstance(self.state, BosonicState):
-            cov, mean, weight = self.state.cov, self.state.mean, self.state.weight
-            batch = max(mean.shape[0], weight.shape[0])
-            width = max(t.real.element_size() for t in (cov, mean, weight))
-            return batch * weight.shape[1] * 7 * 2 * width
+            return _bosonic_dm_bytes(self.state)
         return self.state.estimate_dm_bytes()
 
     def to_dm(self, reason: str = 'explicit', *, max_memory: int | str | None = None) -> BargmannState:
@@ -370,9 +362,7 @@ class GKPResource(nn.Module):
         state = self.state
         if isinstance(state, IdealGKPState):
             raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
-        budget = _memory_bytes(max_memory)
-        if self.max_memory is not None:
-            budget = self.max_memory if budget is None else min(budget, self.max_memory)
+        budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
         if isinstance(state, BosonicState):
             if budget is not None and self.estimate_dm_bytes() > budget:
                 raise MemoryError(f'Bargmann density requires {self.estimate_dm_bytes()} bytes, exceeding max_memory')
@@ -409,7 +399,7 @@ class GKPResource(nn.Module):
             'conversions': list(self.conversions),
             'max_memory': self.max_memory,
             'cutoff': getattr(self.state, 'cutoff', None),
-            'grid': getattr(self.state, '_gkp_grid', False),
+            'grid': isinstance(self.state, BargmannState) and self.state._is_gkp_grid(),
             'finite': getattr(self.state, '_gkp_finite', False),
             'den_mat': getattr(self.state, 'den_mat', None),
             'unit_scale': getattr(self.state, '_gkp_scale', None),
@@ -423,18 +413,28 @@ class GKPResource(nn.Module):
             raise ValueError('GKP checkpoint ket/density mismatch')
         self.metadata = record['metadata'].copy()
         self.conversions = list(record['conversions'])
-        self.max_memory = record['max_memory']
+        self.max_memory = _min_memory(self.max_memory, record['max_memory'])
         if not isinstance(self.state, IdealGKPState):
             self.state.cutoff = record['cutoff']
             self.state._gkp_frequencies = self.metadata['frequencies']
             self.state._gkp_finite = record['finite']
-        if isinstance(self.state, BargmannState):
             self.state._max_memory = self.max_memory
+        if isinstance(self.state, BargmannState):
             self.state._gkp_grid = record['grid']
         if isinstance(self.state, BosonicState):
             self.state._gkp_scale = record['unit_scale']
 
-    def _load_from_state_dict(self, state_dict, prefix, *args):
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # A normal load casts into the destination dtype. Reject an unsafe
+        # conversion before changing any receiving tensors or calibration.
+        record = state_dict.get(prefix + '_extra_state', {})
+        if (
+            isinstance(self.state, BargmannState)
+            and record.get('finite', self.state._gkp_finite)
+            and not local_metadata.get('assign_to_params_buffers', False)
+            and (coeff := state_dict.get(prefix + 'state.coeff_c')) is not None
+        ):
+            self.state._check_comb_precision(coeff, self.state.coeff_c.real.dtype)
         # The bridge broadcasts a shared covariance along the component axis.
         # Materialize writable buffers only on restore, not on every conversion.
         for name, tensor in self.state.named_buffers(recurse=False):
@@ -450,4 +450,4 @@ class GKPResource(nn.Module):
             self.probability = ref.real.new_empty(state_dict[key].shape)
         elif key not in state_dict:
             self.probability = None
-        super()._load_from_state_dict(state_dict, prefix, *args)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)

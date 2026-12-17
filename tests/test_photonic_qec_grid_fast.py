@@ -123,3 +123,99 @@ def test_bell_shared_squeezing_gradient():
     grad = torch.autograd.grad(shared.coeff_c.real.sum(), db)[0]
     reference = torch.autograd.grad(separate.coeff_c.real.sum(), levels)[0].sum()
     torch.testing.assert_close(grad, reference)
+
+
+@pytest.mark.parametrize('device', _DEVICES)
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_tensor_angles_and_gradients(device, backend):
+    src = torch.tensor([[0.0, 0.7, 2.1], [-0.4, 0.3, -1.5]], device=device, dtype=torch.double, requires_grad=True)
+    db = torch.tensor(9.8, device=device, dtype=torch.double, requires_grad=True)
+    opts = dict(squeezing_db=db, orthonormalize=True, backend=backend)
+    probes = dqp.GKPResource.batch(src.T, **opts)
+    actual = probes.quality(frequencies=(1.8, 3.4))
+    rows = [dqp.GKPResource(tuple(row), **opts).quality(frequencies=(1.8, 3.4)) for row in src.T]
+    ref = {key: torch.cat([row[key] for row in rows]) for key in actual}
+    torch.testing.assert_close(actual, ref, atol=1e-10, rtol=1e-10)
+
+    def score(values):
+        return values['stabilizers'].real.sum() + values['photon_mean'].sum() - 0.03 * values['photon_var'].sum()
+
+    torch.testing.assert_close(
+        torch.autograd.grad(score(actual), (src, db)), torch.autograd.grad(score(ref), (src, db))
+    )
+    snap = probes.state_dict()
+    saved = snap['_extra_state']['metadata']['label']
+    assert not saved.requires_grad
+    with torch.no_grad():
+        src.add_(1)
+    assert not torch.equal(saved, src.T)
+    other = dqp.GKPResource.batch(saved.flip(0), **opts)
+    other.load_state_dict(snap)
+    torch.testing.assert_close(other.quality(), probes.quality())
+
+
+@pytest.mark.parametrize('device', _DEVICES)
+def test_large_shared_grid_vs_full_integral(device):
+    db = torch.tensor(10.0, device=device, dtype=torch.double, requires_grad=True)
+    angles = torch.linspace(-2.6, 2.3, 160, device=device, dtype=torch.double).reshape(-1, 2).requires_grad_()
+    opts = dict(squeezing_db=db, max_memory='64KiB', orthonormalize=True)
+    probes = dqp.GKPResource.batch(angles, **opts)
+    with pytest.raises(MemoryError):
+        probes.to_dm()
+    freq = (1.85, 2.9)
+    quality = probes.quality(frequencies=freq)
+    state = probes.state
+    ref = dqp.BargmannState(state.polyexp)
+    expected = dqp.qec.gkp_quality(ref, frequencies=freq)
+    torch.testing.assert_close(quality, expected, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(state.norm(), ref.norm())
+    torch.testing.assert_close(state.photon_number_mean_var(), (expected['photon_mean'], expected['photon_var']))
+
+    def grad(values):
+        loss = values['stabilizers'].real.mean() + values['photon_var'].mean()
+        return torch.autograd.grad(loss, (db, angles), retain_graph=True)
+
+    torch.testing.assert_close(grad(quality), grad(expected), atol=1e-9, rtol=1e-9)
+    other = dqp.GKPResource.batch([tuple(x) for x in angles], **opts)
+    torch.testing.assert_close(other.quality(frequencies=freq), expected, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize(
+    'angles',
+    [
+        torch.ones(2),
+        torch.zeros(0, 2),
+        torch.zeros(3, 2, dtype=torch.cfloat),
+        torch.zeros(2, 3),
+        torch.tensor([[0.0, math.inf]]),
+    ],
+)
+def test_invalid_tensor_angles(angles):
+    with pytest.raises(ValueError, match='Bloch'):
+        dqp.GKPResource.batch(angles, squeezing_db=10)
+
+
+@pytest.mark.parametrize('leaf', [True, False])
+def test_edited_grid_preserves_independent_width_gradients(leaf):
+    grid = dqp.GKPResource.batch(['+', '-i'], squeezing_db=8).state
+    delta = torch.zeros_like(grid.mat_a, requires_grad=True)
+    grid.mat_a = grid.mat_a.detach().clone().requires_grad_() if leaf else grid.mat_a + delta
+    ref = dqp.BargmannState(grid.polyexp)
+    actual = torch.autograd.grad(grid.norm().sum(), grid.mat_a)[0]
+    expected = torch.autograd.grad(ref.norm().sum(), grid.mat_a)[0]
+    torch.testing.assert_close(actual, expected)
+    grid.coeff_c.zero_()
+    with pytest.raises(ValueError, match='positive'):
+        grid.photon_number_mean_var()
+
+
+@pytest.mark.parametrize('inference', [True, False])
+def test_in_place_change_to_one_probe_disables_shared_grid(inference):
+    with torch.inference_mode(inference):
+        state = dqp.GKPResource.batch(['+', '-i'], squeezing_db=8).state
+        assert state._is_gkp_grid()
+        state.vec_b[1].mul_(0.98)
+        assert not state._is_gkp_grid()
+        ref = dqp.BargmannState(state.polyexp)
+        torch.testing.assert_close(state.norm(), ref.norm())
+        torch.testing.assert_close(state.photon_number_mean_var(), ref.photon_number_mean_var())

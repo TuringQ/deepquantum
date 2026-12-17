@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
+from deepquantum.photonic.qec import _diagnostics
 from deepquantum.photonic.qec._diagnostics import _fixed_displacements, bosonic_moments, fock_moments
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
@@ -65,6 +66,50 @@ def test_bosonic_broadcast_weights_and_gradients(monkeypatch):
     invalid = dqp.BosonicState([cov + 0.3j, centers, weights])
     with pytest.raises(ValueError, match='real covariance'):
         bosonic_moments(invalid, freq)
+
+
+@pytest.mark.parametrize(('dtype', 'amplitude'), [(torch.float32, 1e4), (torch.float64, 1e9)])
+def test_bright_coherent_state_variance(monkeypatch, dtype, amplitude):
+    monkeypatch.setattr(dqp, 'hbar', 1.0)
+    monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
+    cov = torch.eye(2, dtype=dtype) / 2
+    mean = cov.new_tensor([[amplitude], [0.0]])
+    state = dqp.BosonicState([cov, mean, cov.new_ones(1)])
+    _, number, var = _moments(state, (2.3, 1.7))
+    # Subtraction of raw second moments can round this Poisson variance to zero.
+    torch.testing.assert_close(number, cov.new_full((1, 1), amplitude**2 / 2))
+    torch.testing.assert_close(var, number)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('shared', [False, True])
+def test_bosonic_correlations_and_block_gradients(monkeypatch, device, shared):
+    monkeypatch.setattr(dqp, 'hbar', 1.0)
+    monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
+    cov = torch.tensor([[0.7, 0.16], [0.16, 0.6]], device=device, dtype=torch.double, requires_grad=True)
+    centers = cov.new_tensor([[0.9, 0.1], [0.1, 0.4]]).reshape(1, 2, 2, 1).requires_grad_()
+    weights = cov.new_tensor([0.2, 0.3, 0.5, 0.7], requires_grad=True)
+    probs = torch.stack((weights, 1 - weights), -1)
+    freq = cov.new_tensor([2.7, 2.0], requires_grad=True)
+    matrices = cov[None, None] if shared else torch.stack((cov, 1.2 * cov))[None]
+    state = dqp.BosonicState([matrices, centers, probs])
+    reference = _kernel_reference(dqp.qec.bosonic_to_bargmann(state), freq)
+    monkeypatch.setattr(_diagnostics, '_BOSONIC_BLOCK_BYTES', 1)
+    actual = _moments(state, freq)
+    torch.testing.assert_close(actual, reference, rtol=1e-10, atol=1e-10)
+
+    def derivatives(obs):
+        z, n, var = obs
+        loss = z.real.sum() + z.imag.sum() + n.sum() + var.sum()
+        return torch.autograd.grad(loss, (cov, centers, weights, freq), retain_graph=True)
+
+    torch.testing.assert_close(derivatives(actual), derivatives(reference), rtol=1e-9, atol=1e-9)
+
+
+def test_bosonic_invalid_imaginary_moment():
+    state = dqp.BosonicState([torch.eye(2), torch.tensor([[0.2 + 0.1j], [0.0]]), [1.0]])
+    with pytest.raises(ValueError, match='real'):
+        _moments(state, (1.0, 1.0))
 
 
 @pytest.mark.parametrize('device', DEVICES)

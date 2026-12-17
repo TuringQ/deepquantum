@@ -97,4 +97,6 @@ def gkp_bell(
         circuit.bs([0, 1], [theta + math.pi / 2, zero])
     state = circuit()
     state._gkp_finite = True
+    state._gkp_bell = True
+    state._prepared_grid_buffers = state._grid_buffer_versions()
     return state

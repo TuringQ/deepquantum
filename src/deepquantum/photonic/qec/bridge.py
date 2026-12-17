@@ -16,6 +16,8 @@ def _copy_calibration(source, result):
         result._gkp_frequencies = source._gkp_frequencies
     if getattr(source, '_gkp_finite', False):
         result._gkp_finite = True
+    if getattr(source, '_max_memory', None) is not None:
+        result._max_memory = source._max_memory
     if isinstance(result, BosonicState):
         result._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
     return result
@@ -52,6 +54,15 @@ def _weight(coeff: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def _bosonic_dm_bytes(state: BosonicState) -> int:
+    """Size of the broadcast Bargmann density, without building its buffers."""
+    cov, mean, weight = state.cov, state.mean, state.weight
+    batch, terms = torch.broadcast_shapes(cov.shape[:2], mean.shape[:2], weight.shape)
+    width = max(t.real.element_size() for t in (cov, mean, weight))
+    n = 2 * state.nmode
+    return batch * terms * (n * n + n + 1) * 2 * width
+
+
 def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     r"""Convert a BosonicState (including GKPState) to a Bargmann density kernel.
 
@@ -77,6 +88,10 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     _check_units(state)
     cov, mean, weight = state.cov, state.mean, state.weight
     dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
+    if (budget := getattr(state, '_max_memory', None)) is not None:
+        size = _bosonic_dm_bytes(state)
+        if size > budget:
+            raise MemoryError(f'Bargmann density requires {size} bytes, exceeding max_memory={budget}')
     scale = 2 * dqp.kappa**2 / dqp.hbar
     x = mean.to(dtype) * math.sqrt(scale) + 0j
     tol = 100 * torch.finfo(x.real.dtype).eps
