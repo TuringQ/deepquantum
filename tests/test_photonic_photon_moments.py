@@ -563,6 +563,27 @@ def test_high_order_vacuum_moments_no_overflow_or_nan(backend):
         assert ket.grad is not None and torch.isfinite(ket.grad).all()
 
 
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize('kind', ['raw', 'factorial', 'centered'])
+def test_fock_second_moment_hessian(device, kind):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+
+    def moment(t):
+        cir = dq.QumodeCircuit(1, 'vac', backend='fock', cutoff=3, basis=False).to(device)
+        ket = torch.stack([t.cos(), torch.zeros_like(t), t.sin()]).cfloat()
+        cir(state=ket[None])
+        return cir.photon_number_moments(
+            powers=[(2,)], normal_ordered=kind == 'factorial', centered=kind == 'centered'
+        ).sum()
+
+    # For cos(t)|0> + sin(t)|2>, the three moments are 4 sin²(t), 2 sin²(t) and sin²(2t).
+    t = torch.tensor(0.25, device=device)
+    expected = {'raw': 8 * (2 * t).cos(), 'factorial': 4 * (2 * t).cos(), 'centered': 8 * (4 * t).cos()}
+    torch.testing.assert_close(torch.autograd.functional.hessian(moment, t), expected[kind])
+    torch.testing.assert_close(torch.func.hessian(moment)(t), expected[kind])
+
+
 def test_fock_high_order_gradients_through_zero_terms():
     # Positive probabilities whose partial sums over one wire cancel at t = 0.
     t = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
@@ -1092,6 +1113,58 @@ def test_weighted_factorial_amplitude_gradient(device, count):
     grad = torch.autograd.grad(moment(alpha), alpha, create_graph=True)[0]
     assert grad.item() == pytest.approx(4e34, rel=1e-5)
     assert torch.autograd.grad(grad, alpha)[0].item() == pytest.approx(1.56e35, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+@pytest.mark.parametrize('normalize', [True, False])
+@pytest.mark.parametrize('bright', [1e4, 1e6])
+def test_factorial_moment_wire_permutation_and_gradient(device, backend, normalize, bright):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    alpha = torch.tensor([1 / bright, bright], device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend).to(device)
+    cir.d(0, alpha[0], 0.0)
+    cir.d(1, alpha[1], 0.0)
+    cir()
+
+    # A single mode's sixth factorial moment may overflow float32 while the product is finite.
+    # Include unequal powers to check that exponents follow the wires when they are permuted.
+    orders = [(6, 6), (1, 0), (5, 6), (6, 5), (1, 0)]
+    a = alpha.detach().cpu().double()
+    exponents = 2 * torch.tensor(orders)
+    expected = (a**exponents).prod(1)
+    for wires in ([0, 1], [1, 0]):
+        powers = [tuple(row[i] for i in wires) for row in orders]
+        values = cir.photon_number_moments(wires, powers=powers, normal_ordered=True, normalize=normalize)
+        assert values.dtype == alpha.dtype
+        torch.testing.assert_close(values[0].cpu().double(), expected, rtol=1e-5, atol=0)
+        for j, value in enumerate(values[0]):
+            grad = torch.autograd.grad(value, alpha, retain_graph=True)[0]
+            torch.testing.assert_close(grad.cpu().double(), expected[j] * exponents[j] / a, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_weighted_joint_factorial_wire_permutation(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    alpha = torch.tensor([2.0**16, 2.0**-4], device=device, requires_grad=True)
+    cov = torch.eye(4, device=device)[None, None]
+    mean = torch.cat([2 * alpha, torch.zeros_like(alpha)]).cfloat().reshape(1, 1, 4, 1)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, alpha.new_tensor([[1e-6]])])
+
+    # The first unweighted product is 2**128, but both weighted values and slopes fit float32.
+    orders = [(5, 4), (1, 8)]
+    expected = torch.tensor([2.0**128, 2.0**-32], dtype=torch.double) * 1e-6
+    for wires in ([0, 1], [1, 0]):
+        powers = [tuple(row[i] for i in wires) for row in orders]
+        values = cir.photon_number_moments(wires, powers=powers, normal_ordered=True, normalize=False)
+        torch.testing.assert_close(values[0].cpu().double(), expected, rtol=1e-5, atol=0)
+        for j, value in enumerate(values[0]):
+            grad = torch.autograd.grad(value, alpha, retain_graph=True)[0]
+            slope = expected[j] * (2 * torch.tensor(orders[j])) / alpha.detach().cpu().double()
+            torch.testing.assert_close(grad.cpu().double(), slope, rtol=1e-5, atol=0)
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])

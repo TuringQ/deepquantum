@@ -1665,8 +1665,20 @@ def _weighted_photon_wick(
     weight: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute weighted Wick moments without forming an unweighted high power."""
-    if weight is None:
+    # Each active mode contributes two nonzero entries, one for each ladder operator.
+    joint = [row for row in paired if sum(c > 0 for c in row) > 2]
+    if mat_a.device.type == 'mps' and joint and len(joint) < len(paired):
+        # Joint scaling must not change the scale of single-mode moments in the same request.
+        joint_set = set(joint)
+        separate = [row for row in paired if row not in joint_set]
+        columns = {}
+        for group in (separate, joint):
+            values = _weighted_photon_wick(mat_a, vec_b, group, weight)
+            columns.update(zip(group, values.unbind(-1), strict=True))
+        return torch.stack([columns[row] for row in paired], dim=-1)
+    if weight is None and not joint:
         return _wick_moments(mat_a, vec_b, paired)
+    # A joint product can be finite even when the moment of one mode alone overflows.
     if mat_a.device.type != 'mps':
         return _wick_moments(mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight)
     degree = max(map(sum, paired))
@@ -1679,23 +1691,33 @@ def _weighted_photon_wick(
     # The algebraic rescaling cancels identically, so only the shift estimator is detached.
     bound = vec_b.detach().abs() + ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
     log_bound = bound.clamp_min(2.0**-60).log2()
-    shift = (log_bound.abs() - 112.0 / degree).ceil().clamp(0, 120.0 / degree) * log_bound.sign()
-    shift = torch.maximum(shift, -shift.amax(-1, keepdim=True).clamp_min(0))
     # For S_ii = 2**(-shift_i), W_r(S A S, S b) = 2**(-r @ shift) W_r(A, b).
-    # Moving a common factor into the seed also reduces the early reverse adjoints.
-    orders = torch.tensor(paired, device=shift.device, dtype=shift.dtype)
+    orders = torch.tensor(paired, device=log_bound.device, dtype=log_bound.dtype)
+    if joint:
+        # Estimate the whole product so that bright and dim modes can offset one
+        # another even when either mode alone would exceed the float32 range.
+        logs = torch.where(bound > 0, log_bound, 0.0)
+        growth = (logs.unsqueeze(-2) * orders).sum(-1)
+        shift = logs * (112.0 / growth.amax(-1, keepdim=True).clamp_min(112.0))
+    else:
+        shift = (log_bound.abs() - 112.0 / degree).ceil().clamp(0, 120.0 / degree) * log_bound.sign()
+        shift = torch.maximum(shift, -shift.amax(-1, keepdim=True).clamp_min(0))
     row_shift = (shift.unsqueeze(-2) * orders).sum(-1)
-    # A shared boost can underflow the final correction or its reverse gradient for
-    # a dim order requested alongside a bright one. Use the original seed in that case.
-    boost = torch.where(row_shift.amin(-1) < 0, 0.0, row_shift.amax(-1))
+    if weight is not None:
+        if joint:
+            # Protect the bright product's adjoints without overflowing the seed or
+            # underflowing the dimmest product's correction.
+            available = -weight.detach().abs().clamp(2.0**-120, 1.0).log2()
+            room = (112.0 + row_shift.amin(-1)).clamp_min(0)
+            boost = torch.minimum(row_shift.amax(-1).clamp_min(0), torch.minimum(available, room))
+        else:
+            # Keep the original seed when separate orders include a dim mode.
+            boost = torch.where(row_shift.amin(-1) < 0, 0.0, row_shift.amax(-1))
+        weight = weight * torch.exp2(boost)
+        row_shift = row_shift - boost.unsqueeze(-1)
     s = torch.exp2(-shift)
-    values = _wick_moments(
-        mat_a * s.unsqueeze(-1) * s.unsqueeze(-2),
-        vec_b * s,
-        paired,
-        weight=weight * torch.exp2(boost),
-    )
-    return values * torch.exp2(row_shift - boost.unsqueeze(-1))
+    values = _wick_moments(mat_a * s.unsqueeze(-1) * s.unsqueeze(-2), vec_b * s, paired, weight=weight)
+    return values * torch.exp2(row_shift)
 
 
 def _single_gaussian_moments(
@@ -1757,12 +1779,8 @@ def photon_number_moments_gaussian(
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
     if not normal_ordered:
         return _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=resolved_centered, out_dtype=cov.dtype)
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=True, centered=False)
-    paired = [order + order for order in factorial_orders]
-    vals = _wick_moments(mat_a, vec_b, paired)
-    fmap = {order: vals[..., idx] for idx, order in enumerate(factorial_orders)}
-    weight = cov.new_ones(batch)
-    return _combine_factorial_moments(fmap, powers, weight, normal_ordered=True, centered=False, normalize=normalize)
+    paired = [row + row for row in powers]
+    return _weighted_photon_wick(mat_a, vec_b, paired, None).real.to(cov.dtype)
 
 
 def photon_number_moments_bosonic(
@@ -1887,6 +1905,8 @@ def photon_number_moments_bosonic(
 
 class _ReverseGradMask(torch.autograd.Function):
     """Pass tangents through and drop only out-of-range reverse gradients at zero entries."""
+
+    generate_vmap_rule = True
 
     @staticmethod
     def forward(prob: torch.Tensor, limit: float) -> torch.Tensor:
