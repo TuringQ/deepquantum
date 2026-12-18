@@ -119,6 +119,8 @@ def import_tomography(
     events = tuple(events)
     if any(not isinstance(e, tuple) or any(not isinstance(n, Integral) or n < 0 for n in e) for e in events):
         raise ValueError('Each detector event must be a tuple of nonnegative counts')
+    # NumPy integer scalars are valid counts but cannot be loaded with weights_only=True.
+    events = tuple(tuple(int(n) for n in e) for e in events)
     if len({len(e) for e in events}) > 1:
         raise ValueError('Selected events must refer to the same detector list')
     if not isinstance(density, Mapping):
@@ -147,6 +149,8 @@ def import_tomography(
     state = BargmannState(rho, nmode=1, cutoff=rho.shape[0], den_mat=True)
     info = {'phase': 0.0, 'offset': (0.0, 0.0), 'hbar': dqp.hbar, 'kappa': dqp.kappa, 'sample_count': None}
     info.update(metadata or {})
+    if isinstance(info['sample_count'], Integral):
+        info['sample_count'] = int(info['sample_count'])
     if info.get('basis', 'fock') != 'fock' or info.get('cutoff', state.cutoff) != state.cutoff:
         raise ValueError('Metadata must agree with the Fock basis and matrix cutoff')
     info.setdefault('mode_order', (0,))

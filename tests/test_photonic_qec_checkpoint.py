@@ -109,6 +109,20 @@ def test_partial_product_restore_keeps_omitted_neighbor():
     torch.testing.assert_close(target.photon_number_mean_var(), source.photon_number_mean_var())
 
 
+def test_interleaved_restore_keeps_the_longest_span_in_each_column():
+    data = torch.zeros(6, 3, dtype=torch.cdouble)
+    # The last slice still overlaps the first, even after the shorter slice has ended.
+    views = [data[:, 0], data[:2, 0], data[:, 1], data[4:, 0]]
+    factors = [dqp.BargmannState(x, nmode=1, cutoff=len(x)) for x in views]
+    source = GKPProduct(*(dqp.BargmannState([len(x) - 1]).double() for x in views))
+    target = GKPProduct(*factors)
+    target.load_state_dict(_snapshot(source))
+    for actual, expected in zip(factors, source.factors, strict=True):
+        torch.testing.assert_close(actual.coeff_c, expected.coeff_c)
+    assert data[:, 0].count_nonzero() == 0
+    assert data[-1, 1] == 1
+
+
 def test_resource_probabilities_sharing_storage_restore_independently():
     def factor(p):
         return GKPResource(dqp.BargmannState([0]), probability=p)
@@ -121,6 +135,76 @@ def test_resource_probabilities_sharing_storage_restore_independently():
     for actual, expected in zip(target.factors, source.factors, strict=True):
         torch.testing.assert_close(actual.probability, expected.probability)
     torch.testing.assert_close(p, p.new_tensor([0.5]))
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('field', ['mean', 'weight'])
+def test_bosonic_checkpoint_preserves_interference_or_rejects_before_copy(device, field):
+    grid = GKPResource('1', squeezing_db=8) if field == 'mean' else GKPResource('+i', squeezing_db=6, amp_cutoff=0.2)
+    ket = grid.to(device).state
+    source = GKPResource(ket, backend='bosonic')
+    state = source.state
+    # An equally weighted sum of vacuum states has the right shape but one real buffer.
+    cov = torch.eye(2, dtype=torch.double, device=device) * (dqp.hbar / (4 * dqp.kappa**2))
+    mean = torch.zeros_like(state.mean.real if field == 'mean' else state.mean)
+    weights = state.weight.real if field == 'weight' else state.weight
+    weight = torch.full_like(weights, 1 / weights.shape[1])
+    receiver = GKPResource(dqp.BosonicState([cov.expand_as(state.cov).clone(), mean, weight]), backend='bosonic')
+    zero = torch.tensor([1, 0], dtype=torch.cdouble, device=device)
+    first = dqp.BargmannState(zero.clone(), nmode=1)
+    target = GKPProduct(first, receiver)
+    saved = _snapshot(GKPProduct(dqp.BargmannState(zero.flip(0), nmode=1), source))
+    with pytest.raises(ValueError, match=rf'factors\.1\.state\.{field}.*imaginary'):
+        target.load_state_dict(saved)
+    torch.testing.assert_close(first.coeff_c.flatten(), zero)
+    assert mean.count_nonzero() == 0
+    target.load_state_dict(saved, assign=True)
+    torch.testing.assert_close(receiver.quality()['stabilizers'], gkp_quality(ket)['stabilizers'])
+
+
+@pytest.mark.parametrize('previous', [None, 0.2])
+def test_checkpoint_preflights_tiny_heralding_probability(previous):
+    source = GKPResource(dqp.BargmannState([1]).double(), probability=1e-50)
+    target = GKPResource(dqp.BargmannState([1]), probability=previous)
+    before = target.probability
+    saved = _snapshot(source)
+    with pytest.raises(ValueError, match='probability'):
+        target.load_state_dict(saved)
+    assert target.probability is before
+    if previous is not None:
+        assert target.probability.item() == pytest.approx(previous)
+    target.load_state_dict(saved, assign=True)
+    torch.testing.assert_close(target.probability, source.probability, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('method', ['qunaught_bs', 'controlled'])
+@pytest.mark.parametrize('assign', [False, True])
+def test_bell_width_only_restore_refreshes_support(method, assign):
+    target = gkp_bell(8, method=method, factorized=True, target_accuracy=1e-6)
+    assert target.estimated_error is not None
+    source = gkp_bell(15, method=method, factorized=True, amp_cutoff=target.amp_cutoff)
+    saved = _snapshot(GKPProduct(source))
+    del saved['factors.0._extra_state']
+    result = GKPProduct(target).load_state_dict(saved, strict=False, assign=assign)
+    assert result.missing_keys == ['factors.0._extra_state']
+    assert target.input_components == source.input_components
+    assert target.estimated_error is target.target_accuracy is None
+    torch.testing.assert_close(target.photon_number_mean_var(), source.photon_number_mean_var())
+    torch.testing.assert_close(target.characteristic([0, 0, 0, 0]), target.width.new_ones(()), atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize('bad_width', [0.0, float('nan'), 1e-30])
+def test_invalid_bell_width_rejected_before_any_product_write(bad_width):
+    pair = gkp_bell(8, factorized=True)
+    target = GKPProduct(gkp_bell(9, factorized=True), pair)
+    before = target.photon_number_mean_var()
+    saved = _snapshot(GKPProduct(gkp_bell(12, factorized=True), pair, max_memory=128))
+    del saved['factors.1._extra_state']
+    saved['factors.1.width'][0] = bad_width
+    with pytest.raises(ValueError, match='comb'):
+        target.load_state_dict(saved, strict=False)
+    assert target.max_memory == 1 << 30
+    torch.testing.assert_close(target.photon_number_mean_var(), before)
 
 
 def test_incompatible_factor_type_rejected_before_copy():

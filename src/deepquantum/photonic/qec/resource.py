@@ -439,6 +439,15 @@ class GKPResource(nn.Module):
         finite = record['finite'] if record is not None else getattr(self.state, '_gkp_finite', False)
         check_buffers(self.state, state_dict, prefix + 'state.', assign, finite)
         check_buffers(self, state_dict, prefix, assign)
+        probability = state_dict.get(prefix + 'probability')
+        if probability is not None:
+            if not probability.is_floating_point():
+                raise ValueError(f'{prefix}probability must be a real floating-point tensor')
+            # A missing optional buffer is allocated in the receiving state's precision.
+            target = self.probability if self.probability is not None else next(self.state.buffers()).real
+            dtype = probability.dtype if assign else target.dtype
+            if not ((probability > 0) & (probability <= 1) & (probability.to(dtype) > 0)).all():
+                raise ValueError(f'{prefix}probability must stay in (0, 1] at {dtype} precision')
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
         assign = local_metadata.get('assign_to_params_buffers', False)

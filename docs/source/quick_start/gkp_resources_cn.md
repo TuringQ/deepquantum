@@ -135,6 +135,8 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 恢复时使用形状与表示一致的资源。旧检查点缺少这些信息，加载时会告警并使用接收对象的元数据。
 重新包装同一个 qunaught 原生对象时会保留诊断频率。仅保存 `resource.state.state_dict()` 会丢失制备记录，跨晶格恢复时需要显式指定 `frequencies`。
 恢复有限能量 Bargmann 资源时，如果接收对象的精度会使梳齿系数下溢，加载会报错。可先将接收对象转为 `torch.double`。
+恢复 Bosonic 资源时，若均值或权重含非零虚部，请使用复数接收缓冲区。若制备概率极小，请使用足以保留该概率的精度。
+默认加载会在复制前拒绝丢弃虚部或将正概率转换为零的写入。若希望沿用检查点张量的精度和设备，可使用 `load_state_dict(saved, assign=True)`。
 检查点恢复的是固定的光学状态。若接收对象由可训练参数计算得到，加载会解除原计算图的关联，避免错误沿用旧参数的梯度。
 继续训练时，保存并恢复压缩度、逻辑角度等可训练参数及优化器状态，然后在前向计算中重新制备资源。
 
@@ -230,7 +232,9 @@ print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p �
 保存 `GKPProduct.state_dict()` 时，组合会额外记录原生 Bargmann 因子的晶格频率、截断、精度保护和内存限制。
 恢复时保持因子的顺序和表示一致。若将两份不同的制备载入同一个共享对象，加载会在复制前报错。独立制备应分别构造接收对象。
 若不同因子的接收张量是重叠视图，默认加载会先为它们分配独立缓冲区，避免后写入的因子覆盖先前的结果。
+`state_dict()` 返回浅拷贝。若源端和接收端复用了相同对象，交换因子顺序前请先用 `torch.save` 和 `torch.load(..., weights_only=True)` 取得独立快照。
 保存并加载因子化 Bell 态后可重建梳齿范围。直接加载原生 Bell 核会使依赖制备信息的快速读出失效，需重新评估内存预算。
+若用 `strict=False` 只加载因子化 Bell 态的 `width`，将按接收端的制备方法与 `amp_cutoff` 重建梳齿，原精度目标与误差估计失效。需要复现原制备条件时请同时保留 `_extra_state`。
 上例的模式顺序是数据模、Bell 第一臂、Bell 第二臂。`characteristic` 采用真空方差为 1/2 的规范单位，频率顺序为所有 q 后接所有 p，每个批次返回一个复数。
 任意演化后的外部态可能需要本因子的局部密度核。
 只有需要跨因子施加光学门时才调用 `register.to_bargmann()`，传入 `den_mat=True` 可请求密度核。存在混态时会自动提升。
@@ -269,6 +273,8 @@ print(heralded.probability, heralded.quality()['photon_mean'])
 如需筛选，应使用为目标协议标定的阈值，分别记录制备概率和纠错后读数的接受率。
 
 ## 离线核对公开层析数据
+
+导入层析数据时，事件编号和整数 `sample_count` 会转为 Python 整数，便于通过 `weights_only=True` 恢复检查点。自定义元数据也建议使用 Python 基本类型或张量。
 
 从 [Xanadu 数据仓库](https://github.com/XanaduAI/xanadu-gkp-data/tree/5a49ea80a3d3776042474a154e335246291ece8c) 取出 `analysis_results.npy`，保存在当前目录即可离线复算。
 所用文件的 SHA-256 为 `f8e4f8262310b4339dbc2d5a5eb850d733e122a12c6105c8c29033bb10f9e1a0`。

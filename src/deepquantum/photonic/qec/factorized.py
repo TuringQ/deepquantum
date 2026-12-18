@@ -35,6 +35,23 @@ def _bell_inputs(squeezing_db, method):
     return levels, next(iter(devices), None)
 
 
+def _input_pitch(method: str) -> float:
+    return math.sqrt((2 if method == 'qunaught_bs' else 4) * math.pi)
+
+
+def _comb_radii(width: torch.Tensor, threshold: float, pitch: float) -> tuple[int, ...]:
+    """Validate both input supports without allocating packets or changing a receiver."""
+    if not 0 < threshold < 1:
+        raise ValueError('amp_cutoff must be strictly between zero and one')
+    values = tuple(t.item() for t in width.detach().cpu().unbind())
+    if not width.is_floating_point() or not all(0 < t < 1 for t in values):
+        raise ValueError('Invalid physical widths for a finite comb')
+    scale = -2 * math.log(threshold)
+    if scale / min(values) >= (pitch * (1 << 19)) ** 2:
+        raise ValueError('Position comb too large for this damping and cutoff')
+    return tuple(math.floor(math.sqrt(scale / t) / pitch) for t in values)
+
+
 class FactorizedBell(nn.Module):
     r"""Retain a pair of finite position combs and their exact optical transformation.
 
@@ -90,21 +107,12 @@ class FactorizedBell(nn.Module):
             self.amp_cutoff, self.estimated_error = self._converge(target_accuracy)
         self._set_support()
 
-    @property
-    def _pitch(self) -> float:
-        return math.sqrt((2 if self.method == 'qunaught_bs' else 4) * math.pi)
-
     def _support(self, threshold: float):
-        values = tuple(t.item() for t in self.width.detach().cpu().unbind())
-        if not all(0 < t < 1 for t in values):
-            raise ValueError('Invalid physical widths for a finite comb')
-        upper = -2 * math.log(threshold) / min(values)
-        if upper >= (self._pitch * (1 << 19)) ** 2:
-            raise ValueError('Position comb too large for this damping and cutoff')
-        radii = tuple(math.floor(math.sqrt(-2 * math.log(threshold) / t) / self._pitch) for t in values)
+        pitch = _input_pitch(self.method)
+        radii = _comb_radii(self.width, threshold, pitch)
         radius = None if radii[0] == radii[1] else torch.tensor(radii, dtype=torch.long, device=self.width.device)
         counts = tuple(2 * n + 1 for n in radii)
-        return counts, radius, _packet_factors(self.width, radius, self._pitch, max(counts))
+        return counts, radius, _packet_factors(self.width, radius, pitch, max(counts))
 
     @torch.no_grad()
     def _converge(self, target: float) -> tuple[float, float]:
@@ -170,15 +178,25 @@ class FactorizedBell(nn.Module):
         if record is not None and record.get('method') not in ('qunaught_bs', 'controlled'):
             raise ValueError('Incompatible factorized Bell checkpoint')
         check_buffers(self, state_dict, prefix, assign)
-        width = state_dict.get(prefix + 'width')
-        if width is not None and assign and width.dtype != torch.double:
+        width = state_dict.get(prefix + 'width', self.width)
+        if assign and width.dtype != torch.double:
             raise ValueError('Factorized Bell states require double precision')
+        method = self.method if record is None else record['method']
+        threshold = self.amp_cutoff if record is None else record['amp_cutoff']
+        _comb_radii(width, threshold, _input_pitch(method))
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
         assign = local_metadata.get('assign_to_params_buffers', False)
         self._check_checkpoint(state_dict, prefix, assign)
         prepare_buffers(self, state_dict, prefix, assign)
         super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+        has_width = prefix + 'width' in state_dict
+        if has_width != (prefix + '_extra_state' in state_dict):
+            # A width-only restore bypasses set_extra_state. The receiving method
+            # and threshold still apply. Neither partial restore certifies accuracy.
+            if has_width:
+                self._set_support()
+            self.target_accuracy = self.estimated_error = None
 
     def _moments(self):
         return _input_moments(self.width, self._radius, self._center, self._envelope, self._overlap)
@@ -314,7 +332,7 @@ class FactorizedBell(nn.Module):
         size = math.prod(self.input_components) * (2**2 + 2 + 1) * 16
         if budget is not None and size > budget:
             raise MemoryError(f'Bell ket requires {size} bytes, exceeding max_memory={budget}')
-        radius2 = self._pitch**2 * sum((n // 2) ** 2 for n in self.input_components)
+        radius2 = _input_pitch(self.method) ** 2 * sum((n // 2) ** 2 for n in self.input_components)
         if radius2 > -math.log(torch.finfo(self.width.dtype).tiny):
             raise ValueError('This Bell support exceeds double precision. Keep the factorized state')
         levels = tuple((-10 * self.width.log10()).unbind())

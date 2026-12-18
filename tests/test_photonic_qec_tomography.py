@@ -1,5 +1,7 @@
+import io
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -43,6 +45,22 @@ def test_tomography_fock_marginals_and_stabilizers(device, monkeypatch):
         target = math.exp(-math.pi) * (1 - math.pi + shift * 1j * math.sqrt(2 * math.pi))
         assert stabilizer.item() == pytest.approx(target, abs=1e-12)
         assert quality['stabilizers'][0, shift].item() == pytest.approx(target, abs=1e-12)
+
+
+def test_tomography_numpy_counts_survive_weights_only_checkpoint():
+    event = (np.int64(1), np.int64(2))
+    rho = torch.diag(torch.tensor([0.8, 0.2], dtype=torch.double))
+    record = _record({event: rho}, events=[event], probabilities={event: 0.5}, metadata={'sample_count': np.int64(32)})
+    source = GKPResource(record)
+    stream = io.BytesIO()
+    torch.save(source.state_dict(), stream)
+    stream.seek(0)
+    target = GKPResource(_record(rho))
+    target.load_state_dict(torch.load(stream, weights_only=True))
+    assert target.metadata['events'] == ((1, 2),)
+    assert target.metadata['sample_count'] == 32
+    torch.testing.assert_close(target.probability, source.probability)
+    torch.testing.assert_close(target.quality(), source.quality())
 
 
 def test_tomography_event_selection_and_mixing():

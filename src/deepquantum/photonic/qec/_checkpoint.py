@@ -10,15 +10,54 @@ from ..state import BargmannState
 
 
 def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool, finite: bool = False) -> None:
-    """Check incoming shapes and comb precision before changing calibration or buffers."""
+    """Check shapes and lossy casts before changing calibration or buffers."""
     for name, target in module.named_buffers(recurse=False):
         value = state_dict.get(prefix + name)
         if value is None:
             continue
         if value.shape != target.shape:
             raise RuntimeError(f'size mismatch for {prefix}{name}: expected {target.shape}, got {value.shape}')
-        if finite and not assign and isinstance(module, BargmannState) and name == 'coeff_c':
+        if assign:
+            continue
+        if value.is_complex() and not target.is_complex() and value.imag.any():
+            raise ValueError(f'Cannot restore {prefix}{name} into a real buffer without losing its imaginary part')
+        if finite and isinstance(module, BargmannState) and name == 'coeff_c':
             module._check_comb_precision(value, target.real.dtype)
+
+
+def _mark_overlaps(group: list, overlap: set) -> None:
+    """Mark possibly shared elements in a run of intersecting byte spans, sorted by address."""
+    base, _, first = group[0]
+    width = first.element_size()
+    step = math.gcd(*first.stride())
+    if step and all(
+        t.element_size() == width and (start - base) % width == 0 and math.gcd(*t.stride()) == step
+        for start, _, t in group
+    ):
+        # Regular interleaving: only equal offsets modulo the byte stride can collide.
+        # Keep the furthest end for each offset. Any shorter overlapping span is already marked.
+        furthest = {}
+        for start, end, tensor in group:
+            offset = start % (step * width)
+            stop, other = furthest.get(offset, (0, None))
+            if start < stop:
+                overlap.update((tensor, other))
+            if end > stop:
+                furthest[offset] = (end, tensor)
+        return
+
+    # Mixed strides or element widths require pairwise checks within the active spans.
+    active = []
+    for start, end, tensor in group:
+        active = [item for item in active if item[1] > start]
+        for low, _, other in active:
+            width = tensor.element_size()
+            if width == other.element_size() and (start - low) % width == 0:
+                step = math.gcd(*tensor.stride(), *other.stride())
+                if step > 1 and (start - low) // width % step:
+                    continue
+            overlap.update((tensor, other))
+        active.append((start, end, tensor))
 
 
 def isolate_buffer_views(module: nn.Module, state_dict: dict, prefix: str) -> None:
@@ -36,18 +75,16 @@ def isolate_buffer_views(module: nn.Module, state_dict: dict, prefix: str) -> No
 
     overlap = set()
     for entries in spans.values():
-        active = []
-        for start, end, tensor in sorted(entries, key=lambda item: item[0]):
-            active = [item for item in active if item[1] > start]
-            for low, _, other in active:
-                # Interleaved slices can have intersecting spans but disjoint element addresses.
-                width = tensor.element_size()
-                if width == other.element_size() and (start - low) % width == 0:
-                    step = math.gcd(*tensor.stride(), *other.stride())
-                    if step > 1 and (start - low) // width % step:
-                        continue
-                overlap.update((tensor, other))
-            active.append((start, end, tensor))
+        entries.sort(key=lambda item: item[0])
+        i = 0
+        while i < len(entries):
+            j, end = i + 1, entries[i][1]
+            while j < len(entries) and entries[j][0] < end:
+                end = max(end, entries[j][1])
+                j += 1
+            if j > i + 1:
+                _mark_overlaps(entries[i:j], overlap)
+            i = j
 
     if overlap:
         for path, tensor in module.named_buffers(remove_duplicate=False):
