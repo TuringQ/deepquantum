@@ -1,9 +1,4 @@
-"""Quantum chemistry helpers for photonic simulations.
-
-This module builds molecular fermionic Hamiltonians with OpenFermion/PySCF and maps
-fixed-particle electronic-structure problems to bosonic Fock-space representations for
-photonic qumode circuits.
-"""
+"""Map molecular Hamiltonians to bosonic Fock states with :class:`FermionToBosonMapper`."""
 
 import math
 import warnings
@@ -29,15 +24,13 @@ FockTerm = tuple[float, FockState, FockState]
 
 @dataclass(frozen=True)
 class FockHamiltonian:
-    """Molecular Hamiltonian in the DMS bosonic Fock basis, returned by :meth:`FermionToBosonMapper.mapping`.
+    """Sparse Hamiltonian returned by :meth:`FermionToBosonMapper.mapping`.
 
-    Total molecular energies are the eigenvalues of the operator given by ``terms`` plus
-    ``energy_offset``. The object is deliberately not iterable: use ``terms`` for the entries.
+    Add ``energy_offset`` to each eigenvalue of the operator defined by ``terms``.
 
     Args:
-        terms: Sparse entries ``(coeff, bra_fock, ket_fock)`` in Hartree, without the constant offset.
-        energy_offset: Scalar energy in Hartree (nuclear repulsion plus frozen-core energy) to add
-            to every eigenvalue of ``terms``.
+        terms: Entries ``(coefficient, bra, ket)`` in Hartree. Each bra and ket is a Fock occupation tuple.
+        energy_offset: Nuclear repulsion plus frozen-core energy in Hartree.
     """
 
     terms: list[FockTerm]
@@ -45,67 +38,27 @@ class FockHamiltonian:
 
 
 class FermionToBosonMapper:
-    r"""Map molecular fermionic Hamiltonians to bosonic Fock-space representations.
+    """Map a molecular Hamiltonian to bosonic Fock states at fixed electron number.
 
-    This class uses OpenFermion and PySCF (optional extra ``deepquantum[qchem]``) to compute
-    the molecular electronic Hamiltonian and applies the Dhar-Mandal-Suryanarayana (DMS)
-    bijection to map the fixed-particle fermionic subspace onto bosonic Fock states for
-    photonic qumode simulations. An ``n``-electron Slater determinant of ``m`` spin orbitals
-    maps to a Fock state of ``n`` qumodes with total photon number at most ``m - n``.
+    Install ``deepquantum[qchem]`` for the OpenFermion and PySCF dependencies.
+    Call :meth:`mapping` for sparse Fock terms or :meth:`construct_h_fermion` for the dense fermionic
+    matrix. The Dhar-Mandal-Suryanarayana (DMS) mapping encodes :math:`n` active electrons in
+    :math:`m` spin orbitals as :math:`n` modes with at most :math:`m-n` photons in total.
 
-    See https://arxiv.org/pdf/hep-th/0509164 for the DMS bosonization and
-    https://arxiv.org/pdf/2404.10222 Eq.(50), Eq.(51) for the state mapping of electronic structure.
+    The active space includes all spin sectors at the specified electron number.
+    Use :meth:`fci_energy` for a full-system reference at the requested spin.
+    Molecular settings are read-only. Orbital indices refer to the spatial orbitals retained by PySCF.
 
-    Coordinates in ``geometry`` are in angstrom (Å). ``h_matrix``, ``h_fock``, ``constant`` and
-    :meth:`fci_energy` are in Hartree.
-
-    Important semantics and boundaries:
-
-    - **Constant energy offset**: The scalar constant term (nuclear repulsion plus frozen-core
-      energy) is stored separately in ``self.constant``. It is **not** included on the diagonal of
-      ``h_matrix`` or in the mapped Fock terms; :meth:`mapping` returns it as ``energy_offset``
-      together with the terms. Total molecular eigenvalues are given by
-      ``eigval(h_matrix) + self.constant``.
-    - **Fixed electron number, unrestricted spin**: ``h_matrix`` acts on all ``n``-electron Slater
-      determinants of the ``m`` active spin orbitals. It fixes the electron number but neither the
-      spin projection nor the total spin, so its lowest eigenvalue can belong to a different spin
-      state than ``multiplicity``. ``multiplicity`` only selects the SCF reference.
-    - **SCF reference**: The molecular orbitals come from a PySCF RHF (``multiplicity == 1``) or
-      ROHF calculation. If the SCF does not converge, a ``RuntimeWarning`` is emitted and
-      ``self.scf_converged`` is ``False``. Orbital indices refer to these molecular orbitals, whose
-      number can be smaller than the number of atomic basis functions when PySCF removes linearly
-      dependent combinations.
-    - **Matrix size**: ``h_matrix`` is dense with dimension ``C(m, n)``.
-      :meth:`construct_h_fermion`, also when :meth:`mapping` calls it, raises ``ValueError`` before
-      allocating it when it would exceed ``max_memory_gib``. :meth:`fci_energy` does not use
-      ``h_matrix`` and is not subject to this limit.
-    - **Active-space integrals**: :meth:`construct_h_fermion` computes the integrals of the active
-      orbitals directly with PySCF, folding the frozen core into the constant and the one-body
-      term; two-body integrals are skipped when ``n < 2``. Integrals at the double-precision noise
-      level, at most ``1e3 * eps`` (about ``2e-13``) times the largest one, are treated as zero; no
-      other integral is truncated, unlike OpenFermion's ``get_molecular_hamiltonian``, which drops
-      values below ``1e-8``.
-    - **Single truncation threshold**: :meth:`construct_h_fermion` assembles all these integrals
-      and symmetrizes the matrix without truncating it, so ``h_matrix`` is exactly symmetric and
-      complete. Small matrix elements are dropped only once, by the ``atol`` of :meth:`mapping`
-      (default ``1e-8``), so its result does not depend on earlier calls.
-    - **Read-only configuration**: The molecular arguments are validated once at construction and
-      exposed as read-only properties, together with the derived ``n_electrons``, ``n`` and ``m``.
-      Create a new mapper to use a different molecule or active space.
+    See https://arxiv.org/pdf/hep-th/0509164 and https://arxiv.org/pdf/2404.10222 Eq.(50), Eq.(51)
 
     Args:
-        geometry: Molecular structure with coordinates in angstrom, e.g.
-            ``[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]``. Atoms are given by their
-            element symbols, ``'H'`` to ``'Lr'``.
-        basis: Quantum chemistry basis set (e.g. ``'sto-3g'``, ``'6-31g'``).
-        multiplicity: Spin multiplicity ``2S + 1`` (``1`` for closed-shell). Keyword-only.
-        charge: Net charge of the molecule. The total electron count ``n_electrons`` is the sum of
-            the atomic numbers minus ``charge``. Keyword-only. Default: ``0``
-        frozen_orbitals: Spatial orbital indices frozen as doubly occupied core orbitals.
-            Keyword-only. Default: ``None`` (no frozen core)
-        active_orbitals: Spatial orbital indices that define the active space. When ``None``, all
-            spatial orbitals outside ``frozen_orbitals`` are selected after running PySCF.
-            Keyword-only. Default: ``None``
+        geometry: Element symbols (H to Lr) and positions in angstroms, e.g.
+            ``[('H', (0, 0, 0)), ('H', (0, 0, 0.74))]``.
+        basis: Orbital basis set, e.g. ``'sto-3g'``.
+        multiplicity: Spin multiplicity :math:`2S+1`. PySCF uses RHF for singlets and ROHF otherwise.
+        charge: Net molecular charge. Default: ``0``
+        frozen_orbitals: Indices of doubly occupied core orbitals. Default: ``None`` (no frozen core)
+        active_orbitals: Indices of active spatial orbitals. Default: ``None`` (all non-frozen orbitals)
     """
 
     def __init__(
@@ -145,32 +98,27 @@ class FermionToBosonMapper:
         self._fci_energy: float | None = None
 
     def construct_h_fermion(self, max_memory_gib: float = 4.0) -> np.ndarray:
-        """Build the molecular fermionic Hamiltonian matrix in the active ``n``-electron subspace.
+        r"""Build the dense active-space Hamiltonian in the Slater determinant basis.
 
-        Runs an SCF calculation with PySCF (once per mapper, shared with :meth:`fci_energy`),
-        computes the integrals of the active orbitals with PySCF, and assembles the real-valued
-        subspace matrix. Only the active orbitals are transformed, and two-body integrals are
-        skipped when ``n < 2``. The matrix is symmetrized as :math:`(H + H^T) / 2` but not
-        truncated; small elements are dropped only by :meth:`mapping`. No FCI calculation is run
-        here; see :meth:`fci_energy`. The scalar constant energy offset (nuclear repulsion plus
-        frozen-core energy) is stored on ``self.constant`` and is **not** added to the diagonal of
-        the returned matrix. When ``active_orbitals`` was omitted (``None``), all non-frozen
-        molecular orbitals are selected and reported by ``self.active_orbitals`` and ``self.m``
-        afterwards.
+        The first call to this method or :meth:`fci_energy` runs the self-consistent field (SCF) calculation.
+        This method resolves any unspecified active orbitals, folds the frozen core into the constant and
+        one-body terms, and skips two-body integrals for fewer than two active electrons.
+        Integrals within :math:`10^3\epsilon` of zero relative to the largest magnitude in each integral
+        tensor are treated as roundoff, where :math:`\epsilon` is the float64 machine epsilon.
 
         Args:
-            max_memory_gib: Upper bound in GiB on the dense float64 matrix of dimension
-                ``C(m, n)``. A larger subspace raises ``ValueError`` before the matrix is
-                allocated. Default: ``4.0``
+            max_memory_gib: Memory limit in GiB for the dense matrix alone. Default: ``4.0``
 
         Returns:
-            Real symmetric NumPy array of shape ``(C(m, n), C(m, n))`` representing the active-space
-            fermionic Hamiltonian without the constant offset, in Hartree. It is ``self.h_matrix``
-            itself, not a copy, and read-only, so :meth:`mapping` always uses the matrix as built;
-            use e.g. ``h + c * np.eye(len(h))`` or ``h.copy()`` for a modified matrix.
+            The read-only, symmetric float64 array ``h_matrix`` in Hartree, ordered by ``basis_f``.
+            Its dimension is :math:`\binom{m}{n}`. Add ``self.constant`` to the eigenvalues for total energies.
+
+        Raises:
+            ValueError: If the matrix would exceed ``max_memory_gib`` or a requested orbital is unavailable.
 
         Warns:
-            RuntimeWarning: If the PySCF SCF calculation does not converge.
+            RuntimeWarning: If the SCF calculation fails to converge. The mapper sets ``scf_converged`` to
+                ``False`` and uses the unconverged orbitals.
         """
         max_memory_gib = _validate_nonnegative(max_memory_gib, 'max_memory_gib')
         if self._requested_active_orbitals is not None:
@@ -214,24 +162,18 @@ class FermionToBosonMapper:
         return h_matrix
 
     def mapping(self, atol: float = 1e-8) -> FockHamiltonian:
-        """Map the fermionic subspace Hamiltonian to sparse DMS bosonic Fock-space terms.
+        """Convert the active-space matrix to sparse DMS Fock transitions.
 
-        If ``self.h_matrix`` has not been built yet, :meth:`construct_h_fermion` is called first
-        with its default arguments, including the ``max_memory_gib`` check. ``self.h_matrix`` is
-        never truncated, so the result depends only on ``atol`` here. The result carries the
-        constant offset ``self.constant`` as ``energy_offset`` next to the Fock terms, which do
-        not include it, and is also stored on ``self.h_fock``.
+        The first call builds the matrix with the default memory limit if needed.
+        Each call filters the original matrix and saves the result in ``h_fock``.
+        The dictionary ``map_dic`` maps each determinant in ``basis_f`` to its Fock occupation tuple.
 
         Args:
-            atol: Magnitude threshold above which matrix elements of ``self.h_matrix`` are
-                included in the sparse bosonic list. Mirrored off-diagonal elements are kept or
-                dropped together. ``0.0`` keeps all nonzero entries. Default: ``1e-8``
+            atol: Keep matrix elements with absolute value strictly above this threshold in Hartree.
+                Use ``0`` to retain all nonzero entries. Default: ``1e-8``
 
         Returns:
-            :class:`FockHamiltonian` whose ``terms`` are ``(coeff, bra_fock, ket_fock)`` tuples,
-            where ``bra_fock`` and ``ket_fock`` are ``self.n``-mode bosonic Fock occupation tuples,
-            and whose ``energy_offset`` equals ``self.constant``. ``self.map_dic`` maps each Slater
-            determinant in ``self.basis_f`` to its Fock state.
+            A :class:`FockHamiltonian` with the selected terms and a separate energy offset.
         """
         atol = _validate_nonnegative(atol, 'atol')
         if self.h_matrix is None or self.basis_f is None:
@@ -241,50 +183,22 @@ class FermionToBosonMapper:
         return self.h_fock
 
     def fci_energy(self) -> float:
-        """Return a full-system FCI energy in Hartree with the requested total spin, computed by PySCF on demand.
+        r"""Compute and cache a full configuration interaction (FCI) energy in Hartree.
 
-        The FCI runs over all electrons and spatial orbitals of the molecule in the SCF orbital
-        basis, for total spin ``S = (multiplicity - 1) / 2``. The unconstrained solver is tried
-        first; if it does not converge or ends in a state of another total spin (e.g. a nearby
-        state in a stretched bond, or the triplet ground state of O2 when ``multiplicity=1``), the
-        FCI is solved again constrained to ``S`` with PySCF's ``fci.addons.fix_spin_``. An energy is
-        returned only when the solver has converged and ``<S^2>`` matches ``S``. It ignores
-        ``frozen_orbitals`` and ``active_orbitals``, and the result is cached.
+        PySCF uses all electrons and orbitals, regardless of the active space or ``max_memory_gib``.
+        The calculation shares the SCF orbitals with :meth:`construct_h_fermion` and needs no dense
+        Hamiltonian. Its cost grows with the full determinant count.
 
-        Even then the energy is not guaranteed to be the lowest one with total spin ``S``. The
-        PySCF Davidson solver follows a single root from its initial guess and can converge to an
-        excited state of the same spin, e.g. F2 at 1.8 Angstrom in ``sto-3g`` with
-        ``multiplicity=3`` gives an energy 0.021 Hartree above the lowest triplet. Where the lowest
-        state matters, check the result independently, e.g. by exact diagonalization for a small
-        system.
-
-        With 64 or more spatial orbitals (e.g. H2 in ``def2-qzvpd`` with 66), PySCF may not support
-        the FCI: its determinant-string helpers use 64-bit integers, so ``spin_square`` and
-        ``fix_spin_`` raise ``NotImplementedError`` and the spin check cannot run, even when the
-        unconstrained solver has converged.
-
-        Only the SCF orbitals are needed, so it can be called on its own: it runs the SCF if
-        needed (shared with :meth:`construct_h_fermion`), never builds ``h_matrix`` and is not
-        limited by ``max_memory_gib``. It is a reference energy and in general differs from
-        ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
-        restricts the determinants in ``h_matrix``, and because ``h_matrix`` does not restrict the
-        spin, its lowest eigenvalue may belong to another spin state, e.g. the singlet ground state
-        of H2 when ``multiplicity=3``.
-
-        The cost grows with the number of determinants ``C(norb, n_alpha) * C(norb, n_beta)`` of
-        the whole molecule, whatever the active space. Before solving, the memory of the PySCF
-        Davidson solver is estimated as ``2 * max_space + 4`` CI vectors of 8 bytes per determinant
-        (``max_space = 12`` by default).
+        If the first solve fails to converge or yields the wrong total spin, retry with a spin constraint.
+        Only a converged result with :math:`\langle S^2\rangle` within :math:`10^{-3}` of :math:`S(S+1)`
+        is cached. The solver can converge to an excited state of the requested spin.
 
         Raises:
-            RuntimeError: If the FCI solver does not converge or does not reach the requested
-                total spin, also with the spin constraint. Nothing is cached in that case.
-            NotImplementedError: From PySCF, if the molecule has 64 or more spatial orbitals (see
-                above). Nothing is cached in that case.
+            RuntimeError: If the retry fails to converge or misses the requested spin.
+            NotImplementedError: If PySCF cannot check the spin with 64 or more spatial orbitals.
 
         Warns:
-            RuntimeWarning: Before solving, if the estimated solver memory exceeds
-                ``_FCI_MEMORY_WARNING_GIB`` (4 GiB). The calculation still runs.
+            RuntimeWarning: If the estimated Davidson solver memory exceeds 4 GiB. The solver still runs.
         """
         if self._fci_energy is None:
             pyscf_data = self._run_scf()._pyscf_data
@@ -344,7 +258,7 @@ class FermionToBosonMapper:
 
     @property
     def n_electrons(self) -> int:
-        """Total number of electrons in the full molecular system, from ``geometry`` and ``charge``."""
+        """Total electron count before freezing core orbitals."""
         return self._n_electrons
 
     @property
@@ -354,10 +268,7 @@ class FermionToBosonMapper:
 
     @property
     def active_orbitals(self) -> tuple[int, ...] | None:
-        """Active spatial orbital indices.
-
-        ``None`` until :meth:`construct_h_fermion` resolves them when they were not given.
-        """
+        """Active spatial orbital indices, or ``None`` until an implicit active space is resolved."""
         if self._requested_active_orbitals is not None:
             return self._requested_active_orbitals
         return self._resolved_active_orbitals
@@ -375,10 +286,9 @@ class FermionToBosonMapper:
 
     @property
     def hamiltonian(self) -> 'InteractionOperator | None':
-        """Active-space Hamiltonian as an OpenFermion ``InteractionOperator``, built on first access.
+        """OpenFermion ``InteractionOperator`` for the active space, including the constant.
 
-        It has the same integrals and constant as ``h_matrix`` and ``self.constant``, without
-        OpenFermion's ``1e-8`` truncation. ``None`` before :meth:`construct_h_fermion`.
+        Available after :meth:`construct_h_fermion`. First access computes any deferred two-body integrals.
         """
         if self._hamiltonian is None and self._h1 is not None:
             from openfermion import InteractionOperator
@@ -400,10 +310,9 @@ class FermionToBosonMapper:
 
     @property
     def fermion_op(self) -> 'FermionOperator | None':
-        """:attr:`hamiltonian` as an OpenFermion ``FermionOperator``, built on first access.
+        """OpenFermion ``FermionOperator`` for :attr:`hamiltonian`, or ``None`` before matrix construction.
 
-        OpenFermion drops its coefficients below ``EQ_TOLERANCE`` (``1e-8``), including a small
-        constant term. ``None`` before :meth:`construct_h_fermion`.
+        OpenFermion can drop coefficients below ``EQ_TOLERANCE`` (including the constant) during conversion.
         """
         if self._fermion_op is None and self.hamiltonian is not None:
             from openfermion import get_fermion_operator
@@ -412,18 +321,9 @@ class FermionToBosonMapper:
         return self._fermion_op
 
     def _run_scf(self) -> 'MolecularData':
-        """Run the PySCF SCF calculation once and return the cached ``MolecularData``.
+        """Cache the SCF solution in memory without writing an OpenFermion HDF5 file.
 
-        The molecular settings are read-only, so the result is shared by :meth:`construct_h_fermion`
-        and :meth:`fci_energy`. It is stored on ``self.molecule`` and ``self.scf_converged``.
-
-        This follows the SCF part of ``openfermionpyscf.run_pyscf`` but keeps the OpenFermion data
-        in memory: ``run_pyscf`` always calls ``MolecularData.save()``, which first writes a
-        randomly named HDF5 file to the current working directory and so fails when it is not
-        writable. Nothing is written to the caller's working directory, which is never changed, and
-        no OpenFermion HDF5 file is written or read. PySCF itself may still write temporary files
-        to the system temporary directory, e.g. its SCF checkpoint file (``chkfile``) and, for
-        large systems, intermediate integral files.
+        PySCF may still use temporary files for checkpoints and intermediate integrals.
         """
         if self.molecule is not None:
             return self.molecule
@@ -557,7 +457,7 @@ def _check_active_space(n_active_electrons: int, n_active_orbitals: int, multipl
 
 
 def _check_matrix_size(n: int, m: int, max_memory_gib: float) -> None:
-    """Raise before allocating a dense ``C(m, n) x C(m, n)`` float64 matrix above ``max_memory_gib``."""
+    r"""Check the memory limit before allocating the dense matrix of dimension :math:`\binom{m}{n}`."""
     dim = math.comb(m, n)
     memory_gib = dim * dim * 8 / 2**30
     if memory_gib > max_memory_gib:
@@ -598,10 +498,7 @@ _FCI_MEMORY_WARNING_GIB = 4.0
 
 
 def _warn_fci_memory(norb: int, nelec: tuple[int, int], max_space: int) -> None:
-    """Warn before a full-system FCI whose estimated Davidson memory exceeds ``_FCI_MEMORY_WARNING_GIB``.
-
-    PySCF only logs a message, which ``verbose = 0`` hides, when less than about 7.5 CI vectors fit.
-    """
+    """Estimate Davidson storage from the full determinant count and the number of CI vectors."""
     n_det = math.comb(norb, nelec[0]) * math.comb(norb, nelec[1])
     vector_gib = n_det * 8 / 2**30
     solver_gib = (2 * max_space + 4) * vector_gib
@@ -632,13 +529,7 @@ def _validate_mapper_args(
     tuple[int, ...],
     tuple[int, ...] | None,
 ]:
-    """Validate and normalize the molecular arguments of :class:`FermionToBosonMapper`.
-
-    Returns:
-        ``(geometry, basis, multiplicity, charge, n_electrons, frozen_orbitals, active_orbitals)``
-        with immutable tuples for geometry and orbital indices, where ``n_electrons`` is derived
-        from the element symbols and ``charge``.
-    """
+    """Validate the molecular settings and return immutable inputs with the total electron count."""
     geometry_norm = _normalize_geometry(geometry)
     if not isinstance(basis, str) or not basis.strip():
         raise ValueError('basis must be a non-empty string.')
@@ -702,17 +593,10 @@ def _active_space_integrals(
     *,
     two_body: bool,
 ) -> tuple[float, np.ndarray, np.ndarray | None]:
-    """Compute the active-space integrals of the SCF orbitals with PySCF.
+    r"""Fold the frozen core into the constant and one-body terms, then transform the active orbitals.
 
-    The doubly occupied ``frozen_orbitals`` are folded into the constant and the one-body
-    integrals through their Coulomb and exchange potential. Only the active orbitals are
-    transformed for the two-body integrals, which are skipped when ``two_body`` is False. Apart from
-    :func:`_drop_integral_noise`, no integral is truncated.
-
-    Returns:
-        ``(constant, h1, eri)``: nuclear repulsion plus frozen-core energy, the ``(n, n)`` one-body
-        integrals and the ``(n, n, n, n)`` two-body integrals ``eri[p, q, r, s] = (ps|qr)`` (OpenFermion
-        order, ``None`` unless ``two_body``) over the ``n`` active spatial orbitals.
+    Return ``(constant, h1, eri)`` in Hartree. The two-body tensor uses OpenFermion's
+    :math:`V_{pqrs}=(ps\mid qr)` convention and is ``None`` when ``two_body=False``.
     """
     from pyscf import ao2mo
 
@@ -741,15 +625,10 @@ def _spin_orbital_terms(
     h1: np.ndarray,
     eri: np.ndarray | None,
 ) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int, int, int], float]]:
-    r"""Expand spatial integrals into the nonzero spin-orbital terms of the molecular Hamiltonian.
+    """Expand spatial integrals into one- and two-body coefficients in spin-orbital order.
 
-    Spin orbital ``2 * i`` is spin up and ``2 * i + 1`` spin down on spatial orbital ``i``, as in
-    OpenFermion's ``get_molecular_hamiltonian``, whose ``InteractionOperator`` has the same terms
-    except that it drops values below ``1e-8``. ``eri`` follows OpenFermion's ``(ps|qr)`` order.
-
-    Returns:
-        ``(one_body, two_body)`` mapping ``(p, q) -> h_pq`` and ``(p, q, r, s) -> v_pqrs`` for
-        :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s`.
+    Spatial orbital :math:`i` contributes spin-up and spin-down indices :math:`2i` and :math:`2i+1`.
+    The two-body coefficients include the factor :math:`1/2`.
     """
     one_body: dict[tuple[int, int], float] = {}
     for p, q in zip(*(idx.tolist() for idx in np.nonzero(h1)), strict=True):
@@ -767,16 +646,7 @@ def _spin_orbital_terms(
 
 
 def _apply_annihilation(state: tuple[int, ...], k: int) -> tuple[tuple[int, ...], int] | None:
-    r"""Apply the annihilation operator :math:`f_k` to a Slater determinant.
-
-    Args:
-        state: An ordered tuple of occupied spin-orbital indices :math:`(p_1, \dots, p_N)`
-            satisfying :math:`p_1 < p_2 < \dots < p_N`.
-        k: Spin-orbital index to annihilate.
-
-    Returns:
-        ``(new_state, sign)`` if ``k`` is occupied, or ``None`` if the result vanishes.
-    """
+    """Return the determinant and sign after removing an electron from orbital ``k``, or ``None`` if empty."""
     if k not in state:
         return None
     pos = state.index(k)
@@ -786,16 +656,7 @@ def _apply_annihilation(state: tuple[int, ...], k: int) -> tuple[tuple[int, ...]
 
 
 def _apply_creation(state: tuple[int, ...], k: int) -> tuple[tuple[int, ...], int] | None:
-    r"""Apply the creation operator :math:`f^\dagger_k` to a Slater determinant.
-
-    Args:
-        state: An ordered tuple of occupied spin-orbital indices :math:`(p_1, \dots, p_N)`
-            satisfying :math:`p_1 < p_2 < \dots < p_N`.
-        k: Spin-orbital index to create.
-
-    Returns:
-        ``(new_state, sign)`` if ``k`` is unoccupied, or ``None`` if the result vanishes.
-    """
+    """Return the determinant and sign after filling orbital ``k``, or ``None`` if occupied."""
     if k in state:
         return None
     pos = sum(1 for p in state if p < k)
@@ -844,12 +705,10 @@ def _assemble_hamiltonian_matrix(
     n: int,
     m: int,
 ) -> tuple[np.ndarray, list[FermionState]]:
-    r"""Assemble :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s` in the subspace.
+    r"""Assemble :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s`.
 
-    Symmetrize the matrix after summing all contributions. Only the DMS mapping applies a threshold.
-
-    Returns:
-        ``(h_matrix, basis)`` with the ordered ``n``-electron Slater determinants of ``m`` spin orbitals.
+    Return the symmetric matrix and the lexicographically ordered determinants of :math:`n` electrons
+    in :math:`m` spin orbitals. Sum all contributions before applying any mapping threshold.
     """
     if not _is_strict_int(n) or n < 0:
         raise ValueError('The number of active electrons n must be a non-negative integer.')
@@ -884,11 +743,7 @@ def _assemble_hamiltonian_matrix(
 
 
 def _symmetrize_inplace(matrix: np.ndarray) -> None:
-    """Replace a square matrix by :math:`(A + A^T) / 2`.
-
-    Works row by row with O(dim) extra memory. Each mirrored pair receives the same value, so the
-    result is exactly symmetric.
-    """
+    """Compute :math:`(A + A^T)/2` one row at a time using linear extra space."""
     for i in range(matrix.shape[0]):
         avg = (matrix[i, i:] + matrix[i:, i]) * 0.5
         matrix[i, i:] = avg
@@ -924,21 +779,10 @@ def _get_dms_mapping(
     *,
     atol: float = 0.0,
 ) -> tuple[list[FockTerm], dict[FermionState, FockState]]:
-    """Convert a fermionic subspace Hamiltonian matrix to sparse DMS bosonic Fock transitions.
+    """Return sparse Fock terms in row-major order and the determinant-to-Fock map.
 
-    An off-diagonal pair ``(k, j)`` and ``(j, k)`` is kept or dropped together, based on the larger
-    magnitude of the two entries, so the selected transitions stay Hermitian. The matrix is scanned
-    in blocks of rows of about ``_FILTER_BLOCK_BYTES``, so the temporary arrays stay that small
-    whatever the size of ``h_f``. Entries are listed row by row in increasing column order.
-
-    Args:
-        h_f: Hamiltonian matrix whose rows and columns follow ``basis``.
-        basis: Ordered Slater determinants of the fermionic subspace.
-        atol: Magnitude threshold above which matrix elements are included.
-
-    Returns:
-        ``(fock_terms, state_map)`` where ``fock_terms`` lists ``(coeff, bra_fock, ket_fock)``
-        entries and ``state_map`` maps each Slater determinant in ``basis`` to its Fock state.
+    Scan row blocks to limit temporary storage. Keep both entries of a mirrored pair when either
+    magnitude exceeds ``atol``, so rounding at the threshold cannot split the pair.
     """
     dim = len(basis)
     if h_f.shape != (dim, dim):
