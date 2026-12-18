@@ -1045,7 +1045,8 @@ def test_joint_centered_moment_of_unequal_coherent_components(device, normalize)
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
 @pytest.mark.parametrize('normal_ordered', [False, True])
-def test_complex_coherent_superposition_moments_match_fock(backend, normal_ordered):
+@pytest.mark.parametrize('order', [2, 8])
+def test_complex_coherent_superposition_moments_match_fock(backend, normal_ordered, order):
     from deepquantum.photonic.bargmann import BargmannPolyExp
 
     # A complex relative phase makes the off-diagonal components contribute to the real result.
@@ -1064,13 +1065,16 @@ def test_complex_coherent_superposition_moments_match_fock(backend, normal_order
         mat = torch.zeros(1, 4, 2, 2, dtype=torch.complex128)
         vec = torch.stack([left, right], -1).reshape(1, 4, 2)
         obj = dq.BargmannState(BargmannPolyExp._from_tensors(mat, vec, weight), nmode=1, den_mat=True)
-    value = obj.photon_number_moments(powers=[(8,)], normal_ordered=normal_ordered, centered=not normal_ordered)
+    if order == 2:
+        value, _ = obj.photon_number_moments(normal_ordered=normal_ordered)
+    else:
+        value = obj.photon_number_moments(powers=[(order,)], normal_ordered=normal_ordered, centered=not normal_ordered)
 
     n = torch.arange(64, dtype=torch.double)
     ket = (coeff[:, None] * alpha[:, None] ** n).sum(0) * torch.exp(-0.5 * torch.lgamma(n + 1))
     prob = ket.abs().square()
     prob = prob / prob.sum()
-    factor = math.prod(n - i for i in range(8)) if normal_ordered else (n - (n * prob).sum()) ** 8
+    factor = math.prod(n - i for i in range(order)) if normal_ordered else (n - (n * prob).sum()) ** order
     expected = (prob * factor).sum()
     torch.testing.assert_close(value.sum(), expected, rtol=1e-9, atol=1e-10)
     grad = torch.autograd.grad(value.sum(), phase, retain_graph=True)[0]

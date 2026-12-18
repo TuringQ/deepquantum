@@ -20,14 +20,13 @@ import deepquantum.photonic as dqp
 from .qmath import (
     _combine_factorial_moments,
     _component_centered_moments,
+    _component_second_moments,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _single_gaussian_moments,
-    _single_gaussian_normalized_2nd,
     _weighted_photon_wick,
     _wick_moments,
     _zero_weight_centered_second,
-    _zero_weight_component_covariance,
     fock_combinations,
     quadrature_to_ladder,
 )
@@ -842,33 +841,14 @@ def _photon_number_moments(
         if normalize and bool((weight_real <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
         if not generating.naux:
-            cov_c, g2_c, first_c = _ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b)
-            if normalize and generating.nlin == 1:
-                return _single_gaussian_normalized_2nd(
-                    cov_c[:, 0].real, g2_c[:, 0].real, first_c[:, 0].real, weight_real, normal_ordered, centered
-                )
-            coeff = generating.coeff_c
-            first = (first_c * coeff[..., None]).sum(1).real
-            if normal_ordered:
-                second = (g2_c * coeff[..., None, None]).sum(1).real
-            elif centered and generating.nlin == 1:
-                # A single Gaussian term has no conical singularity at zero weight: its unnormalized
-                # covariance is the weight times the term covariance, which is linear in the weight.
-                second = (cov_c * coeff[..., None, None]).sum(1).real
-            elif centered:
-                denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
-                mean_norm = first / denom[:, None]
-                diff = first_c - mean_norm[:, None, :]
-                second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
-                if not normalize and bool((weight_real == 0).any()):
-                    second = _zero_weight_component_covariance(second, weight_real, cov_c, first_c, coeff)
-            else:
-                raw_c = g2_c + first_c.diag_embed()
-                second = (raw_c * coeff[..., None, None]).sum(1).real
-            if normalize:
-                second = second / weight_real[:, None, None]
-                first = first / weight_real[:, None]
-            return second, first
+            return _component_second_moments(
+                *_ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b),
+                generating.coeff_c,
+                weight_real,
+                normal_ordered=normal_ordered,
+                centered=centered,
+                normalize=normalize,
+            )
         orders: list[tuple[int, ...]] = []
         unit_orders = [tuple(1 if j == i else 0 for j in range(nwire)) for i in range(nwire)]
         sq_orders = [tuple(2 if j == i else 0 for j in range(nwire)) for i in range(nwire)]

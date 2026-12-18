@@ -1634,19 +1634,21 @@ def _component_centered_moments(
     )
 
 
-def _single_gaussian_normalized_2nd(
+def _component_second_moments(
     cov: torch.Tensor,
     g2: torch.Tensor,
     first: torch.Tensor,
+    coeff: torch.Tensor,
     weight: torch.Tensor,
+    *,
     normal_ordered: bool,
     centered: bool,
+    normalize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Normalized 2nd-order moments of a single Gaussian component from its own moments.
+    """Combine Gaussian photon counts over the component axis of a Bosonic or Bargmann state.
 
-    They do not depend on the weight of shape ``(batch,)``, which stays in the graph with an exact zero
-    derivative. Dividing weighted moments by the weight instead leaves a rounding error in that derivative
-    of order ``moment / weight``.
+    Each component contributes its covariance plus the outer product of its mean offset from
+    the common center. Keep complex terms until after the weighted sum.
     """
     if normal_ordered:
         second = g2
@@ -1654,8 +1656,26 @@ def _single_gaussian_normalized_2nd(
         second = cov
     else:
         second = g2 + first.diag_embed()
-    zero = 0 * weight.to(first.dtype)
-    return second + zero[:, None, None], first + zero[:, None]
+
+    single = coeff.shape[1] == 1
+    if normalize and single:
+        # The coefficient cancels exactly. Retain its zero gradient without dividing by a tiny weight.
+        zero = 0 * weight.to(first.real.dtype)
+        return second[:, 0].real + zero[:, None, None], first[:, 0].real + zero[:, None]
+
+    mean = (first * coeff[..., None]).sum(1).real
+    if centered and not single:
+        safe_weight = torch.where(weight == 0, torch.ones_like(weight), weight)
+        offset = first - (mean / safe_weight[:, None])[:, None, :]
+        second = cov + offset.unsqueeze(-1) * offset.unsqueeze(-2)
+    second = (second * coeff[..., None, None]).sum(1).real
+    if normalize:
+        second = second / weight[:, None, None]
+        mean = mean / weight[:, None]
+    elif centered and not single and bool((weight == 0).any()):
+        # A single component's unnormalized covariance is already linear in its weight.
+        second = _zero_weight_component_covariance(second, weight, cov, first, coeff)
+    return second, mean
 
 
 def _weighted_photon_wick(
@@ -1833,43 +1853,22 @@ def photon_number_moments_bosonic(
     mean = mean.expand(batch, ncomb, -1, -1)
     weight = weight.expand(batch, ncomb)
     cov, mean = _gaussian_marginal([cov, mean], wires)
-    cov = cov.reshape(batch * ncomb, 2 * len(wires), 2 * len(wires))
-    mean = mean.reshape(batch * ncomb, 2 * len(wires), 1)
     total_weight = weight.sum(-1).real
     if powers is None:
         if not bool(torch.isfinite(total_weight).all()):
             raise ValueError('Moments require a finite state weight')
         if normalize and bool((total_weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
-        cov_c, g2_c, first_c = _gaussian_photon_number_moments_2nd(cov, mean)
-        if normalize and ncomb == 1:
-            return _single_gaussian_normalized_2nd(
-                cov_c.real, g2_c.real, first_c.real, total_weight, normal_ordered, resolved_centered
-            )
-        cov_c = cov_c.reshape(batch, ncomb, len(wires), len(wires))
-        g2_c = g2_c.reshape(batch, ncomb, len(wires), len(wires))
-        first_c = first_c.reshape(batch, ncomb, len(wires))
-        first = (first_c * weight[..., None]).sum(1).real
-        if normal_ordered:
-            second = (g2_c * weight[..., None, None]).sum(1).real
-        elif resolved_centered and ncomb == 1:
-            # A single Gaussian component has no conical singularity at zero weight: its unnormalized
-            # covariance is the weight times the component covariance, which is linear in the weight.
-            second = (cov_c * weight[..., None, None]).sum(1).real
-        elif resolved_centered:
-            denom = torch.where(total_weight == 0, torch.ones_like(total_weight), total_weight)
-            mean_norm = first / denom[:, None]
-            diff = first_c - mean_norm[:, None, :]
-            second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
-            if not normalize and bool((total_weight == 0).any()):
-                second = _zero_weight_component_covariance(second, total_weight, cov_c, first_c, weight)
-        else:
-            raw_c = g2_c + first_c.diag_embed()
-            second = (raw_c * weight[..., None, None]).sum(1).real
-        if normalize:
-            second = second / total_weight[:, None, None]
-            first = first / total_weight[:, None]
-        return second, first
+        return _component_second_moments(
+            *_gaussian_photon_number_moments_2nd(cov, mean),
+            weight,
+            total_weight,
+            normal_ordered=normal_ordered,
+            centered=resolved_centered,
+            normalize=normalize,
+        )
+    cov = cov.flatten(0, 1)
+    mean = mean.flatten(0, 1)
     out_dtype = cov.dtype
     real_component = not (weight.is_complex() and bool(weight.imag.any())) and not (
         mean.is_complex() and bool(mean.imag.any())
