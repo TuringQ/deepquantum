@@ -414,6 +414,15 @@ class BargmannState(nn.Module):
             tensor = tensor + 0j
         if is_dm and not den_mat:
             raise ValueError('A density-matrix input requires den_mat=True')
+        # Drop only exact trailing zeros shared by the batch, before forming a projector.
+        # A zero amplitude with a tangent or a gradient still contributes to derivatives.
+        if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
+            occupied = tensor != 0
+            for axis in range(1, tensor.ndim):
+                other = tuple(i for i in range(tensor.ndim) if i != axis)
+                levels = occupied.any(dim=other).nonzero()
+                size = int(levels[-1, 0]) + 1 if levels.numel() else 1
+                tensor = tensor.narrow(axis, 0, min(size, tensor.shape[axis]))
         if den_mat and not is_dm:
             batch = tensor.shape[0]
             ket = tensor.reshape(batch, -1)
