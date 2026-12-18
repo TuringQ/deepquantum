@@ -2919,6 +2919,8 @@ class QumodeCircuit(Operation):
         Returns:
             Two tensors with shape ``(batch, len(wires))`` for the mean and variance.
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_mean_var does not support distributed circuits')
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             return submode_circuit.spatial_photon_number_mean_var(wires)
 
@@ -3124,6 +3126,8 @@ class QumodeCircuit(Operation):
             ...     centered=True,
             ... )
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_moments does not support distributed circuits')
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
             raise NotImplementedError(
                 'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
@@ -4844,6 +4848,8 @@ class QumodeCircuit(Operation):
 
 class DistributedQumodeCircuit(QumodeCircuit):
     """Photonic quantum circuit for a distributed Fock state.
+
+    Distributed states do not support ``photon_number_mean_var`` or ``photon_number_moments``.
 
     Args:
         nmode: The number of modes in the circuit.

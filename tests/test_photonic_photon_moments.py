@@ -470,6 +470,15 @@ def test_bargmann_tdm_loop_photon_number_moments_matches_global():
     torch.testing.assert_close(p_loop, p_g, atol=1e-12, rtol=1e-11)
 
 
+@pytest.mark.parametrize('method', ['photon_number_moments', 'photon_number_mean_var'])
+def test_distributed_moment_guard(method):
+    """Expose the distributed readout limitation at the public method boundary."""
+    cir = dq.DistributedQumodeCircuit(1, 'vac', cutoff=2)
+    cir()
+    with pytest.raises(NotImplementedError, match='distributed'):
+        getattr(cir, method)()
+
+
 def test_photon_number_moments_validation_and_unsupported():
     cir = dq.QumodeCircuit(2, 'vac', backend='gaussian').double()
     cir()
