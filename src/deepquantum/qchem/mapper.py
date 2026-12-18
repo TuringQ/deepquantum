@@ -58,14 +58,14 @@ def _is_1d_sequence(value: Any) -> bool:
     return isinstance(value, Sequence)
 
 
-def _validate_non_negative_tol(value: Any, name: str) -> float:
-    """Validate that a tolerance parameter is a finite non-negative real number (not bool)."""
+def _validate_nonnegative(value: Any, name: str) -> float:
+    """Require a finite nonnegative number and reject booleans."""
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f'{name} must be a finite non-negative number.')
-    tol = float(value)
-    if tol < 0 or not math.isfinite(tol):
+    value = float(value)
+    if value < 0 or not math.isfinite(value):
         raise ValueError(f'{name} must be a finite non-negative number.')
-    return tol
+    return value
 
 
 def _normalize_geometry(
@@ -186,114 +186,15 @@ def _apply_two_body(ket: tuple[int, ...], p: int, q: int, r: int, s: int) -> tup
     return final_state, float(sign_p * sign_q * sign_r * sign_s)
 
 
-def _extract_integrals(
-    fermion_op: 'FermionOperator | InteractionOperator',
-    *,
-    imag_atol: float = 1e-12,
-) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int, int, int], float], float]:
-    r"""Extract real 0-, 1-, and 2-body integrals from a normal-ordered molecular Hamiltonian.
-
-    Assumes ``fermion_op`` is a real-valued, particle-number-conserving, normal-ordered
-    molecular Hamiltonian whose non-constant terms have the exact operator order
-    :math:`f^\dagger_p f_q` (one-body) or :math:`f^\dagger_p f^\dagger_q f_r f_s` (two-body).
-    Non-normal-ordered terms, unsupported body ranks, or complex coefficients with
-    ``abs(imag) > imag_atol`` raise ``ValueError``.
-
-    An ``InteractionOperator`` is read entry by entry, so every nonzero coefficient is kept,
-    including a constant below OpenFermion's ``EQ_TOLERANCE``, which converting it to a
-    ``FermionOperator`` would drop.
-
-    Args:
-        fermion_op: Input OpenFermion ``FermionOperator`` or ``InteractionOperator``.
-        imag_atol: Tolerance below which tiny imaginary rounding noise is treated as zero.
-
-    Returns:
-        ``(one_body, two_body, constant)`` where ``one_body`` maps ``(p, q) -> h_pq``,
-        ``two_body`` maps ``(p, q, r, s) -> v_pqrs``, and ``constant`` is the scalar offset.
-    """
-    imag_atol = _validate_non_negative_tol(imag_atol, 'imag_atol')
-
-    one_body: dict[tuple[int, int], float] = {}
-    two_body: dict[tuple[int, int, int, int], float] = {}
-    constant = 0.0
-
-    if hasattr(fermion_op, 'terms'):
-        items = fermion_op.terms.items()
-    else:
-        items = ((term, fermion_op[term]) for term in fermion_op)
-    for term, coeff in items:
-        if coeff == 0:
-            continue
-        if abs(np.imag(coeff)) > imag_atol:
-            raise ValueError(
-                'Complex Hamiltonian coefficients are not supported; expected a real-valued molecular Hamiltonian.'
-            )
-        real_coeff = float(np.real(coeff))
-        dag_pattern = tuple(dag for _, dag in term)
-
-        if dag_pattern == ():
-            constant += real_coeff
-        elif dag_pattern == (1, 0):
-            (p, _), (q, _) = term
-            one_body[(p, q)] = one_body.get((p, q), 0.0) + real_coeff
-        elif dag_pattern == (1, 1, 0, 0):
-            (p, _), (q, _), (r, _), (s, _) = term
-            two_body[(p, q, r, s)] = two_body.get((p, q, r, s), 0.0) + real_coeff
-        else:
-            raise ValueError(
-                'fermion_op must be a normal-ordered molecular Hamiltonian containing only '
-                '0-, 1-, and 2-body number-conserving terms; apply openfermion.normal_ordered(...) first if needed.'
-            )
-
-    return one_body, two_body, constant
-
-
-def _compute_hamiltonian_matrix(
-    fermion_op: 'FermionOperator | InteractionOperator',
-    n: int,
-    m: int,
-    *,
-    atol: float = 1e-8,
-    imag_atol: float = 1e-12,
-) -> tuple[np.ndarray, list[FermionState], float]:
-    """Compute the real Hamiltonian matrix in the ``n``-particle, ``m``-spin-orbital subspace.
-
-    The constant energy term of ``fermion_op`` is excluded from the returned matrix. All nonzero
-    one- and two-body integrals are assembled, and the matrix is then symmetrized in place as
-    :math:`(H + H^T) / 2` to remove rounding differences between Hermitian-conjugate terms. Matrix
-    elements with magnitude at most ``atol`` are set to zero afterwards, so the result stays exactly
-    symmetric and every element differs from the untruncated matrix by at most ``atol``.
-
-    Args:
-        fermion_op: Normal-ordered real OpenFermion molecular Hamiltonian, as a ``FermionOperator``
-            or an ``InteractionOperator``.
-        n: Number of active electrons.
-        m: Number of active spin-orbitals.
-        atol: Magnitude threshold at or below which matrix elements are set to zero.
-        imag_atol: Tolerance for imaginary coefficient noise.
-
-    Returns:
-        ``(h_matrix, basis, constant)`` where ``h_matrix`` is a real symmetric array of shape
-        ``(C(m, n), C(m, n))``, ``basis`` is the ordered list of ``n``-electron Slater determinants,
-        and ``constant`` is the scalar term of ``fermion_op``.
-    """
-    h_integrals, v_integrals, constant = _extract_integrals(fermion_op, imag_atol=imag_atol)
-    h_matrix, basis = _assemble_hamiltonian_matrix(h_integrals, v_integrals, n, m, atol=atol)
-    return h_matrix, basis, constant
-
-
 def _assemble_hamiltonian_matrix(
     h_integrals: dict[tuple[int, int], float],
     v_integrals: dict[tuple[int, int, int, int], float],
     n: int,
     m: int,
-    *,
-    atol: float = 0.0,
 ) -> tuple[np.ndarray, list[FermionState]]:
     r"""Assemble :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s` in the subspace.
 
-    The terms are given by spin-orbital index, and the matrix is symmetrized and truncated as in
-    :func:`_compute_hamiltonian_matrix`.
+    Symmetrize the matrix after summing all contributions. Only the DMS mapping applies a threshold.
 
     Returns:
         ``(h_matrix, basis)`` with the ordered ``n``-electron Slater determinants of ``m`` spin orbitals.
@@ -302,7 +203,6 @@ def _assemble_hamiltonian_matrix(
         raise ValueError('The number of active electrons n must be a non-negative integer.')
     if not _is_strict_int(m) or m < n:
         raise ValueError('The number of active spin orbitals m must be an integer >= n.')
-    atol = _validate_non_negative_tol(atol, 'atol')
 
     basis = list(combinations(range(m), n))
     basis_to_idx = {state: idx for idx, state in enumerate(basis)}
@@ -327,7 +227,7 @@ def _assemble_hamiltonian_matrix(
                 bra, sign = applied
                 h_matrix[basis_to_idx[bra], j] += v_pqrs * sign
 
-    _symmetrize_and_truncate_inplace(h_matrix, atol)
+    _symmetrize_inplace(h_matrix)
     return h_matrix, basis
 
 
@@ -417,15 +317,14 @@ def _spin_orbital_terms(
     return one_body, two_body
 
 
-def _symmetrize_and_truncate_inplace(matrix: np.ndarray, atol: float) -> None:
-    """Replace a square matrix by :math:`(A + A^T) / 2` and zero entries with magnitude at most ``atol``.
+def _symmetrize_inplace(matrix: np.ndarray) -> None:
+    """Replace a square matrix by :math:`(A + A^T) / 2`.
 
     Works row by row with O(dim) extra memory. Each mirrored pair receives the same value, so the
     result is exactly symmetric.
     """
     for i in range(matrix.shape[0]):
         avg = (matrix[i, i:] + matrix[i:, i]) * 0.5
-        avg[np.abs(avg) <= atol] = 0.0
         matrix[i, i:] = avg
         matrix[i:, i] = avg
 
@@ -475,7 +374,6 @@ def _get_dms_mapping(
         ``(fock_terms, state_map)`` where ``fock_terms`` lists ``(coeff, bra_fock, ket_fock)``
         entries and ``state_map`` maps each Slater determinant in ``basis`` to its Fock state.
     """
-    atol = _validate_non_negative_tol(atol, 'atol')
     dim = len(basis)
     if h_f.shape != (dim, dim):
         raise ValueError(f'Expected h_f with shape {(dim, dim)}, got {h_f.shape}.')
@@ -850,7 +748,7 @@ class FermionToBosonMapper:
         Warns:
             RuntimeWarning: If the PySCF SCF calculation does not converge.
         """
-        max_memory_gib = _validate_non_negative_tol(max_memory_gib, 'max_memory_gib')
+        max_memory_gib = _validate_nonnegative(max_memory_gib, 'max_memory_gib')
         if self._requested_active_orbitals is not None:
             _check_matrix_size(self.n, 2 * len(self._requested_active_orbitals), max_memory_gib)
 
@@ -971,7 +869,7 @@ class FermionToBosonMapper:
             and whose ``energy_offset`` equals ``self.constant``. ``self.map_dic`` maps each Slater
             determinant in ``self.basis_f`` to its Fock state.
         """
-        atol = _validate_non_negative_tol(atol, 'atol')
+        atol = _validate_nonnegative(atol, 'atol')
         if self.h_matrix is None or self.basis_f is None:
             self.construct_h_fermion()
         terms, self.map_dic = _get_dms_mapping(self.h_matrix, self.basis_f, atol=atol)
