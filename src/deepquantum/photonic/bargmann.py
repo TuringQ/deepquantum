@@ -243,17 +243,18 @@ class BargmannPolyExp:
             vec_b = vec_b[..., idx]
         return BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2))
 
-    def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
+    def contract(self, pairs: list[tuple[int, int]], *, log_scale: torch.Tensor | None = None) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
 
-        The remaining free variables keep their relative order.
+        The remaining free variables keep their relative order. An optional scalar
+        log_scale is added to the Gaussian exponent before exponentiation.
         """
         if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
             raise ValueError('Only free variables can be integrated')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
-        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
+        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs, log_scale=log_scale)
         nkeep = mat_a.shape[-1]
         coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * self.naux))
         return BargmannPolyExp._from_tensors(
@@ -1128,7 +1129,7 @@ def _single_mode_density(
 
 
 def gaussian_contract(
-    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]]
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]], *, log_scale: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     r"""Integrate pairs of variables of a batched Gaussian kernel.
 
@@ -1161,6 +1162,7 @@ def gaussian_contract(
         mat_a: Complex symmetric tensor of shape ``(K, N, N)``.
         vec_b: Complex tensor of shape ``(K, N)``.
         pairs: Pairs of distinct variable indices to integrate.
+        log_scale: Optional scalar exponent offset for an overall multiplicative factor.
 
     Returns:
         ``(mat_a, vec_b, factor, keep)`` where ``mat_a`` has shape ``(K, n, n)``, ``vec_b`` has shape
@@ -1175,7 +1177,7 @@ def gaussian_contract(
         raise ValueError('Integrated variable pairs must use distinct valid indices')
     remaining = list(range(nvar))
     factor = mat_a.new_ones(mat_a.shape[0])
-    exponent = None
+    exponent = log_scale
     omega = torch.tensor([[0, 1], [1, 0]], dtype=mat_a.dtype, device=mat_a.device)
     transformed = torch._C._are_functorch_transforms_active()
     for first, second in pairs:
@@ -1276,6 +1278,7 @@ def _check_work(bounds: tuple[int, ...], batch: int, element_size: int, polynomi
 
 
 @lru_cache(maxsize=4)
+@torch.inference_mode(False)
 def _recurrence_plan(bounds: tuple[int, ...]) -> tuple[tuple[torch.Tensor, ...], ...]:
     """Cache only discrete CPU indices and constant weights, never an autograd graph.
 

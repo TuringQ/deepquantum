@@ -6,10 +6,105 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
-from deepquantum.photonic.qec import _diagnostics
+from deepquantum.photonic.qec import GKPProduct, GKPResource, _diagnostics, gkp_quality
 from deepquantum.photonic.qec._diagnostics import _fixed_displacements, bosonic_moments, fock_moments
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('backend', ['bargmann', 'bosonic', 'fock1'])
+def test_complete_loss_readout_gradients(device, backend):
+    if backend == 'fock1':
+        source = dqp.BargmannState([1], den_mat=True).to(device=device, dtype=torch.double)
+    else:
+        db = torch.tensor(8.0, device=device, dtype=torch.double)
+        source = GKPResource('+i', squeezing_db=db, backend=backend).for_circuit(loss=True)
+    initial = GKPProduct(source)
+    cov, mean = initial.quadrature_moments()
+    second = (cov + mean @ mean.mT)[0] * (2 * dqp.kappa**2 / dqp.hbar)
+    photons = initial.photon_number_mean_var()[0].sum()
+    circuit = dqp.QumodeCircuit(1, source)
+    circuit.loss_t(0, encode=True)
+    power = torch.tensor([[0.0], [0.52]], device=device, dtype=torch.double, requires_grad=True)
+    out = circuit.to(device=device, dtype=torch.double)(power)
+    if backend == 'bosonic':
+        out = dqp.BosonicState(list(out))
+    product = GKPProduct(out)
+    data = gkp_quality(state=out)
+
+    def check(value, slope):
+        grad = torch.autograd.grad(value[0].real.sum(), power, retain_graph=True)[0]
+        torch.testing.assert_close(grad[:, 0], torch.stack((slope, slope.new_zeros(()))), atol=1e-8, rtol=0)
+
+    # For pure loss, chi_T(k) = exp(-(1-T) k²/4) chi_in(sqrt(T) k).
+    k = 2 * math.sqrt(math.pi)
+    for i, vector in enumerate(([k, 0], [0, k], [0.8, -0.7])):
+        z = power.new_tensor(vector)
+        vacuum = z.square().sum() / 4
+        expected = (vacuum - z @ second @ z / 2) * (-vacuum).exp()
+        if i < 2:
+            if backend == 'fock1':
+                torch.testing.assert_close(expected, power.new_tensor(-2 * math.pi * math.exp(-math.pi)))
+            check(data['stabilizers'][:, i], expected)
+        check(product.characteristic(z), expected)
+    for value in (data['photon_mean'], data['photon_var'], *product.photon_number_mean_var()):
+        check(value, photons)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_complete_loss_retains_a_physical_linear_field(device):
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=True)
+    circuit.d(0, 0.5, 0.0)
+    circuit.loss_t(0, encode=True)
+    power = torch.zeros(1, dtype=torch.double, device=device, requires_grad=True)
+    out = circuit.to(device=device, dtype=torch.double)(power)
+    chi = GKPProduct(out).characteristic([1.0, 0.0])
+    slope = torch.autograd.grad(chi.real.sum(), power, retain_graph=True)[0]
+    torch.testing.assert_close(slope, power.new_tensor([-0.25 * math.exp(-0.25)]))
+    assert torch.isposinf(torch.autograd.grad(chi.imag.sum(), power)[0]).all()
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+@pytest.mark.parametrize('angle', [False, True])
+def test_loss_slope_survives_conversion_and_composition(backend, angle):
+    source = GKPResource('+i', squeezing_db=8, backend=backend).for_circuit(loss=True)
+    cov, mean = GKPProduct(source).quadrature_moments()
+    q2 = (cov[0, 0, 0] + mean[0, 0, 0].square()) * (2 * dqp.kappa**2 / dqp.hbar)
+    k = 1.2
+    expected = (0.25 - 0.5 * q2) * k**2 * math.exp(-(k**2) / 4)
+    circuit = dqp.QumodeCircuit(1, source)
+    control = torch.tensor([math.pi if angle else 0.0], dtype=torch.double, requires_grad=True)
+    (circuit.loss if angle else circuit.loss_t)(0, encode=True)
+    out = circuit.double()(control)
+    if backend == 'bosonic':
+        # Reassemble stored buffers, then pass through an identity circuit.
+        stage = dqp.QumodeCircuit(1, dqp.BosonicState(circuit.state))
+        stage.ps(0, 0.0)
+        state = dqp.BosonicState(stage.double()())
+        # The loss field belongs to the second factor of the joint kernel.
+        product = GKPProduct(dqp.BargmannState('vac').double(), state)
+        chi = GKPProduct(product.to_bargmann()).characteristic([0.0, k, 0.0, 0.0])
+    else:
+        state = dqp.qec.bargmann_to_bosonic(out)
+        chi = GKPProduct(state).characteristic([k, 0.0])
+    grad = dqp.transmittance_grad(chi.real, control) if angle else torch.autograd.grad(chi.real, control)[0]
+    torch.testing.assert_close(grad[0], expected, atol=1e-9, rtol=0)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_density_preserves_high_gkp_harmonics_and_gradients(device):
+    db = torch.tensor(15.0, device=device, dtype=torch.double, requires_grad=True)
+    ket = GKPResource('0', squeezing_db=db, backend='bargmann')
+    assert not ket.metadata['precision_limited']
+    dm = ket.to_dm()
+    k = db.new_tensor([1.0, 11.0], requires_grad=True) * (2 * math.sqrt(math.pi))
+    expected = ket.quality(frequencies=k)['stabilizers']
+    actual = gkp_quality(dm, frequencies=k)['stabilizers']
+    torch.testing.assert_close(actual, expected, atol=1e-11, rtol=0)
+    torch.testing.assert_close(GKPProduct(dm).characteristic([0, k[1]]), expected[:, 1], atol=1e-11, rtol=0)
+    ref = torch.autograd.grad(expected.real.sum(), (k, db), retain_graph=True)
+    torch.testing.assert_close(torch.autograd.grad(actual.real.sum(), (k, db)), ref, atol=1e-9, rtol=0)
 
 
 def _moments(state, freq):

@@ -1,21 +1,23 @@
 """Products of independent optical resources with local readout and explicit expansion."""
 
 import math
+import warnings
 
 import torch
 from torch import nn
 
 import deepquantum.photonic as dqp
 
-from ..bargmann import BargmannPolyExp
+from ..gradient import _loss_readout
 from ..qmath import _moment_wires, _project_quadrature_moments
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell_moments import bell_characteristic
-from ._diagnostics import _xxpp_frequencies, bosonic_moments
+from ._checkpoint import check_buffers, prepare_buffers, same_record
+from ._diagnostics import _xxpp_frequencies, bosonic_characteristic, bosonic_moments, displaced_trace
 from ._grid import grid_characteristic
 from .bridge import _check_units, bosonic_to_bargmann
 from .factorized import FactorizedBell
-from .resource import GKPResource
+from .resource import GKPResource, _SQUARE
 
 
 def _local_pair(state, quadratures: bool):
@@ -48,27 +50,17 @@ def _characteristic(state, k):
         k = k * (math.sqrt(2 / dqp.hbar) * dqp.kappa)
         center = state.mean.squeeze(-1) @ k.to(state.mean.dtype)
         var = ((state.cov @ k.to(state.cov.dtype)) * k).sum(-1)
-        half = (0.5j * center - var / 4).exp()
-        return (state.weight * half * half).sum(-1) / state.weight.sum(-1)
+        # The trace is real. A residual imaginary part can reintroduce an
+        # odd field derivative into the real characteristic at full loss.
+        return bosonic_characteristic(state.weight, center, var) / state.weight.sum(-1).real
     k = k.to(state.vec_b.real.dtype)
     if state._is_gkp_grid():
         return grid_characteristic(state, k)
     if state._has_bell_source():
         return bell_characteristic(state, k)
 
-    # External and evolved kernels can require a local density. Contract
-    # Tr[rho D(alpha)] in Cartesian coordinates, including at alpha=0.
     dm = state.to_dm()
-    n = state.nmode
-    q, p = k.chunk(2)
-    alpha = torch.complex(-p, q) / math.sqrt(2)
-    a = torch.eye(2 * n, device=k.device, dtype=alpha.dtype).roll(n, dims=0)
-    b = torch.cat((alpha, -alpha.conj()))
-    c = (-k.square().sum() / 4).exp().to(alpha.dtype)
-    gate = BargmannPolyExp(a[None, None], b[None, None], c.reshape(1, 1))
-    joint = dm.polyexp.tensor_product(gate)
-    pairs = [(i, 2 * n + (i + n) % (2 * n)) for i in range(2 * n)]
-    return joint.contract(pairs).evaluate() / dm.norm()
+    return displaced_trace(dm, k) / dm.norm()
 
 
 class GKPProduct(nn.Module):
@@ -95,6 +87,7 @@ class GKPProduct(nn.Module):
         self.nmode = 0
         self.batch = 1
         devices = set()
+        fields = {}
         for factor in factors:
             if isinstance(factor, BosonicState):
                 factor = GKPResource(factor, backend='auto')
@@ -110,11 +103,15 @@ class GKPProduct(nn.Module):
             if self.batch != batch and min(self.batch, batch) != 1:
                 raise ValueError('Independent factors must have broadcastable batch sizes')
             devices.add(next(state.buffers()).device)
+            for pair in getattr(state, '_loss_fields', ()):
+                fields[id(pair[0])] = pair
             self.batch = max(self.batch, batch)
             self.nmode += state.nmode
             self.factors.append(factor)
         if len(devices) != 1:
             raise ValueError('Independent factors must share one device')
+        if fields:
+            self._loss_fields = list(fields.values())
 
     def _apply(self, fn):
         # A factor may also belong to a circuit. Check precision for every
@@ -138,13 +135,84 @@ class GKPProduct(nn.Module):
         return states
 
     def get_extra_state(self) -> dict:
-        """Persist the joint memory budget separately from individual factors."""
-        return {'max_memory': self.max_memory}
+        """Save calibration for native factors without changing bare Bargmann checkpoints."""
+        native = {}
+        for i, state in enumerate(self.factors):
+            if isinstance(state, BargmannState):
+                native[i] = dict(
+                    den_mat=state.den_mat,
+                    cutoff=state.cutoff,
+                    max_memory=state._max_memory,
+                    frequencies=getattr(state, '_gkp_frequencies', None),
+                    finite=state._gkp_finite,
+                    grid=state._is_gkp_grid(),
+                    bell=state._gkp_bell,
+                )
+        return {'max_memory': self.max_memory, 'native': native}
 
     def set_extra_state(self, record: dict) -> None:
         """Keep the stricter budget when restoring a compatible product."""
         self.max_memory = _min_memory(self.max_memory, record['max_memory'])
+        for i, options in record.get('native', {}).items():
+            state = self.factors[i]
+            state.cutoff = options['cutoff']
+            state._max_memory = _min_memory(state._max_memory, options['max_memory'])
+            state._gkp_finite = options['finite']
+            state._gkp_grid = options['grid']
+            state._gkp_bell = options['bell']
+            if options['frequencies'] is None:
+                state.__dict__.pop('_gkp_frequencies', None)
+            else:
+                state._gkp_frequencies = options['frequencies']
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # PyTorch visits a shared submodule once per path. Reject conflicting
+        # entries before the first copy, including aliases below a wrapper.
+        seen = {}
+
+        def check_shared(target, value):
+            if not same_record(seen.setdefault(target, value), value):
+                raise ValueError('Conflicting values for a shared factor. Use independent receiving factors.')
+
+        assign = local_metadata.get('assign_to_params_buffers', False)
+        native = state_dict.get(prefix + '_extra_state', {}).get('native')
+        indices = {i for i, f in enumerate(self.factors) if isinstance(f, BargmannState)}
+        if native is None and indices:
+            warnings.warn('Legacy GKP product lacks native calibration. Keeping receiving settings.', stacklevel=3)
+        if native is not None and native.keys() != indices:
+            raise ValueError('Incompatible native factors in GKP product checkpoint')
+        for i, factor in enumerate(self.factors):
+            path = f'{prefix}factors.{i}.'
+            record = state_dict.get(path + '_extra_state', {})
+            state = factor
+            if isinstance(factor, GKPResource):
+                factor._check_checkpoint(state_dict, path, assign)
+                check_shared(factor, (record, state_dict.get(path + 'probability')))
+                path += 'state.'
+                state = factor.state
+                frequencies = record.get('metadata', {}).get('frequencies')
+            elif isinstance(factor, BargmannState):
+                record = native[i] if native is not None else {}
+                if record.get('den_mat', state.den_mat) != state.den_mat:
+                    raise ValueError('GKP checkpoint ket/density mismatch')
+                check_buffers(state, state_dict, path, assign, record.get('finite', state._gkp_finite))
+                frequencies = record.get('frequencies') or _SQUARE
+            else:
+                factor._check_checkpoint(state_dict, path, assign)
+                check_shared(state, record)
+            if record and not isinstance(state, FactorizedBell):
+                keys = ('cutoff', 'max_memory', 'grid', 'finite', 'unit_scale')
+                check_shared(state, (frequencies, *(record.get(key) for key in keys)))
+            for name, tensor in state.named_buffers(recurse=False):
+                if path + name in state_dict:
+                    check_shared(tensor, state_dict[path + name])
+
+        for i in indices:
+            prepare_buffers(self.factors[i], state_dict, f'{prefix}factors.{i}.', assign)
+        self.__dict__.pop('_loss_fields', None)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    @_loss_readout
     def norm(self) -> torch.Tensor:
         """Return the product of squared ket norms or density traces per batch."""
         mass = 1
@@ -155,6 +223,7 @@ class GKPProduct(nn.Module):
             mass = mass * local[state]
         return mass.expand(self.batch)
 
+    @_loss_readout
     def characteristic(self, frequencies: torch.Tensor | list) -> torch.Tensor:
         r"""Evaluate one joint exp(i k^T r) expectation per batch in canonical xxpp order.
 
@@ -232,15 +301,18 @@ class GKPProduct(nn.Module):
             start = stop
         return cov[:, indices][:, :, indices], mean[:, indices]
 
+    @_loss_readout
     def quadrature_moments(self, wires: int | list[int] | None = None, phi=None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return covariance and mean in xxpp order or along selected quadrature angles."""
         cov, mean = self._moments(wires, True)
         return (cov, mean) if phi is None else _project_quadrature_moments(cov, mean, phi)
 
+    @_loss_readout
     def photon_number_moments(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return photon-number covariance and mean without a joint density kernel."""
         return self._moments(wires, False)
 
+    @_loss_readout
     def photon_number_mean_var(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return photon-number mean and variance in the requested wire order."""
         return self._moments(wires, False, diagonal=True)

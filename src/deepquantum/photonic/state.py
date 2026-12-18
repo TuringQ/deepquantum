@@ -33,7 +33,7 @@ from .bargmann import (
     vacuum_bargmann,
 )
 from .draw import GaussianGraphVisualizer
-from .gradient import _can_specialize, _loss_readout
+from .gradient import _can_specialize, _collect_loss_fields, _loss_readout
 from .qmath import (
     _first_order_indices,
     _moment_powers,
@@ -396,6 +396,8 @@ class BargmannState(nn.Module):
         if isinstance(state, BargmannState):
             if state.den_mat != den_mat:
                 raise ValueError('den_mat does not match the representation of the given BargmannState')
+            if fields := getattr(state, '_loss_fields', None):
+                self._loss_fields = fields
             self._max_memory = state._max_memory
             self._gkp_finite = state._gkp_finite
             if hasattr(state, '_gkp_frequencies'):
@@ -547,6 +549,8 @@ class BargmannState(nn.Module):
 
         def combine(polyexp):
             result = first._new(polyexp)
+            if fields := _collect_loss_fields(states):
+                result._loss_fields = fields
             result._max_memory = _min_memory(*(s._max_memory for s in states))
             result._gkp_finite = any(s._gkp_finite for s in states)
             freq = getattr(first, '_gkp_frequencies', None)
@@ -725,6 +729,8 @@ class BargmannState(nn.Module):
         if order is not None:
             polyexp = polyexp.reorder(order)
         result = self._new(polyexp, den_mat=first.den_mat)
+        if getattr(other, '_loss_fields', None):
+            result._loss_fields = _collect_loss_fields((self, other))
         result._max_memory = budget
         result._gkp_finite = self._gkp_finite or other._gkp_finite
         return result
@@ -1256,9 +1262,12 @@ class BosonicState(nn.Module):
             mean = torch.zeros(2 * nmode, 1) + 0j
             weight = torch.tensor([1]) + 0j
         elif isinstance(state, list):
-            cov = state[0]
-            mean = state[1]
-            weight = state[2]
+            # Keep the signed loss fields through list(circuit(...)). Unwrap
+            # per-tensor readouts so that curvature is counted only once.
+            if fields := _collect_loss_fields(state):
+                self._loss_fields = fields
+                state = [getattr(value, '_loss_input', value) for value in state]
+            cov, mean, weight = state[:3]
             if not isinstance(cov, torch.Tensor):
                 cov = torch.tensor(cov, dtype=torch.float)
             if not isinstance(mean, torch.Tensor):
@@ -1713,4 +1722,7 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     cov = xpxp_to_xxpp(vmap(combine_tensors)(covs))
     mean = xpxp_to_xxpp(vmap(combine_tensors)(means, ndim_ds=1))
     weight = vmap(multi_kron)(weights)
-    return BosonicState([cov, mean, weight], nmode, cutoff)
+    result = BosonicState([cov, mean, weight], nmode, cutoff)
+    if fields := _collect_loss_fields(states):
+        result._loss_fields = fields
+    return result

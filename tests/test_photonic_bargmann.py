@@ -8,7 +8,13 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic.bargmann import BargmannPolyExp, _fock_coefficients, gaussian_contract, gaussian_to_bargmann
+from deepquantum.photonic.bargmann import (
+    BargmannPolyExp,
+    _fock_coefficients,
+    _recurrence_plan,
+    gaussian_contract,
+    gaussian_to_bargmann,
+)
 from deepquantum.photonic.state import BargmannState
 
 dtype = torch.float64
@@ -23,6 +29,17 @@ def polyexp(mat_a, vec_b, coeff_c):
     return BargmannPolyExp(
         mat_a.reshape(1, 1, nvar, nvar), vec_b.reshape(1, 1, nvar), coeff_c.reshape(1, 1, *coeff_c.shape)
     )
+
+
+def test_fock_recurrence_can_train_after_inference():
+    _recurrence_plan.cache_clear()
+    with torch.inference_mode():
+        BargmannState('vac').to_fock(7)
+    alpha = torch.tensor(0.3, dtype=dtype, requires_grad=True)
+    state = BargmannState(polyexp([0], alpha, torch.exp(-alpha.square() / 2)))
+    value = state.to_fock(7)[0, 2].real
+    expected = (2 * alpha - alpha**3) * torch.exp(-alpha.square() / 2) / math.sqrt(2)
+    torch.testing.assert_close(torch.autograd.grad(value, alpha)[0], expected)
 
 
 def test_complex_gaussian_contraction_keeps_determinant_phase():

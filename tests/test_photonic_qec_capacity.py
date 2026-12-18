@@ -13,6 +13,28 @@ def _dense_bytes(state):
     return sum(t.numel() * t.element_size() for t in (state.mat_a, state.vec_b, state.coeff_c))
 
 
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_bosonic_bridge_checks_new_output_before_conversion(device, monkeypatch):
+    level = torch.tensor(8.0, device=device)
+    rho = dqp.GKPResource('+i', squeezing_db=level).to_dm()
+    native = dqp.qec.bargmann_to_bosonic(rho)
+    size = sum(t.numel() * t.element_size() for t in native.buffers())
+    for state in (
+        dqp.GKPResource(rho, backend='bosonic', max_memory=size).state,
+        dqp.qec.bargmann_to_bosonic(rho, max_memory=size),
+    ):
+        assert state._max_memory == size
+        torch.testing.assert_close(state.weight, native.weight)
+
+    limited = dqp.GKPResource(rho, backend='auto', max_memory=size - 1).state
+    monkeypatch.setattr(dqp.qec.bridge, '_basis', lambda *args: pytest.fail('conversion started before budget check'))
+    with pytest.raises(MemoryError, match=str(size)):
+        dqp.GKPResource(rho, backend='bosonic', max_memory=size - 1)
+    with pytest.raises(MemoryError, match=str(size)):
+        dqp.qec.bargmann_to_bosonic(limited, max_memory=size)
+    assert rho._max_memory is None
+
+
 def test_memory_units():
     assert _memory_bytes(None) is None
     assert _memory_bytes(782) == 782

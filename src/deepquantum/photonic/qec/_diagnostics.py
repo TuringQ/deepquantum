@@ -7,6 +7,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
+from ..bargmann import BargmannPolyExp
 from ..gradient import _can_specialize
 from ..qmath import photon_number_mean_var_cv, photon_number_mean_var_fock
 from ..state import BargmannState, BosonicState
@@ -21,6 +22,46 @@ def _xxpp_frequencies(values, device: torch.device) -> torch.Tensor:
     if torch.as_tensor(values).is_complex():
         raise ValueError('Expected real xxpp frequencies')
     return torch.as_tensor(values, dtype=torch.double, device=device)
+
+
+def displaced_trace(dm: BargmannState, k: torch.Tensor) -> torch.Tensor:
+    r"""Compute Tr[rho D(alpha)] by shifting the linear term of the trace integral.
+
+    With alpha = (-p + i q) / sqrt(2), the antinormal form of D is
+    exp(|alpha|²/2) exp(-alpha* a) exp(alpha a†). Combine the scalar
+    exponent with the integral before exponentiating. No gate kernel or
+    separately vanishing displacement coefficient is needed.
+    """
+    q, p = k.chunk(2)
+    alpha = torch.complex(-p, q) / math.sqrt(2)
+    delta = torch.cat((alpha, -alpha.conj()))
+    if dm.polyexp.naux:
+        delta = torch.nn.functional.pad(delta, (0, dm.polyexp.naux))
+    pairs = [(i, i + dm.nmode) for i in range(dm.nmode)]
+    log_scale = k.square().sum() / 4
+
+    def trace(shift):
+        kernel = BargmannPolyExp._from_tensors(dm.mat_a, dm.vec_b + shift, dm.coeff_c)
+        return kernel.contract(pairs, log_scale=log_scale).evaluate()
+
+    value = trace(delta)
+    if torch.is_grad_enabled() and (dm.vec_b.requires_grad or dm.mat_a.requires_grad):
+        # Enforce chi(-k) = conj(chi(k)) before reducing the field gradient,
+        # also for signed-angle controls which carry no power metadata.
+        # Roundoff in a vanishing linear term can mimic a singular power slope.
+        value = (value + trace(-delta).conj()) / 2
+    return value
+
+
+def bosonic_characteristic(weight: torch.Tensor, phase: torch.Tensor, variance: torch.Tensor) -> torch.Tensor:
+    """Evaluate a Gaussian sum, splitting large complex-mean factors around the weights."""
+    half = (0.5j * phase - variance / 4).exp()
+    value = (weight * half * half).sum(1)
+    if phase.requires_grad and torch.is_grad_enabled():
+        # As for displaced_trace, cancel spurious odd terms before backward.
+        reverse = (-0.5j * phase - variance / 4).exp()
+        value = (value + (weight * reverse * reverse).sum(1).conj()) / 2
+    return value
 
 
 def bosonic_moments(state: BosonicState, freq: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -60,9 +101,8 @@ def _bosonic_block(
     if freq is None:
         stabilizers = weight[:, :0]
     else:
-        # Splitting the exponential lets a small weight compensate a large complex-mean factor.
-        half = (0.5j * freq * x - freq.square() * v.diagonal(dim1=-2, dim2=-1) / 4).exp()
-        stabilizers = (weight[..., None] * half * half).sum(1)
+        variance = freq.square() * v.diagonal(dim1=-2, dim2=-1)
+        stabilizers = bosonic_characteristic(weight[..., None], freq * x, variance)
     if cov.shape[1] == 1:
         # Shared V: evaluate tr(V²)/2 - 1/4 + xᵀVx without repeating the matrix.
         # The complex interference means use a transpose, not a conjugate transpose.

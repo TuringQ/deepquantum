@@ -9,10 +9,11 @@ from torch import nn
 
 import deepquantum.photonic as dqp
 
-from ..gate import Displacement
+from ..gradient import _loss_readout
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell import gkp_bell as gkp_bell
-from ._diagnostics import bosonic_moments, fock_moments
+from ._checkpoint import check_buffers, prepare_buffers
+from ._diagnostics import bosonic_moments, displaced_trace, fock_moments
 from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
 from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
@@ -48,13 +49,8 @@ def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Ten
         if direct is not None:
             return direct
     dm = state.to_dm()
-    values = []
-    # Trace rho D(alpha), contracting only one displacement, not D rho D†.
-    for k, phase in zip(freq, (math.pi / 2, math.pi), strict=True):
-        angle = torch.tensor(phase, dtype=k.dtype, device=k.device)
-        kernel = Displacement([k / math.sqrt(2), angle]).get_bargmann()
-        joint = dm.polyexp.tensor_product(kernel)
-        values.append(joint.contract([(0, 3), (1, 2)]).evaluate())
+    # Cartesian axes keep the orthogonal field exactly zero at complete loss.
+    values = [displaced_trace(dm, k) for k in freq.diag().unbind()]
     return torch.stack(values, -1), *dm.photon_number_mean_var()
 
 
@@ -80,6 +76,12 @@ def gkp_quality(
         raise ValueError('Grid diagnostics require one mode')
     if frequencies is None:
         frequencies = getattr(state, '_gkp_frequencies', _SQUARE)
+    return _quality(state, frequencies)
+
+
+@_loss_readout
+def _quality(state, frequencies) -> dict:
+    """Differentiate the complete diagnostic, including the final contrast."""
     if isinstance(state, BosonicState):
         _check_units(state)
         freq = _frequencies(frequencies, state.cov)
@@ -323,7 +325,7 @@ class GKPResource(nn.Module):
         if bosonic and (backend in (None, 'bargmann') or self.metadata['task'] == 'fock'):
             self.state = self.to_dm('import')
         elif not bosonic and backend == 'bosonic':
-            self.state = bargmann_to_bosonic(state)
+            self.state = bargmann_to_bosonic(state, max_memory=self.max_memory)
             self.conversions.append(
                 ('dm' if state.den_mat else 'ket', 'bosonic', 'import', state.polyexp.nlin, self.state.weight.shape[1])
             )
@@ -335,6 +337,8 @@ class GKPResource(nn.Module):
             if bosonic:
                 self.state = BosonicState([state.cov, state.mean, state.weight], cutoff=state.cutoff)
                 self.state._gkp_finite = getattr(state, '_gkp_finite', False)
+                if fields := getattr(state, '_loss_fields', None):
+                    self.state._loss_fields = fields
             else:
                 self.state = state._reindexed(state.polyexp)
         if self.state is not state:
@@ -406,12 +410,15 @@ class GKPResource(nn.Module):
             'unit_scale': getattr(self.state, '_gkp_scale', None),
         }
 
-    def set_extra_state(self, record: dict) -> None:
-        """Restore a record into a compatible native representation."""
-        if record['version'] != 1 or record['metadata']['backend'] != self.backend:
+    def _check_record(self, record: dict) -> None:
+        if record.get('version') != 1 or record['metadata']['backend'] != self.backend:
             raise ValueError('Incompatible GKP checkpoint version or backend')
         if record['den_mat'] != getattr(self.state, 'den_mat', None):
             raise ValueError('GKP checkpoint ket/density mismatch')
+
+    def set_extra_state(self, record: dict) -> None:
+        """Restore a record into a compatible native representation."""
+        self._check_record(record)
         self.metadata = record['metadata'].copy()
         self.conversions = list(record['conversions'])
         self.max_memory = _min_memory(self.max_memory, record['max_memory'])
@@ -425,22 +432,19 @@ class GKPResource(nn.Module):
         if isinstance(self.state, BosonicState):
             self.state._gkp_scale = record['unit_scale']
 
+    def _check_checkpoint(self, state_dict, prefix, assign):
+        record = state_dict.get(prefix + '_extra_state')
+        if record is not None:
+            self._check_record(record)
+        finite = record['finite'] if record is not None else getattr(self.state, '_gkp_finite', False)
+        check_buffers(self.state, state_dict, prefix + 'state.', assign, finite)
+        check_buffers(self, state_dict, prefix, assign)
+
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
-        # A normal load casts into the destination dtype. Reject an unsafe
-        # conversion before changing any receiving tensors or calibration.
-        record = state_dict.get(prefix + '_extra_state', {})
-        if (
-            isinstance(self.state, BargmannState)
-            and record.get('finite', self.state._gkp_finite)
-            and not local_metadata.get('assign_to_params_buffers', False)
-            and (coeff := state_dict.get(prefix + 'state.coeff_c')) is not None
-        ):
-            self.state._check_comb_precision(coeff, self.state.coeff_c.real.dtype)
-        # The bridge broadcasts a shared covariance along the component axis.
-        # Materialize writable buffers only on restore, not on every conversion.
-        for name, tensor in self.state.named_buffers(recurse=False):
-            if 0 in tensor.stride():
-                setattr(self.state, name, tensor.contiguous())
+        assign = local_metadata.get('assign_to_params_buffers', False)
+        self._check_checkpoint(state_dict, prefix, assign)
+        prepare_buffers(self.state, state_dict, prefix + 'state.', assign)
+        prepare_buffers(self, state_dict, prefix, assign)
         if prefix + '_extra_state' not in state_dict:
             warnings.warn('Legacy GKP checkpoint lacks calibration. Keeping the receiving metadata.', stacklevel=3)
             state_dict[prefix + '_extra_state'] = self.get_extra_state()

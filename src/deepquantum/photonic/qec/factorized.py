@@ -8,6 +8,7 @@ from torch import nn
 
 from ..qmath import _moment_wires, _project_quadrature_moments
 from ..state import BargmannState, _memory_bytes, _min_memory
+from ._checkpoint import check_buffers, prepare_buffers
 from ._comb_sums import (
     _bell_quadratures,
     _bell_statistics,
@@ -163,6 +164,21 @@ class FactorizedBell(nn.Module):
         self.target_accuracy = record['target_accuracy']
         self.estimated_error = record['estimated_error']
         self._set_support()
+
+    def _check_checkpoint(self, state_dict, prefix, assign):
+        record = state_dict.get(prefix + '_extra_state')
+        if record is not None and record.get('method') not in ('qunaught_bs', 'controlled'):
+            raise ValueError('Incompatible factorized Bell checkpoint')
+        check_buffers(self, state_dict, prefix, assign)
+        width = state_dict.get(prefix + 'width')
+        if width is not None and assign and width.dtype != torch.double:
+            raise ValueError('Factorized Bell states require double precision')
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        assign = local_metadata.get('assign_to_params_buffers', False)
+        self._check_checkpoint(state_dict, prefix, assign)
+        prepare_buffers(self, state_dict, prefix, assign)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
 
     def _moments(self):
         return _input_moments(self.width, self._radius, self._center, self._envelope, self._overlap)

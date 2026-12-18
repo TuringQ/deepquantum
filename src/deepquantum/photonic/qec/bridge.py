@@ -7,11 +7,13 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
-from ..state import BargmannState, BosonicState
+from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 
 
 def _copy_calibration(source, result):
     """A change of representation leaves the calibrated grid unchanged."""
+    if fields := getattr(source, '_loss_fields', None):
+        result._loss_fields = fields
     if hasattr(source, '_gkp_frequencies'):
         result._gkp_frequencies = source._gkp_frequencies
     if getattr(source, '_gkp_finite', False):
@@ -123,7 +125,7 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     return _copy_calibration(state, BargmannState(poly, den_mat=True, cutoff=state.cutoff))
 
 
-def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
+def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = None) -> BosonicState:
     """Convert an exponential Bargmann state to a sum of Gaussians without a Fock cutoff.
 
     Kets are promoted to density operators, including all coherent cross terms.
@@ -131,14 +133,24 @@ def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
 
     Args:
         state: Bargmann ket or density operator in the current photonic units.
+        max_memory: Optional dense buffer limit in bytes or with units, combined
+            with the input budget. Excludes temporary storage and autograd.
 
     Raises:
+        MemoryError: A new density or Bosonic output would exceed the limit.
         ValueError: The kernel needs auxiliary derivatives, a complex or nonpositive
             covariance, or coefficients outside the working precision.
     """
     if state.polyexp.naux:
         raise ValueError('Auxiliary derivatives cannot be represented by a plain BosonicState')
-    dm = state.to_dm()
+    budget = _min_memory(state._max_memory, _memory_bytes(max_memory))
+    dm = state.to_dm(max_memory=budget)
+    if budget is not None:
+        # Each term has a real covariance, a complex mean and a complex weight.
+        n = 2 * dm.nmode
+        size = dm.coeff_c.numel() * (n * n + 2 * n + 2) * dm.mat_a.real.element_size()
+        if size > budget:
+            raise MemoryError(f'Bosonic state requires {size} bytes, exceeding max_memory={budget}')
     if not state.den_mat and bool((dm.coeff_c.count_nonzero(1) != state.coeff_c.count_nonzero(1).square()).any()):
         raise ValueError('Ket outer product underflow; use higher precision or keep the original ket')
     scale = 2 * dqp.kappa**2 / dqp.hbar
@@ -155,4 +167,6 @@ def bargmann_to_bosonic(state: BargmannState) -> BosonicState:
     linear = basis.mH @ dm.vec_b.unsqueeze(-1)
     x = gamma.to(linear.dtype) @ linear
     weight = _weight(dm.coeff_c, (x * linear).sum((-2, -1)) / 2 - log_det)
-    return _copy_calibration(state, BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))
+    result = _copy_calibration(state, BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))
+    result._max_memory = budget
+    return result
