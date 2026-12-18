@@ -4361,10 +4361,10 @@ class QumodeCircuit(Operation):
         self.add(uany)
 
     def clements(self, unitary: Any, wires: int | list[int] | None = None, minmax: list[int] | None = None) -> None:
-        """Add the Clements architecture of the unitary matrix.
+        """Implement a unitary on consecutive wires using the ``'cssr'`` Clements decomposition.
 
-        This is equivalent to ``any``, using `'cssr'`-type Clements decomposition.
-        When ``basis`` is ``False``, this implementation is much faster.
+        The mesh applies two-mode MZIs followed by single-mode phase shifts. Gate angles use the
+        circuit's floating-point precision and device when available.
         """
         if wires is None:
             if minmax is None:
