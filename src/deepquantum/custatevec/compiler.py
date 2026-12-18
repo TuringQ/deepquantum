@@ -230,6 +230,35 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     gradient_kinds: list[int] = []
     generator_coeffs: list[float] = []
 
+    def emit(
+        opcode: int,
+        target_bits: tuple[int, ...],
+        control_bits: tuple[int, ...],
+        *,
+        matrix: torch.Tensor | None = None,
+        permutation: tuple[int, ...] = (),
+        diagonal: tuple[complex, ...] = (),
+        angle: float = 0.0,
+        pauli: tuple[int, ...] = (),
+        slot: int = -1,
+        scale: float = 1.0,
+        gradient_kind: int = GRAD_NONE,
+        generator_coeff: float = 0.0,
+    ) -> None:
+        """Append one complete instruction to the native executor's parallel arrays."""
+        opcodes.append(opcode)
+        targets.append(target_bits)
+        controls.append(control_bits)
+        matrices.append(matrix)
+        permutations.append(permutation)
+        diagonals.append(diagonal)
+        angles.append(angle)
+        paulis.append(pauli)
+        parameter_indices.append(slot)
+        parameter_scales.append(scale)
+        gradient_kinds.append(gradient_kind)
+        generator_coeffs.append(generator_coeff)
+
     expanded = ((index, gate) for index, op in enumerate(circuit.operators) for gate in _expand_gate(op))
     for index, gate in expanded:
         gate_type = type(gate)
@@ -260,23 +289,17 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
             if not isinstance(theta, torch.Tensor) or theta.numel() != 1 or len(wires) != 1:
                 raise _error(index, gate, 'phase shift requires one scalar tensor and one target')
             scale = -1.0 if gate.inv_mode else 1.0
-            opcodes.append(OP_PHASE)
-            targets.append(target_bits)
-            controls.append(control_bits)
-            matrices.append(None)
-            permutations.append(())
-            diagonals.append(())
-            paulis.append(())
-            parameter_scales.append(scale)
-            generator_coeffs.append(scale)
             slot = encoding.scalar_slot(gate)
-            parameter_indices.append(slot)
-            if slot >= 0:
-                angles.append(0.0)
-                gradient_kinds.append(GRAD_PHASE)
-            else:
-                angles.append(float(theta.detach().cpu()) * scale)
-                gradient_kinds.append(GRAD_NONE)
+            emit(
+                OP_PHASE,
+                target_bits,
+                control_bits,
+                angle=0.0 if slot >= 0 else float(theta.detach().cpu()) * scale,
+                slot=slot,
+                scale=scale,
+                gradient_kind=GRAD_PHASE if slot >= 0 else GRAD_NONE,
+                generator_coeff=scale,
+            )
             continue
 
         if gate_type in _PAULI or gate_type is Rxy:
@@ -294,23 +317,17 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
                 scale *= 0.5
             slot = encoding.scalar_slot(gate)
             for labels in groups:
-                opcodes.append(OP_PAULI_ROTATION)
-                targets.append(target_bits)
-                controls.append(control_bits)
-                matrices.append(None)
-                permutations.append(())
-                diagonals.append(())
-                parameter_indices.append(slot)
-                if slot >= 0:
-                    angles.append(0.0)
-                    gradient_kinds.append(GRAD_PAULI_GENERATOR)
-                    generator_coeffs.append(-0.5 * scale)
-                else:
-                    angles.append(float(-0.5 * scale * theta.detach().cpu()))
-                    gradient_kinds.append(GRAD_NONE)
-                    generator_coeffs.append(0.0)
-                paulis.append(tuple(reversed(labels)))
-                parameter_scales.append(scale)
+                emit(
+                    OP_PAULI_ROTATION,
+                    target_bits,
+                    control_bits,
+                    angle=0.0 if slot >= 0 else float(-0.5 * scale * theta.detach().cpu()),
+                    pauli=tuple(reversed(labels)),
+                    slot=slot,
+                    scale=scale,
+                    gradient_kind=GRAD_PAULI_GENERATOR if slot >= 0 else GRAD_NONE,
+                    generator_coeff=-0.5 * scale if slot >= 0 else 0.0,
+                )
             continue
 
         if gate_type is Identity:
@@ -341,18 +358,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
                 target_bits = _custatevec_bits(circuit.nqubit, wires[control_count:])
             if permutation:
                 opcode = OP_PERMUTATION
-        opcodes.append(opcode)
-        permutations.append(permutation)
-        diagonals.append(diagonal)
-        targets.append(target_bits)
-        controls.append(control_bits)
-        matrices.append(matrix)
-        angles.append(0.0)
-        paulis.append(())
-        parameter_indices.append(-1)
-        parameter_scales.append(1.0)
-        gradient_kinds.append(GRAD_NONE)
-        generator_coeffs.append(0.0)
+        emit(opcode, target_bits, control_bits, matrix=matrix, permutation=permutation, diagonal=diagonal)
 
     observable_paulis, observable_bits = (
         compile_pauli_observables(circuit.nqubit, tuple(circuit.observables), require_circuit_register=True)
