@@ -72,10 +72,29 @@ print(lossy.photon_number_mean_var())
 
 `for_circuit(loss=True)` 仅在传入有损光路前把 Bargmann Ket 提升为密度核，不改变原态。
 给光路设置 `den_mat=True` 无法替代这一步，光路会根据原生输入确定表示。
-在 `loss_t(0, encode=True)` 的透射率为零时，`gkp_quality` 和 `GKPProduct` 会保留计算单边导数所需的场信息。
+单个 `loss_t(0, encode=True)` 的透射率为零时，`gkp_quality` 和 `GKPProduct` 会保留计算单边导数所需的场信息。
 对 Bosonic 线路，直接用 `dqp.BosonicState(output)` 包装线路返回的三个张量。先分离张量或转成数组会断开梯度。
 对含有线性场响应的观测量，功率导数可能发散。例如，完全损耗时相干态特征函数的虚部可有无穷大的斜率。
 Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。
+
+若两条独立光路共享同一透射率 $T=\cos^2(\theta/2)$，在完全损耗处应将同一个耦合角传给两条光路的 `loss`。
+这样保留了场振幅的符号。对最终标量调用 `dqp.transmittance_grad`，可以计入分别对两个 `loss_t` 求导时遗漏的交叉项。
+下面计算两个位移 GKP 态的 $\operatorname{Re}\langle e^{i(q_1+q_2)}\rangle$ 在 $T=0$ 处的右导数。
+
+```python
+def attenuated_grid(angle):
+    source = dqp.GKPResource('0', squeezing_db=8, backend='bargmann')
+    circuit = dqp.QumodeCircuit(1, source.for_circuit(loss=True))
+    circuit.d(0, 0.5, 0.0)
+    circuit.loss(0, encode=True)
+    return circuit.double()(angle)
+
+
+angle = torch.tensor([math.pi], dtype=torch.double, requires_grad=True)
+grids = dqp.qec.GKPProduct(attenuated_grid(angle), attenuated_grid(angle))
+signal = grids.characteristic([1.0, 1.0, 0.0, 0.0]).real.sum()
+print(dqp.transmittance_grad(signal, angle).item())  # 约 -1.95988
+```
 
 经过光路后，输出态可能已失去原来的晶格标定。`gkp_quality` 对没有标定的输入默认使用方格量子比特的频率。
 例如，若要沿原坐标比较 qunaught 在相移前后的对比度，请显式沿用输入频率。
@@ -136,11 +155,17 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 重新包装同一个 qunaught 原生对象时会保留诊断频率。仅保存 `resource.state.state_dict()` 会丢失制备记录，跨晶格恢复时需要显式指定 `frequencies`。
 恢复有限能量 Bargmann 资源时，如果接收对象的精度会使梳齿系数下溢，加载会报错。可先将接收对象转为 `torch.double`。
 恢复 Bosonic 资源时，若均值或权重含非零虚部，请使用复数接收缓冲区。若制备概率极小，请使用足以保留该概率的精度。
-默认加载会在复制前拒绝丢弃虚部或将正概率转换为零的写入。若希望沿用检查点张量的精度和设备，可使用 `load_state_dict(saved, assign=True)`。
+从 Bargmann 转换到 Bosonic 后，极小的干涉权重仍可能决定高次谐波的幅度。
+若 `.float()`、`.to(torch.float32)` 或默认加载检查点会使非零权重分量落到目标类型的最小正规数以下，或使正制备概率变成零，资源和组合会在修改前报错。
+此时请保留双精度。默认加载也会拒绝丢弃虚部的写入。若希望沿用检查点张量的精度和设备，可使用 `load_state_dict(saved, assign=True)`。
 检查点恢复的是固定的光学状态。若接收对象由可训练参数计算得到，加载会解除原计算图的关联，避免错误沿用旧参数的梯度。
 继续训练时，保存并恢复压缩度、逻辑角度等可训练参数及优化器状态，然后在前向计算中重新制备资源。
 
 ## 组合资源与转换表示
+
+对单模 Fock 张量构造的 `BargmannState`，`gkp_quality` 和 `GKPProduct.characteristic` 按输入张量的实际维数计算位移期望。
+原始 Ket 可以直接收缩，无需构造密度矩阵。改变默认读出参数 `cutoff` 不会截短已输入的系数。
+比较同一个态的两种读出时，请先归一化输入，并让 `characteristic` 的方向和频率与稳定子一致。
 
 ```python
 bell_bs = dqp.qec.gkp_bell(10)

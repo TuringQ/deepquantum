@@ -1169,6 +1169,19 @@ def gaussian_contract(
         ``(K, n)``, ``factor`` has shape ``(K,)`` and ``keep`` lists the original indices of the
         kept variables, in their original order.
     """
+    mat_a, vec_b, factor, exponent, remaining = _gaussian_contract_terms(mat_a, vec_b, pairs, log_scale)
+    if exponent is not None:
+        # A small determinant prefactor can keep the final result representable
+        # even when exp(exponent) alone would overflow.
+        half = (exponent / 2).exp()
+        factor = factor * half * half
+    return mat_a, vec_b, factor, remaining
+
+
+def _gaussian_contract_terms(
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]], log_scale: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, list[int]]:
+    """Keep the determinant prefactor and exponent separate for scaled polynomial evaluation."""
     nvar = mat_a.shape[-1]
     first = [int(i) for i, _ in pairs]
     second = [int(j) for _, j in pairs]
@@ -1212,12 +1225,7 @@ def gaussian_contract(
         exponent = term if exponent is None else exponent + term
         factor = factor / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
-    if exponent is not None:
-        # A small determinant prefactor can keep the final result representable
-        # even when exp(exponent) alone would overflow.
-        half = (exponent / 2).exp()
-        factor = factor * half * half
-    return mat_a, vec_b, factor, remaining
+    return mat_a, vec_b, factor, exponent, remaining
 
 
 # Fock coefficient recurrence

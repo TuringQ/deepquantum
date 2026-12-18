@@ -893,6 +893,11 @@ class BargmannState(nn.Module):
                 self._check_product(True)
                 polyexp = polyexp.tensor_product(polyexp.conj())
             value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
+        return self._real_norm(value)
+
+    @staticmethod
+    def _real_norm(value: torch.Tensor) -> torch.Tensor:
+        """Discard trace roundoff only after validating the complex result."""
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(value.real.dtype).eps * (1 + value.real.abs())
@@ -1303,8 +1308,26 @@ class BosonicState(nn.Module):
             cutoff = 5
         self.cutoff = cutoff
 
+    @staticmethod
+    def _check_weight_precision(weight: torch.Tensor, target: torch.dtype) -> None:
+        """Keep interference weights in the normal range of a narrower dtype."""
+        if not weight.real.is_floating_point() or not target.is_floating_point:
+            return
+        if torch.finfo(target).tiny > torch.finfo(weight.real.dtype).tiny:
+            # A complex mean can amplify even the rounding of a subnormal weight
+            # into a visible change in a higher harmonic.
+            values = weight.detach()
+            if values.is_complex():
+                values = torch.view_as_real(values.resolve_conj())
+            if ((values != 0) & (values.abs() < torch.finfo(target).tiny)).any():
+                raise ValueError('Bosonic weights would underflow. Keep the state in double precision')
+
+    def _check_cast(self, fn: Any) -> None:
+        # apply_complex_fix chooses the precision of both tensors from the mean.
+        self._check_weight_precision(self.weight, fn(self.mean.real.new_empty(0)).real.dtype)
+
     def _apply(self, fn: Any) -> 'BosonicState':
-        tensors_dict = {}
+        self._check_cast(fn)
         names = ['mean', 'weight']
         tensors_dict = {name: tensor for name in names if (tensor := self._buffers.pop(name)) is not None}
         super()._apply(fn)

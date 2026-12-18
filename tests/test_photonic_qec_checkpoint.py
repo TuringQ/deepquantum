@@ -1,6 +1,7 @@
 """Optical checkpoint validation across shared, wrapped and native GKP sources."""
 
 import io
+import math
 
 import pytest
 import torch
@@ -160,6 +161,64 @@ def test_bosonic_checkpoint_preserves_interference_or_rejects_before_copy(device
     assert mean.count_nonzero() == 0
     target.load_state_dict(saved, assign=True)
     torch.testing.assert_close(receiver.quality()['stabilizers'], gkp_quality(ket)['stabilizers'])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('label,db,amp,order', [('1', 8, 1e-4, 3), ('0', 9, 0.15, 2)])
+def test_bosonic_weight_underflow_keeps_higher_harmonics_and_other_factors(device, label, db, amp, order):
+    # The 9 dB case leaves nonzero subnormal weights, but changes the second harmonic by almost 2%.
+    ket = GKPResource(label, squeezing_db=db, amp_cutoff=amp, backend='bargmann').to(device)
+    source = GKPResource(ket.state, backend='bosonic')
+    state = source.state
+    k = [0.0, 2 * order * math.sqrt(math.pi)]
+    reference = GKPProduct(ket).characteristic(k)
+    assert reference.abs().item() > 0.01
+    zero = torch.tensor([1, 0], device=device, dtype=torch.cdouble)
+    first = dqp.BargmannState(zero, nmode=1)
+    product = GKPProduct(first, source)
+    before = _snapshot(product)
+    for module in (state, source, product):
+        with pytest.raises(ValueError, match='weights would underflow'):
+            module.float()
+    for name, tensor in product.named_buffers():
+        torch.testing.assert_close(tensor, before[name], atol=0, rtol=0)
+    torch.testing.assert_close(GKPProduct(source).characteristic(k), reference)
+
+    # The receiving buffers are complex, but complex64 still loses interference terms.
+    cov = state.cov.float().clone()
+    mean = torch.zeros_like(state.mean, dtype=torch.cfloat)
+    weights = torch.full_like(state.weight, 1 / state.weight.shape[-1], dtype=torch.cfloat)
+    receiver = GKPResource(dqp.BosonicState([cov, mean, weights]), backend='bosonic')
+    target = GKPProduct(dqp.BargmannState(zero.flip(0), nmode=1), receiver)
+    saved = _snapshot(target)
+    with pytest.raises(ValueError, match='weights would underflow'):
+        target.load_state_dict(before)
+    for name, tensor in target.named_buffers():
+        torch.testing.assert_close(tensor, saved[name], atol=0, rtol=0)
+    target.load_state_dict(before, assign=True)
+    torch.testing.assert_close(GKPProduct(receiver).characteristic(k), reference)
+    native = GKPResource(label, squeezing_db=db, amp_cutoff=amp, backend='bosonic').to(device)
+    expected = GKPProduct(native).characteristic(k)
+    torch.testing.assert_close(GKPProduct(native.float()).characteristic(k), expected, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_probability_cast_checks_all_factors_before_mutating(device):
+    def resource(p):
+        return GKPResource(dqp.BargmannState([1]).double().to(device), probability=p)
+
+    first, last = resource(1e-5), resource(1e-50)
+    product = GKPProduct(first, last)
+    before = _snapshot(product)
+    with pytest.raises(ValueError, match='probability'):
+        last.float()
+    with pytest.raises(ValueError, match='probability'):
+        product.to(torch.float32)
+    for name, tensor in product.named_buffers():
+        torch.testing.assert_close(tensor, before[name], atol=0, rtol=0)
+    first.float()
+    assert first.probability.dtype == torch.float32
+    assert first.probability.item() == pytest.approx(1e-5)
 
 
 @pytest.mark.parametrize('previous', [None, 0.2])

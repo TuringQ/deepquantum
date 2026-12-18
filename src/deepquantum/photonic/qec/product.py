@@ -13,7 +13,13 @@ from ..qmath import _moment_wires, _project_quadrature_moments
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell_moments import bell_characteristic
 from ._checkpoint import check_buffers, isolate_buffer_views, prepare_buffers, same_record
-from ._diagnostics import _xxpp_frequencies, bosonic_characteristic, bosonic_moments, displaced_trace
+from ._diagnostics import (
+    _xxpp_frequencies,
+    bosonic_characteristic,
+    bosonic_moments,
+    displaced_trace,
+    fock_characteristic,
+)
 from ._grid import grid_characteristic
 from .bridge import _check_units, bosonic_to_bargmann
 from .factorized import FactorizedBell
@@ -53,6 +59,10 @@ def _characteristic(state, k):
         # The trace is real. A residual imaginary part can reintroduce an
         # odd field derivative into the real characteristic at full loss.
         return bosonic_characteristic(state.weight, center, var) / state.weight.sum(-1).real
+    if state.polyexp.naux:
+        direct = fock_characteristic(state, k)
+        if direct is not None:
+            return direct
     k = k.to(state.vec_b.real.dtype)
     if state._is_gkp_grid():
         return grid_characteristic(state, k)
@@ -60,7 +70,7 @@ def _characteristic(state, k):
         return bell_characteristic(state, k)
 
     dm = state.to_dm()
-    return displaced_trace(dm, k) / dm.norm()
+    return displaced_trace(dm, k, normalize=True)
 
 
 class GKPProduct(nn.Module):
@@ -117,8 +127,10 @@ class GKPProduct(nn.Module):
         # A factor may also belong to a circuit. Check precision for every
         # protected source before changing any of those shared modules.
         for factor in self.factors:
+            if isinstance(factor, GKPResource):
+                factor._check_probability_cast(fn)
             state = factor.state if isinstance(factor, GKPResource) else factor
-            if isinstance(state, FactorizedBell):
+            if isinstance(state, (FactorizedBell, BosonicState)):
                 state._check_cast(fn)
             elif isinstance(state, BargmannState) and state._gkp_finite:
                 c = state.coeff_c
@@ -258,8 +270,10 @@ class GKPProduct(nn.Module):
                 vectors[0].flatten() if len(vectors) == 1 else torch.stack(vectors).flatten(1)
             )
             result = result * (values if values.ndim == 0 else values.prod())
-        if not torch.isfinite(result).all():
-            raise ValueError('Nonfinite characteristic function. Check local weights and numerical precision')
+        # A normalized expectation of a unitary has magnitude at most one.
+        # Mixed products can include factors evaluated in single precision.
+        if not (result.abs() <= 1 + 100 * torch.finfo(torch.float32).eps).all():
+            raise ValueError('Invalid characteristic magnitude. Check local weights and numerical precision')
         return result
 
     def _moments(self, wires, quadratures, diagonal=False):

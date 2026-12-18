@@ -4,8 +4,10 @@ import math
 
 import pytest
 import torch
+from scipy.special import eval_genlaguerre, eval_laguerre
 
 import deepquantum.photonic as dqp
+from deepquantum.photonic import bargmann
 from deepquantum.photonic.qec import GKPProduct, GKPResource, _diagnostics, gkp_quality
 from deepquantum.photonic.qec._diagnostics import _fixed_displacements, bosonic_moments, fock_moments
 
@@ -221,6 +223,16 @@ def test_fock_moments_match_batched_kernel(device, dtype):
     torch.testing.assert_close(_moments(dm, freq), _kernel_reference(dm, freq), atol=1e-5, rtol=1e-5)
 
 
+def _oscillator_waves(x, n):
+    first = math.pi**-0.25 * (-x.square() / 2).exp()
+    second = math.sqrt(2) * x * first
+    yield first
+    yield second
+    for j in range(1, n - 1):
+        first, second = second, (math.sqrt(2) * x * second - math.sqrt(j) * first) / math.sqrt(j + 1)
+        yield second
+
+
 def test_high_fock_coherences_from_quadrature_integrals():
     # Avoid a truncated exponential of the ladder matrices, particularly at the upper edge.
     n = 100
@@ -230,16 +242,136 @@ def test_high_fock_coherences_from_quadrature_integrals():
     freq = psi.real.new_tensor([2 * math.sqrt(math.pi), 1.86])
     stabilizers, mean, var = _moments(dm, freq)
     x = torch.linspace(-22, 22, 2049, dtype=torch.double)
-    waves = [math.pi**-0.25 * (-x.square() / 2).exp()]
-    waves.append(math.sqrt(2) * x * waves[0])
-    for j in range(1, n - 1):
-        waves.append((math.sqrt(2) * x * waves[j] - math.sqrt(j) * waves[j - 1]) / math.sqrt(j + 1))
+    waves = list(_oscillator_waves(x, n))
     for axis, k in enumerate(freq):
         wave = sum(psi[j] * (-1j) ** (axis * j) * waves[j] for j in (n - 4, n - 1))
         expected = torch.trapezoid(wave.abs().square() * (1j * k * x).exp(), x)
         torch.testing.assert_close(stabilizers[0, axis], expected, atol=1e-11, rtol=0)
     assert mean.item() == pytest.approx(96 * 0.36 + 99 * 0.64)
     assert var.item() == pytest.approx(9 * 0.36 * 0.64)
+
+
+def test_scaled_fock_harmonic_with_one_probe_memory_budget(monkeypatch):
+    # exp(-55**2 / 4) underflows even in float64, but the harmonic is about 0.041.
+    x = torch.linspace(-35, 35, 4097, dtype=torch.double)
+    wave = list(_oscillator_waves(x, 401))[-1]
+    k = torch.tensor(55.0, dtype=torch.double, requires_grad=True)
+    expected = torch.trapezoid(wave.square() * (1j * k * x).exp(), x)
+    state = dqp.BargmannState([400]).double()
+    circuit = dqp.QumodeCircuit(1, state)
+    circuit.ps(0, 0.25)
+    evolved = circuit.double()()
+    monkeypatch.setattr(bargmann, '_max_work_bytes', 40 << 20)
+    actual = gkp_quality(state, frequencies=(55.0, 55.0))['stabilizers']
+    torch.testing.assert_close(actual, expected.expand_as(actual), atol=1e-11, rtol=0)
+    chi = GKPProduct(evolved).characteristic([k, 0.0])[0]
+    torch.testing.assert_close(chi, expected, atol=1e-11, rtol=0)
+    slope = torch.autograd.grad(chi.real, k)[0]
+    torch.testing.assert_close(slope, torch.autograd.grad(expected.real, k)[0], atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('n,dtype', [(30, torch.cfloat), (96, torch.cdouble)])
+def test_fock_displacement_is_independent_of_readout_cutoff(device, n, dtype):
+    # A Fock lift stores the full tensor even if the default readout cutoff is 5.
+    psi = torch.zeros(n + 1, device=device, dtype=dtype)
+    psi[-1] = 1
+    rho = torch.outer(psi, psi.conj())
+    radius = 2 * math.sqrt(math.pi)
+    x = radius**2 / 2
+    expected = math.exp(-x / 2) * eval_laguerre(n, x)
+    slope = -radius * (expected / 2 + math.exp(-x / 2) * eval_genlaguerre(n - 1, 1, x))
+    direction = torch.tensor([0.6, -0.8], device=device, dtype=torch.double)
+    tol = 2e-5 if dtype == torch.cfloat else 1e-10
+    for data, cutoff in ((psi, None), (rho, None), (rho, n + 4)):
+        state = dqp.BargmannState(data, nmode=1, den_mat=data.ndim == 2, cutoff=cutoff)
+        stabilizers = gkp_quality(state)['stabilizers']
+        torch.testing.assert_close(stabilizers, torch.full_like(stabilizers, expected), atol=tol, rtol=0)
+        k = (radius * direction).requires_grad_()
+        value = GKPProduct(state).characteristic(k)
+        torch.testing.assert_close(value, value.new_tensor([expected]), atol=tol, rtol=0)
+        torch.testing.assert_close(torch.autograd.grad(value.real.sum(), k)[0], slope * direction, atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('dtype,n,k', [(torch.cfloat, 128, 21.0), (torch.cdouble, 96, 2 * math.sqrt(math.pi))])
+def test_fock_phase_and_loss_characteristic_gradients(device, dtype, n, k):
+    # Pure loss thins |n> binomially. Rotation leaves the number state unchanged.
+    psi = torch.zeros(n + 1, device=device, dtype=dtype)
+    psi[-1] = 1
+    state = dqp.BargmannState(torch.outer(psi, psi.conj()), nmode=1, den_mat=True)
+    circuit = dqp.QumodeCircuit(1, state)
+    circuit.ps(0, encode=True)
+    circuit.loss_t(0, 0.5, encode=True)
+    params = psi.real.new_tensor([0.25, 0.875], requires_grad=True)
+    out = circuit.to(device=device, dtype=params.dtype)(params)
+    value = GKPProduct(out).characteristic([k, 0.0])
+    x = k**2 / 2
+    expected = math.exp(-x / 2) * eval_laguerre(n, 0.875 * x)
+    slope = -x * math.exp(-x / 2) * eval_genlaguerre(n - 1, 1, 0.875 * x)
+    tol = 3e-5 if dtype == torch.cfloat else 1e-10
+    torch.testing.assert_close(value, value.new_tensor([expected]), atol=tol, rtol=0)
+    stabilizers = gkp_quality(out, frequencies=(k, k))['stabilizers']
+    torch.testing.assert_close(stabilizers, torch.full_like(stabilizers, expected), atol=tol, rtol=0)
+    grad = torch.autograd.grad(value.real.sum(), params)[0]
+    torch.testing.assert_close(grad, params.new_tensor([0, slope]), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize('density', [False, True])
+def test_batched_fock_zero_frequency_coherences_and_gradients(density, monkeypatch):
+    # Independent, unnormalized kets with different quadrature means.
+    psi = torch.tensor([[1, 1j, 0], [2, 2, 0]], dtype=torch.cdouble, requires_grad=True)
+    data = psi[..., None] * psi.conj()[:, None, :] if density else psi
+    state = dqp.BargmannState(data, nmode=1, den_mat=density)
+    monkeypatch.setattr(state, 'to_dm', lambda: pytest.fail('Unexpected outer product'))
+    chi = GKPProduct(state).characteristic
+    k = torch.zeros(2, dtype=torch.double, requires_grad=True)
+    value, tangent = torch.func.jvp(chi, (k,), (k.new_tensor([2, -1]),))
+    torch.testing.assert_close(value, torch.ones_like(value))
+    torch.testing.assert_close(tangent, value.new_tensor([-1j, 2j]) / math.sqrt(2))
+    torch.testing.assert_close(torch.autograd.grad(chi(k).imag.sum(), k)[0], torch.ones_like(k) / math.sqrt(2))
+    assert torch.autograd.grad(chi([0.8, -0.2]).real.sum(), psi)[0].abs().sum() > 0
+
+
+def test_fock_product_rejects_invalid_trace_and_magnitude():
+    for weights, message in (([1j, 1], 'imaginary'), ([2, -1], 'magnitude')):
+        rho = torch.tensor(weights, dtype=torch.cdouble).diag()
+        state = dqp.BargmannState(rho, nmode=1, den_mat=True)
+        with pytest.raises(ValueError, match=message):
+            GKPProduct(state).characteristic([1.0, 0.0])
+
+
+def test_fock_coherence_after_trainable_squeezing_and_rotation():
+    # <exp(i(q X + p P))> for (|0> + i |1>) / sqrt(2), evaluated in the input frame.
+    ket = dqp.BargmannState(torch.tensor([1, 1j], dtype=torch.cdouble) / math.sqrt(2), nmode=1)
+    params = torch.tensor([0.18, 0.31], dtype=torch.double, requires_grad=True)
+    r, theta = params
+    circuit = dqp.QumodeCircuit(1, ket)
+    circuit.s(0, r, 0.0)
+    circuit.ps(0, theta)
+    value = GKPProduct(circuit.double()()).characteristic([1.0, 0.0])[0]
+    q, p = (-r).exp() * theta.cos(), -r.exp() * theta.sin()
+    x = (q.square() + p.square()) / 4
+    expected = (-x).exp() * (1 - x + 1j * p / math.sqrt(2))
+    torch.testing.assert_close(value, expected)
+    for part in ('real', 'imag'):
+        grad = torch.autograd.grad(getattr(value, part), params, retain_graph=True)[0]
+        reference = torch.autograd.grad(getattr(expected, part), params, retain_graph=True)[0]
+        torch.testing.assert_close(grad, reference)
+
+
+def test_rectangular_pair_coefficients_retain_diagonal_derivatives():
+    # Compare at a vanishing quadratic term with the general low-order Hermite recurrence.
+    matrix = torch.tensor([[[0, 0.6j], [0.6j, -0.2]]], dtype=torch.cdouble, requires_grad=True)
+    linear = matrix.new_tensor([[0.4, -0.7j]])
+    scale = matrix.new_tensor([0.9])
+    shape = (5, 3)
+    actual = _diagnostics._pair_coefficients(shape, linear, scale, matrix)
+    reference = bargmann._fock_coefficients(matrix, linear, scale, shape)
+    torch.testing.assert_close(actual, reference)
+    grad = torch.autograd.grad(actual.real.sum(), matrix)[0]
+    expected = torch.autograd.grad(reference.real.sum(), matrix)[0]
+    torch.testing.assert_close(grad + grad.mT, expected + expected.mT)
 
 
 def test_fock_operator_cache_and_gradients():

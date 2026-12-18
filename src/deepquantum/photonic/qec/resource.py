@@ -44,14 +44,13 @@ def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Ten
     """General path for evolved, mixed and polynomial Bargmann kernels."""
     if state._is_gkp_grid():
         return grid_moments(state, freq)
-    if state.den_mat and state.polyexp.naux == 2:
+    if state.polyexp.naux:
         direct = fock_moments(state, freq)
         if direct is not None:
             return direct
     dm = state.to_dm()
     # Cartesian axes keep the orthogonal field exactly zero at complete loss.
-    values = [displaced_trace(dm, k) for k in freq.diag().unbind()]
-    return torch.stack(values, -1), *dm.photon_number_mean_var()
+    return displaced_trace(dm, freq.diag()), *dm.photon_number_mean_var()
 
 
 def gkp_quality(
@@ -432,6 +431,24 @@ class GKPResource(nn.Module):
         if isinstance(self.state, BosonicState):
             self.state._gkp_scale = record['unit_scale']
 
+    @staticmethod
+    def _check_probability(probability: torch.Tensor, dtype: torch.dtype, prefix: str = '') -> None:
+        if not probability.is_floating_point() or not dtype.is_floating_point:
+            raise ValueError(f'{prefix}probability must be a real floating-point tensor')
+        if not ((probability > 0) & (probability <= 1) & (probability.to(dtype) > 0)).all():
+            raise ValueError(f'{prefix}probability must stay in (0, 1] at {dtype} precision')
+
+    def _check_probability_cast(self, fn):
+        p = self.probability
+        if p is not None:
+            dtype = fn(p.new_empty(0)).dtype
+            if dtype != p.dtype:
+                self._check_probability(p, dtype)
+
+    def _apply(self, fn):
+        self._check_probability_cast(fn)
+        return super()._apply(fn)
+
     def _check_checkpoint(self, state_dict, prefix, assign):
         record = state_dict.get(prefix + '_extra_state')
         if record is not None:
@@ -441,13 +458,9 @@ class GKPResource(nn.Module):
         check_buffers(self, state_dict, prefix, assign)
         probability = state_dict.get(prefix + 'probability')
         if probability is not None:
-            if not probability.is_floating_point():
-                raise ValueError(f'{prefix}probability must be a real floating-point tensor')
             # A missing optional buffer is allocated in the receiving state's precision.
             target = self.probability if self.probability is not None else next(self.state.buffers()).real
-            dtype = probability.dtype if assign else target.dtype
-            if not ((probability > 0) & (probability <= 1) & (probability.to(dtype) > 0)).all():
-                raise ValueError(f'{prefix}probability must stay in (0, 1] at {dtype} precision')
+            self._check_probability(probability, probability.dtype if assign else target.dtype, prefix)
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
         assign = local_metadata.get('assign_to_params_buffers', False)

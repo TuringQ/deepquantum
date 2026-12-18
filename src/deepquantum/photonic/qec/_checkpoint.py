@@ -6,7 +6,7 @@ import warnings
 import torch
 from torch import nn
 
-from ..state import BargmannState
+from ..state import BargmannState, BosonicState
 
 
 def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool, finite: bool = False) -> None:
@@ -23,6 +23,8 @@ def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool
             raise ValueError(f'Cannot restore {prefix}{name} into a real buffer without losing its imaginary part')
         if finite and isinstance(module, BargmannState) and name == 'coeff_c':
             module._check_comb_precision(value, target.real.dtype)
+        if isinstance(module, BosonicState) and name == 'weight':
+            module._check_weight_precision(value, target.real.dtype)
 
 
 def _mark_overlaps(group: list, overlap: set) -> None:
