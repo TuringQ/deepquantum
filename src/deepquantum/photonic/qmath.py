@@ -1663,6 +1663,8 @@ def _weighted_photon_wick(
     vec_b: torch.Tensor,
     paired: list[tuple[int, ...]],
     weight: torch.Tensor | None,
+    *,
+    normal_ordered: bool = True,
 ) -> torch.Tensor:
     """Compute weighted Wick moments without forming an unweighted high power."""
     # Each active mode contributes two nonzero entries, one for each ladder operator.
@@ -1673,7 +1675,7 @@ def _weighted_photon_wick(
         separate = [row for row in paired if row not in joint_set]
         columns = {}
         for group in (separate, joint):
-            values = _weighted_photon_wick(mat_a, vec_b, group, weight)
+            values = _weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
             columns.update(zip(group, values.unbind(-1), strict=True))
         return torch.stack([columns[row] for row in paired], dim=-1)
     if weight is None and not joint:
@@ -1689,7 +1691,12 @@ def _weighted_photon_wick(
     # per variable, leaving 16 exponent bits of headroom in float32. Cap the seed boost at
     # 120 bits. These are range heuristics, not a guarantee for arbitrary orders.
     # The algebraic rescaling cancels identically, so only the shift estimator is detached.
-    bound = vec_b.detach().abs() + ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
+    pair_bound = ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
+    if joint and normal_ordered:
+        # Sparse covariances can make the maximum pair contribution a large overestimate.
+        # Leave up to 112 bits for pair growth without changing the scale of coherent states.
+        pair_bound = torch.maximum(pair_bound.clamp_max(1), pair_bound * 2.0 ** (-112.0 / degree))
+    bound = vec_b.detach().abs() + pair_bound
     log_bound = bound.clamp_min(2.0**-60).log2()
     # For S_ii = 2**(-shift_i), W_r(S A S, S b) = 2**(-r @ shift) W_r(A, b).
     orders = torch.tensor(paired, device=log_bound.device, dtype=log_bound.dtype)
@@ -1698,6 +1705,9 @@ def _weighted_photon_wick(
         # another even when either mode alone would exceed the float32 range.
         logs = torch.where(bound > 0, log_bound, 0.0)
         growth = (logs.unsqueeze(-2) * orders).sum(-1)
+        # Cap the restoration factor in both directions for direct factorial queries.
+        if normal_ordered:
+            growth = growth.abs()
         shift = logs * (112.0 / growth.amax(-1, keepdim=True).clamp_min(112.0))
     else:
         shift = (log_bound.abs() - 112.0 / degree).ceil().clamp(0, 120.0 / degree) * log_bound.sign()
@@ -1890,7 +1900,7 @@ def photon_number_moments_bosonic(
         else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
     )
     paired = [order + order for order in factorial_orders]
-    vals = _weighted_photon_wick(mat_a, vec_b, paired, weight_e.reshape(-1))
+    vals = _weighted_photon_wick(mat_a, vec_b, paired, weight_e.reshape(-1), normal_ordered=normal_ordered)
     weighted = vals.reshape(batch, ncomb, len(factorial_orders)).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return _combine_factorial_moments(

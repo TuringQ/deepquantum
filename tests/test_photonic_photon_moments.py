@@ -1145,6 +1145,50 @@ def test_factorial_moment_wire_permutation_and_gradient(device, backend, normali
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+@pytest.mark.parametrize('r', [0.22, 0.24])
+def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
+    """Check the value and squeezing derivative against the common geometric photon count."""
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    squeeze = torch.tensor(r, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend).to(device)
+    cir.s2([0, 1], squeeze, 0.0)
+    cir()
+
+    # The counts coincide and their common geometric distribution has kth factorial moment k! nbar**k.
+    k = 28
+    nbar = math.sinh(r) ** 2
+    expected = math.factorial(k) * nbar**k * (k + (k + 1) * nbar)
+    slope = expected * math.sinh(2 * r) * (k / nbar + (k + 1) / (k + (k + 1) * nbar))
+    for wires, row in [([0, 1], (k, 1)), ([1, 0], (1, k))]:
+        value = cir.photon_number_moments(wires, powers=[row], normal_ordered=True)
+        assert value.item() == pytest.approx(expected, rel=2e-4, abs=0)
+        grad = torch.autograd.grad(value.sum(), squeeze, retain_graph=True)[0]
+        assert grad.item() == pytest.approx(slope, rel=2e-4, abs=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_high_order_thermal_factorial_marginals(device):
+    """Keep high-order single-mode factorial moments finite at low occupation."""
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    thermal = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    thermal.thermal(0, 1 / 32)
+    thermal.to(device)
+    thermal()
+    value = thermal.photon_number_moments(powers=[(56,)], normal_ordered=True)
+    assert value.item() == pytest.approx(math.factorial(56) * (1 / 32) ** 56, rel=2e-4, abs=0)
+
+    squeezed = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    squeezed.s2([0, 1], 0.1, 0.0)
+    squeezed.to(device)
+    squeezed()
+    value = squeezed.photon_number_moments(powers=[(28, 0)], normal_ordered=True)
+    assert value.item() == pytest.approx(math.factorial(28) * math.sinh(0.1) ** 56, rel=2e-4, abs=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
 def test_weighted_joint_factorial_wire_permutation(device):
     if device == 'mps' and not torch.backends.mps.is_available():
         pytest.skip('MPS is unavailable')
