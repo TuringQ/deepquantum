@@ -46,7 +46,7 @@ _DEVICE_DTYPES = (
 
 
 def _mzi_matrix_np(jj: int, ii: int, phi: float, theta: float, n_dim: int, method: str) -> np.ndarray:
-    """Reference MZI matrix T_r, or T_l = T_r^T for left-ordered methods."""
+    """Build the reference MZI matrix, transposed for left-ordered methods."""
     factor = _MZI_FACTOR[method[1:3]](phi, theta)
     c, s, ep = np.cos(theta / 2), np.sin(theta / 2), np.exp(1j * phi)
     mat = np.eye(n_dim, dtype=np.complex128)
@@ -63,7 +63,7 @@ def _value(angle, idx: int | None) -> float:
 
 
 def _reconstruct(info: dict, idx: int | None = None) -> np.ndarray:
-    """Rebuild U = D T(M_K) ... T(M_1) (right-ordered) or T(M_1) ... T(M_K) D (left-ordered) from MZI_list."""
+    """Reconstruct the input from the MZI list and diagonal phases in the specified order."""
     n_dim, method = info['N'], info['method']
     phase = info['phase_angle']
     phase = phase.detach().cpu().numpy() if isinstance(phase, torch.Tensor) else np.asarray(phase)
@@ -197,7 +197,7 @@ def test_angles_stay_in_period_range(method, kind):
             for idx in range(batch) if batch else [None]:
                 np.testing.assert_allclose(_reconstruct(info, idx), u, atol=atol, err_msg=msg)
 
-    # Review case: the phase of exp(-1e-18j) rounds to exactly 2 * pi before it is folded back to 0.
+    # Wrapping the phase of exp(-1e-18j) can round it up to exactly 2 * pi.
     phase = dq.UnitaryDecomposer(np.array([[np.exp(-1e-18j)]]), method).decomp()[0]['phase_angle'][0]
     assert 0 <= phase < 2 * np.pi
 
@@ -209,9 +209,9 @@ def _reference_unitary_4():
     return scipy.linalg.expm(1j * (a + a.conj().T) / 2)
 
 
-# MZI_list and phase_angle of _reference_unitary_4() computed with the decomposition on main, covering the
-# Clements mesh of left-ordered methods ('cssl', 'cddl') and the phase branch of 'ds'/'dd' methods.
-_MAIN_REFERENCE = {
+# Angles verified against eb4e992, before batched decomposition. Reconstruction alone cannot
+# distinguish equivalent MZI layouts or phase branches.
+_REFERENCE_ANGLES = {
     'cssr': (
         [
             (0, 1, 3.726063098061, 1.694376800844),
@@ -270,13 +270,13 @@ _MAIN_REFERENCE = {
 }
 
 
-@pytest.mark.parametrize('method', sorted(_MAIN_REFERENCE))
+@pytest.mark.parametrize('method', sorted(_REFERENCE_ANGLES))
 @pytest.mark.parametrize('kind', ['numpy', 'torch', 'torch_batch2'])
-def test_decomposition_matches_main(method, kind):
+def test_decomposition_preserves_reference_angles(method, kind):
     u = _reference_unitary_4()
     unitary = {'numpy': u, 'torch': torch.tensor(u), 'torch_batch2': torch.tensor(u).repeat(2, 1, 1)}[kind]
     info = dq.UnitaryDecomposer(unitary, method).decomp()[0]
-    mzi_ref, phase_ref = _MAIN_REFERENCE[method]
+    mzi_ref, phase_ref = _REFERENCE_ANGLES[method]
     for entry, ref in zip(info['MZI_list'], mzi_ref, strict=True):
         assert (int(entry[0]), int(entry[1])) == ref[:2]
         f64 = torch.float64
@@ -306,7 +306,7 @@ def test_clements_reconstructs_decomposed_unitary(nmode, method, phi_first, kind
 
 
 @pytest.mark.parametrize('nmode', [2, 3, 4, 5, 6])
-def test_clements_phi_first_false_keeps_main_layout(nmode):
+def test_clements_phi_first_false_starts_with_phase_shifters(nmode):
     # Layers alternate (0, 1), (2, 3), ... and (1, 2), (3, 4), ..., starting with the first kind for any nmode.
     cir = dq.Clements(nmode, [1] + [0] * (nmode - 1), cutoff=2, phi_first=False)
     expected = [(w,) for w in range(nmode)]
@@ -314,7 +314,7 @@ def test_clements_phi_first_false_keeps_main_layout(nmode):
         expected += [(w, w + 1) for w in range(layer % 2, nmode - 1, 2)]
     assert [tuple(op.wires) for op in cir.operators] == expected
     if nmode == 4:
-        # Review example: the first MZI angle after the phase shifters routes the photon to wire 2.
+        # The first MZI angle after the phase shifters routes the photon to wire 2.
         data = torch.zeros(16)
         data[4] = torch.pi
         torch.testing.assert_close(cir(data=data)[:, 0].abs().square(), torch.tensor([0.0, 0.0, 1.0, 0.0]))
@@ -417,7 +417,7 @@ def test_clements_in_double_circuit_keeps_float64_precision(backend, init_state,
     cir.clements(unitary)
     gate_dtypes = {t.dtype for name, t in cir.named_buffers() if name.startswith('operators')}
     if backend == 'fock' and as_numpy:
-        # Nothing floating to match: NumPy angles become float32 like other number inputs, as on main.
+        # With no floating tensor to match, NumPy angles use the default float32 gate dtype.
         assert gate_dtypes == {torch.float32}
     else:
         assert gate_dtypes == {torch.float64}
@@ -474,7 +474,7 @@ def test_singular_gradient_warning(method):
         info = dq.UnitaryDecomposer(unitary, method).decomp()[0]
         return torch.stack([angle for entry in info['MZI_list'] for angle in entry[2:]])
 
-    # Zero entries with gradients: the review case theta = 0 and a permutation.
+    # Both a zero rotation and a permutation give singular angle gradients.
     theta = torch.tensor([0.0], dtype=torch.double, requires_grad=True)
     assert warnings_of(_rotation_3x3(theta))
     perm = torch.eye(4, dtype=torch.cdouble)[[2, 0, 3, 1]].requires_grad_()
@@ -647,7 +647,7 @@ def _unitarity_warnings(unitary):
 
 @pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
 def test_batched_unitarity_check_per_matrix(dtype):
-    # Review example: one slightly non-unitary matrix among unitary ones must not be averaged away.
+    # Check each matrix separately so the rest of the batch cannot hide a non-unitary matrix.
     u = torch.eye(16, dtype=dtype).repeat(8, 1, 1)
     u[0, 0, 0] = 0.99
     assert _unitarity_warnings(u[0]) == [
