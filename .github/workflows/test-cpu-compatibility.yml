@@ -7,6 +7,7 @@ on:
       - 'src/deepquantum/*.py'
       - 'tests/test_circuit_gpu.py'
       - 'tests/test_gpu_loader.py'
+      - 'tests/test_gpu_compiler.py'
       - 'pyproject.toml'
       - '.github/workflows/test-cpu-compatibility.yml'
   workflow_dispatch:
@@ -29,7 +30,7 @@ jobs:
       - name: Check style and build distributions
         run: |
           ruff check .
-          ruff format --check src/deepquantum/custatevec tests/test_circuit_gpu.py tests/test_gpu_loader.py
+          ruff format --check src/deepquantum/custatevec tests/test_circuit_gpu.py tests/test_gpu_loader.py tests/test_gpu_compiler.py
           python -m build
       - name: Install the wheel without the vendor SDK
         run: python -m pip install dist/*.whl
@@ -41,6 +42,7 @@ jobs:
           python -c "import sys, torch, deepquantum; assert not torch.cuda.is_available(); assert 'torch.utils.cpp_extension' not in sys.modules"
           python -m pytest -q \
             "${{ github.workspace }}/tests/test_gpu_loader.py" \
+            "${{ github.workspace }}/tests/test_gpu_compiler.py" \
             "${{ github.workspace }}/tests/test_circuit_gpu.py" \
             "${{ github.workspace }}/tests/test_circuit.py" \
             "${{ github.workspace }}/tests/test_module.py"
