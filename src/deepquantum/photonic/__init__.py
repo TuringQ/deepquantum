@@ -56,6 +56,7 @@ from .hardware import GaussianNoise, HardwareModel, Loss
 from .kensingtonian_ import kensingtonian
 from .mapper import UnitaryMapper
 from .measurement import GeneralBosonic, Generaldyne, Homodyne, PhotonNumberResolvingBosonic
+from .qec import GKPResource
 from .qmath import (
     cv_to_wigner,
     delay_coefficients,
