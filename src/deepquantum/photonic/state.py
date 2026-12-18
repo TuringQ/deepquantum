@@ -872,39 +872,24 @@ class BargmannState(nn.Module):
         centered: bool | None = None,
         normalize: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        r"""Get 2nd-order or arbitrary higher-order photon-number moments without a Fock cutoff.
+        r"""Compute photon-number moments of this Bargmann state without a Fock cutoff.
 
-        Moment definitions, ``powers`` ordering, and ``normal_ordered`` / ``centered`` options match
-        :meth:`~deepquantum.photonic.circuit.QumodeCircuit.photon_number_moments`.
-
-        For an unnormalized conditional branch with state weight :math:`w = \operatorname{Tr}\rho`
-        (such as a state returned by ``post_select(..., normalize=False)``), setting
-        ``normalize=False`` keeps every moment scaled by :math:`w`: raw and normally ordered
-        moments add linearly over mutually exclusive branches, and an all-zero row ``(0, ..., 0)``
-        returns :math:`w`. Unnormalized centered moments of order :math:`\ge 2` vanish at
-        :math:`w = 0`, where forward-mode JVP yields the directional right derivative. In general
-        that derivative depends on the direction in which the branch leaves zero weight, so no
-        linear gradient holds for every perturbation of the state, and reverse-mode gradients are
-        ``nan`` on zero-weight entries. A single Gaussian term is the exception: its weighted
-        central moments are :math:`w` times those of the term, linear in :math:`w`, so reverse mode
-        is defined there as well.
+        After ``post_select(..., normalize=False)``, set ``normalize=False`` here to retain the
+        branch weight :math:`W=\operatorname{Tr}\rho`. An all-zero exponent row then returns :math:`W`.
+        See :meth:`~deepquantum.photonic.circuit.QumodeCircuit.photon_number_moments` for the
+        moment definitions and the derivatives at zero weight.
 
         Args:
             wires: Distinct local modes in output order. Default: ``None`` (all modes)
-            powers: Optional 2D sequence or integer tensor of nonnegative exponents in ``wires``
-                order. Default: ``None`` (return the 2nd-order matrix and 1st-order mean pair)
-            normal_ordered: Compute normally ordered factorial moments instead of ordinary
-                :math:`\hat n_i` powers. Mutually exclusive with ``centered=True``. Default: ``False``
-            centered: Center around normalized mode means :math:`\bar n_i = \operatorname{Tr}(\rho\hat n_i)/w`.
-                Defaults to ``True`` for the default 2nd-order pair when ``normal_ordered=False``,
-                and ``False`` otherwise. Default: ``None``
-            normalize: Divide by the state weight :math:`w`, which must then be positive for every
-                batch entry. Default: ``True``
+            powers: Rows of nonnegative integer exponents in ``wires`` order. Default: ``None``
+            normal_ordered: Use falling factorials. Incompatible with ``centered=True``. Default: ``False``
+            centered: Subtract the normalized mean of each mode before taking powers.
+                Default: ``None`` (center only when ``powers=None`` and ``normal_ordered=False``)
+            normalize: Divide by the branch weight, which must then be positive. Default: ``True``
 
         Returns:
-            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
-            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
-            provided.
+            For :math:`K` modes, ``(second, mean)`` of shape ``(batch, K, K)`` and ``(batch, K)``
+            if ``powers=None``. Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
         """
         resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)

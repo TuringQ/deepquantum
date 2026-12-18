@@ -3002,129 +3002,59 @@ class QumodeCircuit(Operation):
         centered: bool | None = None,
         normalize: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        r"""Get 2nd-order photon-number correlations or arbitrary higher-order photon-number moments.
+        r"""Compute photon-number moments of the latest output state.
 
-        Dispatches by backend to compute exact photon-number moments (PNR operator semantics, not
-        threshold/click counts) from the latest forward state:
+        For :math:`K` selected modes, the default call returns the photon-number covariance and mean.
+        Use ``centered=False`` for the raw second moment :math:`\langle n_i n_j\rangle`.
+        With ``normal_ordered=True``, the matrix contains the numerator of :math:`g^{(2)}_{ij}`,
+        :math:`\langle n_i n_j\rangle - \delta_{ij}\langle n_i\rangle`.
 
-        - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
-          non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
-          cumulant recurrence for raw and central ``powers``. For sums of Gaussian terms, central
-          moments use a common mean as in ``bosonic``. For high orders, gradients with respect
-          to intermediate kernel coefficients can overflow complex64 even when the final gradient
-          is finite. On CPU, call ``cir.to(torch.float64)`` before running the circuit. On MPS,
-          scaling down the loss before differentiation and rescaling the resulting gradient can
-          help if the intermediate gradients remain representable.
-        - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations. For arbitrary
-          higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
-          normally ordered moments use the ladder Wick recurrence, both without Fock truncation.
-        - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
-          full state. For positive total weight, central moments use each component's cumulants
-          shifted to the common mean. Strong cancellation between signed or complex weights can
-          still limit accuracy, especially when the total weight is near zero.
-        - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
-          For example, the factor :math:`35^{26}\approx1.4\times10^{40}` in the raw 26th moment
-          exceeds float32. Scaling the loss by :math:`10^{-10}` gives a representable gradient
-          of :math:`10^{-10}\cdot35^{26}` even at zero probability. In reverse mode, a zero
-          probability's gradient is set to zero only when the accumulated gradient exceeds the
-          range of the probability dtype. Forward-mode directional derivatives are unaffected.
-
-        Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
-        the selected ``wires`` in output order):
-
-        - **Default 2nd-order mode** (``powers=None``): returns ``(second, mean)`` of shapes
-          ``(batch, K, K)`` and ``(batch, K)``, where ``mean`` is :math:`\langle\hat n_{w_i}\rangle`
-          and ``second`` contains all pairwise 2nd-order moments:
-
-          - ``normal_ordered=False, centered=True`` (default): covariance
-            :math:`\operatorname{Cov}(\hat n_{w_i},\hat n_{w_j}) = \langle\hat n_{w_i}\hat n_{w_j}\rangle -
-            \langle\hat n_{w_i}\rangle\langle\hat n_{w_j}\rangle`.
-          - ``normal_ordered=False, centered=False``: raw 2nd moment
-            :math:`\langle\hat n_{w_i}\hat n_{w_j}\rangle`.
-          - ``normal_ordered=True``: normally ordered 2nd-order correlation
-            :math:`G^{(2)}_{ij} = \langle\hat a_{w_i}^\dagger\hat a_{w_j}^\dagger\hat a_{w_i}\hat a_{w_j}\rangle
-            = \langle\hat n_{w_i}\hat n_{w_j}\rangle - \delta_{ij}\langle\hat n_{w_i}\rangle`
-            (the numerator of :math:`g^{(2)}_{ij}`).
-
-        - **Arbitrary-order sparse mode** (``powers`` provided): specifies individual multi-mode
-          monomials instead of forming a dense :math:`K^d` tensor. Each row
-          :math:`(k_0,\dots,k_{K-1})` of nonnegative integers gives the exponent on each selected
-          wire (in ``wires`` order; total order :math:`\sum_i k_i`), returning a real tensor of
-          shape ``(batch, len(powers))`` whose column :math:`m` evaluates:
-
-          - ``normal_ordered=False, centered=False`` (default): raw moment
-            :math:`\langle\prod_i \hat n_{w_i}^{k_i}\rangle`, e.g. ``(2, 1, 0)`` computes
-            :math:`\langle\hat n_{w_0}^2 \hat n_{w_1}\rangle` and ``(1, 1, 1)`` computes
-            :math:`\langle\hat n_{w_0}\hat n_{w_1}\hat n_{w_2}\rangle`.
-          - ``normal_ordered=True``: normally ordered factorial moment
-            :math:`\langle\prod_i (\hat a_{w_i}^\dagger)^{k_i}\hat a_{w_i}^{k_i}\rangle =
-            \langle\prod_i \hat n_{w_i}(\hat n_{w_i}-1)\cdots(\hat n_{w_i}-k_i+1)\rangle`, e.g.
-            ``(2, 1)`` computes :math:`\langle\hat n_{w_0}(\hat n_{w_0}-1)\hat n_{w_1}\rangle`
-            (for :math:`G^{(k)}`, :math:`g^{(k)}`, and multi-photon coincidence rates).
-          - ``normal_ordered=False, centered=True``: central moment
-            :math:`\langle\prod_i (\hat n_{w_i}-\bar n_{w_i})^{k_i}\rangle` around the normalized
-            mode means :math:`\bar n_{w_i}=\langle\hat n_{w_i}\rangle`, e.g. ``(3, 0)`` computes
-            the 3rd central moment (skewness numerator) of mode :math:`w_0`.
-
-          An all-zero row ``(0, ..., 0)`` evaluates to ``1`` when ``normalize=True``, or to the
-          unnormalized state weight :math:`\operatorname{Tr}\rho` when ``normalize=False``.
+        Pass ``powers`` to request individual moments. For example, ``powers=[(2, 1)]`` on modes 0 and 1 gives
+        :math:`\langle n_0^2 n_1\rangle` by default, :math:`\langle n_0(n_0-1)n_1\rangle` with
+        ``normal_ordered=True`` or :math:`\langle(n_0-\bar n_0)^2(n_1-\bar n_1)\rangle` with ``centered=True``.
 
         Args:
-            wires: Distinct spatial modes in output order. Columns of ``powers`` align positionally
-                with ``wires``. Default: ``None`` (all modes in wire order)
-            powers: Optional 2D sequence or integer tensor of shape ``(n_terms, len(wires))`` with
-                nonnegative integer exponents in ``wires`` order. Each row requests one moment term
-                of total order :math:`\sum_i k_i`. When ``None``, returns the full 2nd-order
-                matrix and 1st-order mean pair. Default: ``None``
-            normal_ordered: If ``True``, compute normally ordered factorial moments
-                :math:`\langle\prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\rangle` (i.e.
-                :math:`G^{(2)}_{ij}` when ``powers=None``, or higher-order :math:`G^{(k)}`
-                numerators when ``powers`` is provided) instead of ordinary :math:`\hat n_i`
-                powers. Mutually exclusive with ``centered=True``. Default: ``False``
-            centered: If ``True``, subtract the normalized mode mean
-                :math:`\bar n_i = \langle\hat n_i\rangle` from each factor (giving covariance when
-                ``powers=None`` or central moments :math:`\langle\prod_i(\hat n_i-\bar n_i)^{k_i}\rangle`
-                when ``powers`` is provided). When ``None``, defaults to ``True`` for the default
-                2nd-order pair (``powers is None`` and ``normal_ordered=False``) and ``False``
-                when ``powers`` is provided or ``normal_ordered=True``. Mutually exclusive with
-                ``normal_ordered=True``. Default: ``None``
-            normalize: Divide by the state weight :math:`\operatorname{Tr}\rho`, which must then
-                be positive for every batch entry. With ``normalize=False``, raw unnormalized
-                moments add over mutually exclusive post-selected branches. Unnormalized centered
-                moments of order :math:`\ge 2` have a conical singularity at zero state weight:
-                forward evaluation returns ``0`` and forward-mode JVP yields the directional right
-                derivative. In general the right derivative depends on the direction in which the
-                state leaves zero, so no linear gradient holds for every perturbation, and
-                reverse-mode gradients are ``nan`` on zero-weight entries (use ``centered=False`` or
-                ``normal_ordered=True`` for reverse-mode differentiation through zero-weight
-                branches). A single Gaussian component (one ``bosonic`` component or one
-                ``bargmann`` Gaussian term) is the exception: its weighted central moments are the
-                weight times those of the component, linear in the weight, so reverse mode is
-                defined there as well. Default: ``True``
+            wires: Distinct spatial modes in output order. Default: ``None`` (all modes)
+            powers: Nonempty 2D sequence or tensor of nonnegative integers, one exponent per wire in
+                ``wires`` order. An all-zero row gives one, or the state weight if ``normalize=False``.
+                Default: ``None`` (all second moments and means)
+            normal_ordered: Use falling factorials in place of ordinary powers. Incompatible with
+                ``centered=True``. Default: ``False``
+            centered: Subtract the normalized mean of each mode before taking powers.
+                Default: ``None`` (center only when ``powers=None`` and ``normal_ordered=False``)
+            normalize: Divide by the state weight :math:`W=\operatorname{Tr}\rho`, which must then be
+                positive in each batch entry. Set to ``False`` to retain the weight. Default: ``True``
 
         Returns:
-            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
-            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
-            provided.
+            With ``powers=None``, a pair ``(second, mean)`` of shape ``(batch, K, K)`` and ``(batch, K)``.
+            Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
+
+        Note:
+            Counts resolve photon number regardless of the detector setting. Fock states require
+            ``basis=False`` and use the circuit cutoff. Gaussian, Bosonic and Bargmann states need no
+            cutoff. Only Bargmann supports delay loops, on the current spatial outputs. Distributed
+            circuits, matrix product states and orthogonal submodes are unsupported.
+
+            With ``normalize=False``, raw and factorial moments add over exclusive branches. At zero
+            weight, central moments of order two and above vanish. Forward mode gives the right
+            derivative along a physical direction. Reverse mode returns ``nan`` for active entries
+            because this derivative is generally nonlinear in the direction. For a single Gaussian
+            component the moment is linear in its weight and the reverse derivative exists.
+
+            At high orders, intermediate gradients can overflow even for finite results. Signed or
+            complex components can also lose precision through cancellation. Use ``cir.to(torch.float64)``
+            before the forward pass where supported. At zero Fock probability, reverse gradients outside
+            the probability dtype's range are set to zero. Forward tangents are preserved.
 
         Examples:
-            >>> cov, mean = cir.photon_number_moments(wires=[0, 1, 2])
-            >>> g2_num, mean = cir.photon_number_moments(wires=[0, 1, 2], normal_ordered=True)
-            >>> # Request specific 3rd- and 4th-order terms in wires order:
-            >>> #   (1, 1, 1) -> <n0 n1 n2>
-            >>> #   (2, 1, 0) -> <n0 (n0 - 1) n1>  (when normal_ordered=True)
-            >>> #   (2, 2, 0) -> <n0 (n0 - 1) n1 (n1 - 1)>
-            >>> g_high = cir.photon_number_moments(
-            ...     wires=[0, 1, 2],
-            ...     powers=[(1, 1, 1), (2, 1, 0), (2, 2, 0)],
-            ...     normal_ordered=True,
-            ... )
-            >>> # 3rd central moment of mode 0 and 2nd-order mixed central moment:
-            >>> central = cir.photon_number_moments(
-            ...     wires=[0, 1],
-            ...     powers=[(3, 0), (1, 1)],
-            ...     centered=True,
-            ... )
+            >>> import deepquantum as dq
+            >>> cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+            >>> cir.d(0, 2.0, 0.0)
+            >>> cir.d(1, 1.0, 0.0)
+            >>> _ = cir()
+            >>> cov, mean = cir.photon_number_moments()
+            >>> cir.photon_number_moments(powers=[(3, 0), (2, 1)]).tolist()
+            [[116.0, 20.0]]
         """
         if isinstance(self, DistributedQumodeCircuit):
             raise NotImplementedError('photon_number_moments does not support distributed circuits')

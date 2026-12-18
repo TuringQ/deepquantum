@@ -801,20 +801,15 @@ def _photon_number_moments(
     centered: bool,
     normalize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-    r"""Evaluate 2nd-order or arbitrary higher-order photon-number moments from :math:`G(s, t)`.
+    r"""Compute joint photon-number moments from :func:`_moment_generating`.
 
-    Differentiating the generating function :math:`G(s, t)` from :func:`_moment_generating`
-    :math:`k_i` times with respect to both :math:`s_i` and :math:`t_i` at the origin yields the
-    exact unnormalized factorial moment without a Fock cutoff:
+    Paired derivatives of the same generating function give the unnormalized factorial moment
 
     .. math::
 
-        \left.\left(\prod_i \frac{\partial^{2k_i}}{\partial s_i^{k_i}\,\partial t_i^{k_i}}\right)
-        G(s, t)\right|_{s=t=0}
-        = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i} \hat a_i^{k_i}\right].
-
-    The mixed partial derivatives act on the same :math:`G`; the result is the joint moment, not a
-    product of single-mode moments.
+        \left.\left(\prod_i \partial_{s_i}^{k_i}\partial_{t_i}^{k_i}\right)
+        G(s,t)\right|_{s=t=0}
+        = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\right].
     """
     nwire = generating.nfree // 2
     weight_real = weight.real
