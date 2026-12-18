@@ -254,6 +254,8 @@ class QumodeCircuit(Operation):
                 self.backend in ('gaussian', 'bosonic')
                 and isinstance(op, Gate)
                 and not isinstance(op, Barrier)
+                # Gates such as UAnyGate build matrix_xp lazily in their own transform.
+                and type(op).update_transform_xp is Gate.update_transform_xp
                 and not hasattr(op, 'matrix_xp')
             ):
                 raise NotImplementedError(f'{op.name} has no Gaussian transformation.')

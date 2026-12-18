@@ -771,6 +771,39 @@ def test_encoded_delay_noise_shares_plugins_not_samples(use_deepcopy):
     assert_state_close(actual_grad, expected_grad)
 
 
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_any_output_loss_before_first_forward(backend):
+    """Compare output loss attached before and after the first call with explicit channels."""
+
+    def run(mode):
+        cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+        cir.d(0, 0.5, 0.0)
+        cir.any(torch.tensor([[0, 1], [1, 0]], dtype=torch.cdouble))
+        cir.to(torch.double)
+        if mode == 'explicit':
+            for wire in (0, 1):
+                cir.loss_t(wire, 0.25)
+        else:
+            if mode == 'after':
+                cir()
+            cir.set_hardware_model(dqp.HardwareModel().output().loss(t=0.25))
+        cir()
+        return cir.quadrature_mean().real.flatten()
+
+    expected = run('explicit')
+    torch.testing.assert_close(expected, torch.tensor([0.0, 0.5]))
+    torch.testing.assert_close(run('after'), expected)
+    torch.testing.assert_close(run('before'), expected)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_hardware_rejects_non_gaussian_gate(backend):
+    cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+    cir.ck([0, 1], 0.1)
+    with pytest.raises(NotImplementedError, match='no Gaussian transformation'):
+        cir.set_hardware_model(dqp.HardwareModel().output().loss(t=0.25))
+
+
 def test_invalid_parameters_bindings_and_backend():
     with pytest.raises(ValueError):
         dqp.HardwareModel().output().loss(t=1.1)
