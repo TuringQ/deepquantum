@@ -16,7 +16,7 @@ FermionState = tuple[int, ...]
 """Occupied spin-orbital indices of a Slater determinant in increasing order."""
 
 FockState = tuple[int, ...]
-"""Bosonic Fock occupation numbers of the ``n`` DMS modes."""
+"""Fock occupations of the DMS modes."""
 
 FockTerm = tuple[float, FockState, FockState]
 """Sparse Hamiltonian entry ``(coefficient, bra, ket)`` in the DMS bosonic basis."""
@@ -248,7 +248,7 @@ class FermionToBosonMapper:
 
     @property
     def multiplicity(self) -> int:
-        """Spin multiplicity ``2S + 1``."""
+        """Spin multiplicity :math:`2S+1`."""
         return self._multiplicity
 
     @property
@@ -572,8 +572,7 @@ def _validate_mapper_args(
 
 
 _INTEGRAL_NOISE_FACTOR = 1e3
-"""Integrals at most ``_INTEGRAL_NOISE_FACTOR * eps * max|integral|`` are rounding noise of the
-AO-to-MO transformation (about ``2e-13`` relative), e.g. integrals that vanish by symmetry."""
+"""Relative roundoff threshold in units of float64 machine epsilon."""
 
 
 def _drop_integral_noise(integrals: np.ndarray) -> np.ndarray:
@@ -751,11 +750,10 @@ def _symmetrize_inplace(matrix: np.ndarray) -> None:
 
 
 def _dms_bosonic_state(fermion_state: FermionState) -> FockState:
-    r"""Map an ordered ``n``-electron Slater determinant to its DMS bosonic Fock occupation tuple.
+    r"""Encode a determinant by the gaps between occupied spin orbitals, starting at the highest.
 
-    For occupied spin orbitals :math:`p_1 < p_2 < \dots < p_n`, the bosonic occupations are
-    :math:`q_n = p_1` and :math:`q_j = p_{n-j+1} - p_{n-j} - 1` for :math:`j = 1, \dots, n-1`,
-    i.e. the gaps between neighbouring occupied orbitals, starting from the highest one.
+    For :math:`p_1 < \cdots < p_n`, set :math:`q_n=p_1` and
+    :math:`q_j=p_{n-j+1}-p_{n-j}-1` for :math:`1\le j<n`.
 
     See https://arxiv.org/pdf/2404.10222 Eq.(50), Eq.(51)
     """

@@ -4291,10 +4291,15 @@ class QumodeCircuit(Operation):
         self.add(uany)
 
     def clements(self, unitary: Any, wires: int | list[int] | None = None, minmax: list[int] | None = None) -> None:
-        """Implement a unitary on consecutive wires using the ``'cssr'`` Clements decomposition.
+        """Implement a unitary with the ``'cssr'`` Clements decomposition.
 
-        The mesh applies two-mode MZIs followed by single-mode phase shifts. Gate angles use the
-        circuit's floating-point precision and device when available.
+        The MZIs precede the single-mode phases. Angles follow the precision and device of the
+        initial state or, for an integer Fock basis state, the existing optical gates when available.
+
+        Args:
+            unitary: Square matrix in the selected wire order.
+            wires: Consecutive wires in ascending order. Default: ``None`` (use ``minmax``)
+            minmax: Inclusive wire range when ``wires`` is omitted. Default: ``None`` (all wires)
         """
         if wires is None:
             if minmax is None:

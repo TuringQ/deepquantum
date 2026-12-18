@@ -44,8 +44,8 @@ class UnitaryDecomposer:
 
     Torch inputs support forward and reverse differentiation. If either entry in an elimination
     pair vanishes, the angles can still reconstruct the unitary, but their derivatives can depend
-    on direction. Differentiable inputs trigger a warning for zero or near-zero entries in such pairs,
-    except under ``vmap``.
+    on direction and reverse gradients may be wrong. Differentiable inputs trigger a warning for
+    zero or near-zero entries in such pairs, except under ``vmap``.
 
     Args:
         unitary: NumPy array or Torch tensor of shape ``(N, N)``, or a tensor of shape ``(batch, N, N)``.
@@ -363,7 +363,7 @@ def _fold_period(angle: Any, period: Any) -> Any:
 
 
 def _period_cut(input_angle: Any, period: float = 2 * np.pi) -> Any:
-    """Wrap an angle (Python float, NumPy array or PyTorch tensor) into ``[0, period)``."""
+    """Wrap an angle into :math:`[0,p)` for period :math:`p`."""
     if isinstance(input_angle, torch.Tensor):
         return _fold_period(torch.remainder(input_angle, period), period)
     if isinstance(input_angle, np.ndarray):
