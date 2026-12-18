@@ -254,6 +254,8 @@ class QumodeCircuit(Operation):
                 self.backend in ('gaussian', 'bosonic')
                 and isinstance(op, Gate)
                 and not isinstance(op, Barrier)
+                # Gates such as UAnyGate build matrix_xp lazily in their own transform.
+                and type(op).update_transform_xp is Gate.update_transform_xp
                 and not hasattr(op, 'matrix_xp')
             ):
                 raise NotImplementedError(f'{op.name} has no Gaussian transformation.')
@@ -2366,7 +2368,7 @@ class QumodeCircuit(Operation):
     def _sample_count_records(
         self, shots: int, wires: int | list[int] | None, detector: str, with_state: bool, with_prob: bool
     ) -> tuple | dict | list[dict]:
-        """Draw photon-count records for a histogram or for per-shot conditional states."""
+        """Sample photon counts for a histogram or per-shot conditional states."""
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < int(with_state):
             raise ValueError('shots must be a nonnegative integer and with_state=True requires at least one shot.')
         wires = _moment_wires(wires, self.nmode)
@@ -2398,14 +2400,14 @@ class QumodeCircuit(Operation):
         probability = weights.new_empty(batch, shots) if with_prob else None
         indices = records.new_empty(batch, shots) if with_state and remaining else None
         saved = []
-        draws = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
+        uniform_values = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
         for b in range(batch):
             branches = [(source._select_batch(b), weights[b], torch.arange(shots, device=weights.device))]
             for j, group in enumerate(positions):
                 children = []
                 last = j + 1 == len(positions)
                 for state, weight, rows in branches:
-                    counts = self._draw_port_counts(state, group, detector, draws[b, rows, j], weight)
+                    counts = self._sample_port_counts(state, group, detector, uniform_values[b, rows, j], weight)
                     records[b, rows, j] = counts
                     if last and probability is None and indices is None:
                         continue
@@ -2442,7 +2444,7 @@ class QumodeCircuit(Operation):
     def _sample_fock_count_records(
         self, source: torch.Tensor, shots: int, wires: list[int], nsubmode: int, detector: str, with_prob: bool
     ) -> tuple:
-        """Draw from the finite Fock diagonal and condition only on the reported spatial counts."""
+        """Sample from the finite Fock diagonal and condition only on the reported spatial counts."""
         from .qmath import _condition_fock_on_counts
 
         nmode = self.nmode * nsubmode
@@ -2481,10 +2483,24 @@ class QumodeCircuit(Operation):
         return (records, state, probability) if with_prob else (records, state)
 
     @torch.no_grad()
-    def _draw_port_counts(
+    def _sample_port_counts(
         self, state: BargmannState, group: list[int], detector: str, uniform: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        """Draw a spatial count without truncating the PNR tail or resolving the retained basis modes."""
+        """Sample counts at one spatial port without truncating the PNR tail or resolving individual submodes."""
+        device = uniform.device
+        # Near 1, rounding can prevent the float32 CDF from exceeding the largest uniform random number.
+        # Recompute both the probabilities and their normalizer at the same precision.
+        # Only sampling uses this temporary kernel. Conditioning uses the original state.
+        if (
+            detector == 'pnrd'
+            and uniform.dtype == torch.float32
+            and bool((uniform >= 1 - 100 * torch.finfo(uniform.dtype).eps).any())
+        ):
+            work_device = torch.device('cpu') if device.type == 'mps' else device
+            # Move off MPS before casting. MPS does not implement complex128.
+            state = state._new(state.polyexp.to(device=work_device).to(dtype=torch.complex128))
+            weight = state._norm(input_dtype=uniform.dtype)[0]
+            uniform = uniform.to(work_device).double()
         marginal = state._marginal(group)
         if detector == 'threshold':
             resolved = [[i] for i in range(len(group))]
@@ -2493,10 +2509,20 @@ class QumodeCircuit(Operation):
             click = self._event_weight(1 - vacuum)
             return (uniform < click).long()
         # P(N < k) is fully contained in a local Fock box of width k. Extend the box
-        # until the highest uniform draw is covered, without renormalizing a truncated distribution.
+        # until the CDF exceeds every uniform random number, without renormalizing the truncated distribution.
         width = 2
+        cdf = None
         while True:
-            tensor = marginal.to_fock(width)
+            try:
+                tensor = marginal.to_fock(width)
+            except MemoryError as exc:
+                # A gap in the distribution can span many widths. Only stop at the
+                # recurrence's pre-allocation guard, never assign missing mass to a bin.
+                if cdf is not None and cdf[-1] >= 1 - 100 * torch.finfo(cdf.dtype).eps:
+                    raise ValueError(
+                        'PNR tail unresolved within the working-set limit. Check the state precision.'
+                    ) from exc
+                raise
             dim = width ** len(group)
             diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
             diagonal = self._event_weight(diagonal / weight)
@@ -2505,7 +2531,7 @@ class QumodeCircuit(Operation):
             mass = diagonal.new_zeros(len(group) * (width - 1) + 1).scatter_add_(0, total, diagonal)
             cdf = mass[:width].cumsum(0)
             if bool((uniform < cdf[-1]).all()):
-                return torch.searchsorted(cdf, uniform, right=True)
+                return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
 
     def _prob_dict_to_measure_result(self, prob_dict: dict, shots: int, with_prob: bool) -> dict:
@@ -2710,7 +2736,7 @@ class QumodeCircuit(Operation):
         )
 
     def _proposal_sampler_fock(self) -> tuple[int, ...]:
-        """Draw a uniform proposal from the output Fock basis."""
+        """Sample a proposal uniformly from the output Fock basis."""
         assert self.basis, 'Currently NOT supported.'
         sample = self._out_fock_basis[torch.randint(0, len(self._out_fock_basis), (1,))[0]]
         return tuple(sample.tolist())
@@ -2773,7 +2799,7 @@ class QumodeCircuit(Operation):
             return self._get_prob_gaussian([(*prefix, 0), (*prefix, 1)], state, 'threshold')
 
         def initial_threshold_pattern() -> tuple[int, ...]:
-            # The initial pattern counts as a shot, so draw its bits from successive conditional probabilities.
+            # The initial pattern counts as a shot, so sample its bits from successive conditional probabilities.
             prefix = ()
             for _ in range(nmode):
                 bit = torch.multinomial(threshold_weights(prefix), 1).item()
@@ -2893,6 +2919,8 @@ class QumodeCircuit(Operation):
         Returns:
             Two tensors with shape ``(batch, len(wires))`` for the mean and variance.
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_mean_var does not support distributed circuits')
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             return submode_circuit.spatial_photon_number_mean_var(wires)
 
@@ -3098,6 +3126,8 @@ class QumodeCircuit(Operation):
             ...     centered=True,
             ... )
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_moments does not support distributed circuits')
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
             raise NotImplementedError(
                 'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
@@ -4059,11 +4089,13 @@ class QumodeCircuit(Operation):
         return source
 
     def cat(self, wires: int, r: Any = None, theta: Any = None, p: int = 1) -> None:
-        """Prepare a cat state.
+        """Prepare a cat state on the Bosonic backend.
 
         ``r`` and ``theta`` are the displacement magnitude and angle respectively.
         ``p`` is the parity, corresponding to an even or odd cat state when ``p=0`` or ``p=1`` respectively.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('Cat states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
@@ -4074,12 +4106,14 @@ class QumodeCircuit(Operation):
     def gkp(
         self, wires: int, theta: Any = None, phi: Any = None, amp_cutoff: float = 0.1, epsilon: float = 0.05
     ) -> None:
-        """Prepare a GKP state.
+        """Prepare a GKP state on the Bosonic backend.
 
         ``theta`` and ``phi`` are angles in Bloch sphere.
         ``amp_cutoff`` is the amplitude threshold for keeping the terms.
         ``epsilon`` is the finite energy damping parameter.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('GKP states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
@@ -4814,6 +4848,8 @@ class QumodeCircuit(Operation):
 
 class DistributedQumodeCircuit(QumodeCircuit):
     """Photonic quantum circuit for a distributed Fock state.
+
+    Distributed states do not support ``photon_number_mean_var`` or ``photon_number_moments``.
 
     Args:
         nmode: The number of modes in the circuit.
