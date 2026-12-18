@@ -4059,11 +4059,13 @@ class QumodeCircuit(Operation):
         return source
 
     def cat(self, wires: int, r: Any = None, theta: Any = None, p: int = 1) -> None:
-        """Prepare a cat state.
+        """Prepare a cat state on the Bosonic backend.
 
         ``r`` and ``theta`` are the displacement magnitude and angle respectively.
         ``p`` is the parity, corresponding to an even or odd cat state when ``p=0`` or ``p=1`` respectively.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('Cat states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
@@ -4074,12 +4076,14 @@ class QumodeCircuit(Operation):
     def gkp(
         self, wires: int, theta: Any = None, phi: Any = None, amp_cutoff: float = 0.1, epsilon: float = 0.05
     ) -> None:
-        """Prepare a GKP state.
+        """Prepare a GKP state on the Bosonic backend.
 
         ``theta`` and ``phi`` are angles in Bloch sphere.
         ``amp_cutoff`` is the amplitude threshold for keeping the terms.
         ``epsilon`` is the finite energy damping parameter.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('GKP states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
