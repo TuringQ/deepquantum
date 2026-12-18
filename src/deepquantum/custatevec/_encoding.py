@@ -104,7 +104,7 @@ class EncodingPlan:
         self.matrices: list[_MatrixBinding] = []
 
     def validate_data(self) -> None:
-        """Check whether DeepQuantum accepts a supplied flat feature row."""
+        """Check that the registered encoders accept a flat feature vector."""
         if self._data_error:
             raise ValueError(self._data_error)
 
@@ -156,7 +156,7 @@ class EncodingPlan:
         return True
 
     def bind(self, data_row: torch.Tensor, parameters: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Bind one normalized data row and packed trainable scalars without changing the circuit."""
+        """Map one feature row and packed parameters to native angles and matrices without mutating the circuit."""
         if data_row.shape != (self.ndata,) or parameters.shape != (self.n_parameters,):
             raise ValueError('GPU encoder binding needs one normalized data row and one packed parameter vector')
         values = torch.cat((data_row.to(parameters.device), parameters))

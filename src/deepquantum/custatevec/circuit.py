@@ -16,11 +16,16 @@ from .loader import load_gpu_executor, resolve_backend
 
 
 class CircuitExecutor:
-    """Compile and execute a pure-state circuit on one cuQuantum or ixquantum device.
+    """Compile a pure-state qubit circuit for one GPU.
 
-    Gates, fixed values, the initial state and observables are captured at compile
-    time. Trainable angles remain bound to the original tensors. Compile again
-    after changing the structure or replacing a parameter object.
+    Compilation snapshots the gates, fixed values, initial state and Pauli observables.
+    Trainable parameters stay bound to their original tensors. Recompile after changing
+    a captured value or replacing a parameter. Use :meth:`expectation` for gradients.
+
+    Args:
+        circuit: A ``QubitCircuit`` with 1 to 30 qubits, ``den_mat=False`` and ``mps=False``.
+        backend: ``'cuquantum'`` on CUDA or ``'ixquantum'`` on CoreX. Default: ``'auto'`` (from PyTorch)
+        device: CUDA-compatible device. Default: ``None`` (current device)
     """
 
     def __init__(
@@ -74,11 +79,16 @@ class CircuitExecutor:
         )
 
     def __call__(self, data: torch.Tensor | None = None) -> torch.Tensor:
-        """Evolve one state or a batch using encoder data and the current circuit weights.
+        """Evolve the initial state with the current trainable parameters.
 
-        A one-dimensional input returns a borrowed state of shape (2**nqubit, 1);
-        a two-dimensional input returns (batch, 2**nqubit, 1). Use expectation()
-        for differentiable readout. Omitting data reuses the last encoded sample.
+        Args:
+            data: One feature vector or a batch of rows. Circuits without encoders ignore it.
+                Default: ``None`` (last encoded row, initially the values at compilation)
+
+        Returns:
+            A ``complex64`` state of shape :math:`(2^n,1)` for :math:`n` qubits, with a leading
+            batch axis for batched encoder data. Clone a single state to keep it across another
+            forward or backward pass, which can overwrite the borrowed buffer.
         """
         if self._parameter_sources:
             weights = torch.cat([p.reshape(-1).to(self.gpu_device, torch.float32) for p in self._parameter_sources])
@@ -140,7 +150,12 @@ class CircuitExecutor:
         return self._executor.execute(angles.detach()).reshape(-1, 1)
 
     def expectation(self) -> torch.Tensor:
-        """Read Pauli expectations from the last forward, preserving first-order gradients."""
+        """Return the compiled Pauli expectations for the latest forward pass.
+
+        The result has one value per observable, with a leading batch axis for batched input.
+        Finish first-order backpropagation before the next forward pass. Backward clears the
+        prepared state.
+        """
         if not self._forward_inputs:
             raise RuntimeError('expectation requires a completed forward pass')
         if not self._observable_paulis:
@@ -174,7 +189,7 @@ class CircuitExecutor:
         self._expectations = None
 
     def close(self) -> None:
-        """Release the native resources and any references to bound parameters."""
+        """Release GPU resources and references to bound parameters."""
         self._forget_forward()
         self._parameter_sources = ()
         self._last_data = None
@@ -182,10 +197,9 @@ class CircuitExecutor:
         self._executor.close()
 
     def memory_report(self) -> dict[str, int]:
-        """Report native buffers and the batch output currently held by the executor in bytes.
+        """Report native buffers and the current batch output in bytes.
 
-        PyTorch's allocator statistics also account for statevectors held by callers
-        and retained autograd graphs after the executor releases them.
+        PyTorch can retain additional memory for caller-held states and autograd graphs.
         """
         report = self._executor.memory_report()
         batch_bytes = self.state.nbytes if self.state is not None and self.state.ndim == 3 else 0
@@ -196,7 +210,17 @@ class CircuitExecutor:
     def measure(
         self, shots: int | None = None, with_prob: bool = False, wires: int | list[int] | None = None
     ) -> dict | list[dict] | None:
-        """Sample terminal bit strings in logical wire order from the last forward."""
+        """Sample the latest state in ascending wire order.
+
+        Args:
+            shots: Positive sample count, reused on subsequent calls. Default: ``None`` (current count)
+            with_prob: Include each observed bit string's probability. Default: ``False``
+            wires: Distinct wires to measure. Default: ``None`` (all wires)
+
+        Returns:
+            A dictionary of counts or ``(count, probability)`` pairs, a list for multiple states,
+            or ``None`` if no state is available.
+        """
         if self.state is None:
             return None
         shots = self.shots if shots is None else int(shots)
@@ -224,9 +248,12 @@ class CircuitExecutor:
         return {format(value, f'0{len(wires)}b'): count for value, count in Counter(sampled.tolist()).items()}
 
     def expectation_from_state(self, state: torch.Tensor, observables: list[Any]) -> torch.Tensor:
-        """Evaluate Pauli observables on an existing CUDA state.
+        """Evaluate Pauli observables on a borrowed state without tracking gradients.
 
-        This non-differentiable readout borrows the supplied state for the duration of the call.
+        Args:
+            state: Contiguous ``complex64`` tensor on the executor's device, of shape
+                :math:`(2^n,)` or :math:`(2^n,1)` with ``requires_grad=False``.
+            observables: Nonempty list of Pauli observables in output order.
         """
         if not isinstance(state, torch.Tensor):
             raise TypeError('state must be a torch.Tensor')

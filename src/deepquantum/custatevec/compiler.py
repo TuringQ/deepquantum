@@ -148,7 +148,7 @@ def _expand_gate(gate: Gate) -> Iterator[Gate]:
 def compile_pauli_observables(
     nqubit: int, observables: list[Any] | tuple[Any, ...], *, require_circuit_register: bool = False
 ) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
-    """Validate DQ Pauli observables and map wire-0-as-MSB to cuStateVec bits."""
+    """Map Pauli strings to cuStateVec bits, with wire 0 as the most significant bit."""
     mapping = {'x': 1, 'y': 2, 'z': 3}
     paulis: list[tuple[int, ...]] = []
     bits: list[tuple[int, ...]] = []
@@ -198,7 +198,7 @@ def compile_pauli_observables(
 
 
 def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
-    """Snapshot a pure-state circuit and bind its supported trainable angles by tensor identity."""
+    """Snapshot a pure-state circuit and bind its trainable parameters by tensor identity."""
     if circuit.den_mat or circuit.mps:
         raise ValueError('CircuitExecutor supports pure statevectors only (den_mat=False, mps=False)')
     encoding = EncodingPlan(circuit)
