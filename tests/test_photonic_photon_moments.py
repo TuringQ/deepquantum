@@ -1189,6 +1189,45 @@ def test_high_order_thermal_factorial_marginals(device):
 
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_factorial_moments_on_separate_wires(device):
+    """Preserve the cat moment when a thermal moment is added, reordered or repeated."""
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic')
+    cir.cat(0, 3.0, 0.0, p=0)
+    cir.thermal(1, 1.0)
+    cir.to(device)
+    cir()
+
+    # Even factorial moments of the cat coincide with those of a coherent state of the same amplitude.
+    single = cir.photon_number_moments(powers=[(4, 0)], normal_ordered=True)
+    values = cir.photon_number_moments(powers=[(4, 0), (0, 32), (4, 0)], normal_ordered=True)
+    assert single.item() == pytest.approx(3.0**8, rel=1e-5)
+    expected = values.new_tensor([[3.0**8, float(math.factorial(32)), 3.0**8]])
+    torch.testing.assert_close(values, expected, rtol=1e-5, atol=0)
+    reverse = cir.photon_number_moments(powers=[(0, 32), (4, 0)], normal_ordered=True)
+    torch.testing.assert_close(reverse, expected[:, 1:], rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_factorial_amplitude_gradient_on_separate_wires(device):
+    """Preserve the weighted amplitude derivative when a vacuum expectation is added."""
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    alpha = torch.tensor(10.0, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cov, mean, _ = cir()
+    cir.d(0, alpha, 0.0)
+    cir(state=[cov, mean, alpha.new_tensor([[1e-6]])])
+    for powers in ([(20, 0)], [(20, 0), (0, 1)], [(0, 1), (20, 0)]):
+        values = cir.photon_number_moments(powers=powers, normal_ordered=True, normalize=False)
+        bright = values[0, powers.index((20, 0))]
+        assert bright.item() == pytest.approx(1e34, rel=1e-5)
+        grad = torch.autograd.grad(bright, alpha, retain_graph=True)[0]
+        assert grad.item() == pytest.approx(4e34, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
 def test_weighted_joint_factorial_wire_permutation(device):
     if device == 'mps' and not torch.backends.mps.is_available():
         pytest.skip('MPS is unavailable')

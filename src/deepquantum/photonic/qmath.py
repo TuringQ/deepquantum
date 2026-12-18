@@ -1668,16 +1668,26 @@ def _weighted_photon_wick(
 ) -> torch.Tensor:
     """Compute weighted Wick moments without forming an unweighted high power."""
     # Each active mode contributes two nonzero entries, one for each ladder operator.
-    joint = [row for row in paired if sum(c > 0 for c in row) > 2]
-    if mat_a.device.type == 'mps' and joint and len(joint) < len(paired):
-        # Joint scaling must not change the scale of single-mode moments in the same request.
-        joint_set = set(joint)
-        separate = [row for row in paired if row not in joint_set]
-        columns = {}
-        for group in (separate, joint):
-            values = _weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
-            columns.update(zip(group, values.unbind(-1), strict=True))
-        return torch.stack([columns[row] for row in paired], dim=-1)
+    joint = any(sum(c > 0 for c in row) > 2 for row in paired)
+    if mat_a.device.type == 'mps' and len(paired) > 1 and len(paired[0]) > 2:
+        # Single-mode factorial moments on different wires need independent seed boosts.
+        # Keep the existing scale for the full tables used in the raw-moment transform.
+        groups = {}
+        for row in paired:
+            active = tuple(i for i, count in enumerate(row[: len(row) // 2]) if count)
+            if len(active) > 1:
+                key = None
+            elif normal_ordered and weight is not None:
+                key = active
+            else:
+                key = ()
+            groups.setdefault(key, []).append(row)
+        if len(groups) > 1:
+            columns = {}
+            for group in groups.values():
+                values = _weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
+                columns.update(zip(group, values.unbind(-1), strict=True))
+            return torch.stack([columns[row] for row in paired], dim=-1)
     if weight is None and not joint:
         return _wick_moments(mat_a, vec_b, paired)
     # A joint product can be finite even when the moment of one mode alone overflows.
