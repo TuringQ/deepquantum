@@ -14,9 +14,8 @@ from deepquantum.qchem.mapper import (
     _apply_creation,
     _apply_one_body,
     _apply_two_body,
-    _compute_hamiltonian_matrix,
+    _assemble_hamiltonian_matrix,
     _dms_bosonic_state,
-    _extract_integrals,
     _get_dms_mapping,
 )
 
@@ -226,8 +225,14 @@ def test_get_dms_mapping():
         assert {(bra, ket) for _, bra, ket in fock_pair} == expected
     with pytest.raises(ValueError, match='Expected h_f with shape'):
         _get_dms_mapping(h2, list(combinations(range(4), 2)))
+
+
+@pytest.mark.parametrize('atol', [True, -1, math.nan, math.inf])
+def test_mapping_rejects_invalid_atol_before_scf(atol):
+    mapper = make_mapper()
     with pytest.raises(ValueError, match='atol must be a finite non-negative number'):
-        _get_dms_mapping(h2, basis_1e, atol=True)  # type: ignore[arg-type]
+        mapper.mapping(atol=atol)
+    assert mapper.molecule is None
 
 
 def test_get_dms_mapping_scans_in_blocks(monkeypatch):
@@ -267,98 +272,50 @@ def test_get_dms_mapping_scans_in_blocks(monkeypatch):
     assert peak < h_big.nbytes / 4
 
 
-@requires_openfermion
-def test_extract_integrals_and_matrix_boundaries():
-    import openfermion as of
-    from openfermion import FermionOperator
+def test_determinant_signs():
+    # In ascending orbital order, a4† a0 |0,1> = -|1,4> and a4† a5† a1 a0 |0,1> = |4,5>.
+    one = {(4, 0): 0.25, (0, 4): 0.25}
+    two = {(4, 5, 1, 0): 0.5, (0, 1, 5, 4): 0.5}
+    h, basis = _assemble_hamiltonian_matrix(one, two, n=2, m=6)
+    assert h.dtype == np.float64
+    assert basis == list(combinations(range(6), 2))
+    j = basis.index((0, 1))
+    assert h[basis.index((1, 4)), j] == -0.25
+    assert h[basis.index((4, 5)), j] == 0.5
 
-    # Valid normal-ordered real Hamiltonian (with tiny imaginary noise and constant).
-    op = (
-        FermionOperator((), 1.25 + 1e-15j)
-        + FermionOperator('0^ 0', -0.5)
-        + FermionOperator('1^ 1', -0.3)
-        + FermionOperator('0^ 2', 0.2)
-        + FermionOperator('2^ 0', 0.2)
-        + FermionOperator('0^ 1^ 2 3', 0.15)
-        + FermionOperator('3^ 2^ 1 0', 0.15)
-    )
-    one_body, two_body, constant = _extract_integrals(op)
-    assert constant == pytest.approx(1.25)
-    assert one_body[(0, 2)] == pytest.approx(0.2)
-    assert two_body[(0, 1, 2, 3)] == pytest.approx(0.15)
 
-    # Spectrum of h_matrix + constant matches OpenFermion's exact particle-conserving operator.
-    h_mat, basis, h_constant = _compute_hamiltonian_matrix(op, n=2, m=4, atol=0.0)
-    assert h_constant == constant
-    assert h_mat.dtype == np.float64
-    assert basis == list(combinations(range(4), 2))
-    np.testing.assert_array_equal(h_mat, h_mat.T)
-    eigs_ours = np.linalg.eigvalsh(h_mat) + constant
-    h_sparse = of.get_number_preserving_sparse_operator(op, num_qubits=4, num_electrons=2).toarray()
-    np.testing.assert_allclose(eigs_ours, np.linalg.eigvalsh(h_sparse), atol=1e-12)
-
-    # An InteractionOperator gives the same integrals and keeps a constant below EQ_TOLERANCE,
-    # which OpenFermion drops when converting it to a FermionOperator.
-    one_body_tensor = np.zeros((4, 4))
-    one_body_tensor[0, 0], one_body_tensor[0, 2], one_body_tensor[2, 0] = -0.5, 0.2, 0.2
-    two_body_tensor = np.zeros((4, 4, 4, 4))
-    two_body_tensor[0, 1, 2, 3] = two_body_tensor[3, 2, 1, 0] = 0.15
-    interaction = of.InteractionOperator(3e-9, one_body_tensor, two_body_tensor)
-    assert () not in of.get_fermion_operator(interaction).terms
-    one_body, two_body, constant = _extract_integrals(interaction)
-    assert constant == 3e-9
-    assert one_body == {(0, 0): -0.5, (0, 2): 0.2, (2, 0): 0.2}
-    assert two_body == {(0, 1, 2, 3): 0.15, (3, 2, 1, 0): 0.15}
-    h_tensor, _, c_tensor = _compute_hamiltonian_matrix(interaction, n=2, m=4, atol=0.0)
-    h_op, _, _ = _compute_hamiltonian_matrix(of.get_fermion_operator(interaction), n=2, m=4, atol=0.0)
-    assert c_tensor == 3e-9
-    np.testing.assert_array_equal(h_tensor, h_op)
-
-    # Complex coefficients raise ValueError instead of being silently discarded.
-    with pytest.raises(ValueError, match='Complex Hamiltonian coefficients'):
-        _extract_integrals(FermionOperator('0^ 1', 0.5j))
-    # Non-normal-ordered, non-number-conserving and 3-body terms raise ValueError.
-    for bad_term in ['0 1^', '0^', '0^ 1^ 2^ 0 1 2']:
-        with pytest.raises(ValueError, match='normal-ordered'):
-            _extract_integrals(FermionOperator(bad_term, 0.5))
-    # Out-of-range orbital indices raise ValueError.
+def test_orbital_index_out_of_range():
     with pytest.raises(ValueError, match='out of range'):
-        _compute_hamiltonian_matrix(FermionOperator('4^ 0', 0.5), n=2, m=4)
+        _assemble_hamiltonian_matrix({(4, 0): 0.5}, {}, n=2, m=4)
 
 
-@requires_openfermion
-def test_matrix_truncation_keeps_symmetry_and_error_bound():
-    from openfermion import FermionOperator
+def test_mapping_threshold_after_assembly():
+    # Each diagonal entry sums two terms below the mapping threshold of 0.01.
+    one = {(p, p): 0.006 for p in range(4)}
+    one.update({(0, 1): 0.1 + 0.2, (1, 0): 0.3})
+    h, basis = _assemble_hamiltonian_matrix(one, {}, n=2, m=4)
+    np.testing.assert_allclose(np.diag(h), 0.012)
+    np.testing.assert_array_equal(h, h.T)
+    for atol in (0.01, 0.05, 0.3):
+        terms, labels = _get_dms_mapping(h, basis, atol=atol)
+        indices = {labels[det]: i for i, det in enumerate(basis)}
+        actual = np.zeros_like(h)
+        for coeff, bra, ket in terms:
+            actual[indices[bra], indices[ket]] = coeff
+        np.testing.assert_array_equal(actual, np.where(np.abs(h) > atol, h, 0.0))
 
-    # Hermitian-conjugate coefficients that differ only by rounding, with atol between or at them.
-    op_pair = FermionOperator('0^ 1', 0.1 + 0.2) + FermionOperator('1^ 0', 0.3)
-    for atol in [0.0, 0.3, 0.1 + 0.2]:
-        h_pair, _, _ = _compute_hamiltonian_matrix(op_pair, n=1, m=2, atol=atol)
-        np.testing.assert_array_equal(h_pair, h_pair.T)
 
-    # Terms below atol can add up to a matrix element above it: each diagonal element of a
-    # two-electron determinant sums two one-body terms of 0.006.
-    op_small = sum(FermionOperator(f'{p}^ {p}', 0.006) for p in range(4))
-    h_small, _, _ = _compute_hamiltonian_matrix(op_small, n=2, m=4, atol=0.01)
-    np.testing.assert_allclose(np.diag(h_small), 0.012)
+def _reference_matrix(interaction, n, m):
+    """Restrict OpenFermion's Jordan-Wigner matrix to the ordered n-electron basis for small test systems."""
+    import openfermion as of
 
-    # Truncation changes each element by at most atol and keeps the matrix exactly symmetric.
-    op = (
-        FermionOperator('0^ 0', -0.5)
-        + FermionOperator('1^ 1', -0.3)
-        + FermionOperator('0^ 2', 0.2)
-        + FermionOperator('2^ 0', 0.2)
-        + FermionOperator('0^ 1^ 2 3', 0.15)
-        + FermionOperator('3^ 2^ 1 0', 0.15)
-        + FermionOperator('1^ 3', 0.04)
-        + FermionOperator('3^ 1', 0.04)
-    )
-    h_full, _, _ = _compute_hamiltonian_matrix(op, n=2, m=4, atol=0.0)
-    for atol in [0.05, 0.16, 0.25]:
-        h_trunc, _, _ = _compute_hamiltonian_matrix(op, n=2, m=4, atol=atol)
-        np.testing.assert_array_equal(h_trunc, h_trunc.T)
-        assert np.abs(h_trunc - h_full).max() <= atol
-        assert np.all((h_trunc == 0) | (np.abs(h_trunc) > atol))
+    # Exclude the constant and preserve tiny coefficients that get_fermion_operator would drop.
+    op = of.FermionOperator()
+    op.terms = {term: interaction[term] for term in interaction if term}
+    h = of.get_sparse_operator(op, n_qubits=m)
+    # Orbital 0 is the most significant bit in OpenFermion's basis.
+    indices = [sum(1 << (m - 1 - i) for i in det) for det in combinations(range(m), n)]
+    return h[indices, :][:, indices].toarray()
 
 
 @requires_qchem
@@ -455,9 +412,7 @@ def test_integrals_below_openfermion_tolerance_are_kept():
     bra, ket = mapper.map_dic[(0, 1)], mapper.map_dic[(2, 3)]
     assert any((b, k) == (bra, ket) for _, b, k in h_fock.terms)
     assert mapper.hamiltonian.two_body_tensor[0, 1, 3, 2] == pytest.approx(0.5 * integral, rel=1e-10)
-    h_openfermion, _, _ = _compute_hamiltonian_matrix(
-        mapper.molecule.get_molecular_hamiltonian(), mapper.n, mapper.m, atol=0.0
-    )
+    h_openfermion = _reference_matrix(mapper.molecule.get_molecular_hamiltonian(), mapper.n, mapper.m)
     assert h_openfermion[0, -1] == 0
 
 
@@ -480,7 +435,7 @@ def test_active_space_integrals_match_openfermion(molecule, overrides):
     reference = mapper.molecule.get_molecular_hamiltonian(
         occupied_indices=list(mapper.frozen_orbitals) or None, active_indices=list(mapper.active_orbitals)
     )
-    h_ref, _, _ = _compute_hamiltonian_matrix(reference, mapper.n, mapper.m, atol=0.0)
+    h_ref = _reference_matrix(reference, mapper.n, mapper.m)
     np.testing.assert_allclose(h_f, h_ref, rtol=0, atol=1e-8)
     assert mapper.constant == pytest.approx(reference.constant, abs=1e-12)
     np.testing.assert_allclose(mapper.hamiltonian.one_body_tensor, reference.one_body_tensor, rtol=0, atol=1e-8)
@@ -532,7 +487,7 @@ def test_integrals_are_computed_on_demand(monkeypatch):
     assert cation._eri is None
     monkeypatch.setattr(ao2mo, 'full', real_full)
     assert np.count_nonzero(cation.hamiltonian.two_body_tensor) > 0
-    h_from_operator, _, _ = _compute_hamiltonian_matrix(cation.hamiltonian, cation.n, cation.m, atol=0.0)
+    h_from_operator = _reference_matrix(cation.hamiltonian, cation.n, cation.m)
     np.testing.assert_allclose(h_cation, h_from_operator, rtol=0, atol=1e-14)
 
 
@@ -589,7 +544,7 @@ def test_mapping_atol_is_the_only_truncation():
     # elements at or below 1e-8: mapping(atol=0) keeps them and the default mapping() drops them.
     lih = make_mapper('lih')
     h_lih = lih.construct_h_fermion()
-    h_ref, _, _ = _compute_hamiltonian_matrix(lih.hamiltonian, lih.n, lih.m, atol=0.0)
+    h_ref = _reference_matrix(lih.hamiltonian, lih.n, lih.m)
     # Same terms summed in another order.
     np.testing.assert_allclose(h_lih, h_ref, rtol=0, atol=1e-14)
     n_tiny = np.count_nonzero((h_lih != 0) & (np.abs(h_lih) <= 1e-8))
