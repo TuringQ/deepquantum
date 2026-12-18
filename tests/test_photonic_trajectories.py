@@ -88,8 +88,8 @@ def test_sampled_threshold_memory_feeds_next_step(submodes):
         torch.testing.assert_close(alternative, data.new_tensor([0.719704, 0.622951]), atol=1e-6, rtol=0)
 
 
-def _draw_fixed_pnr(cir, u, with_state, monkeypatch):
-    # Fix only the draw for the single sample, shot and port.
+def _sample_pnr_count(cir, u, with_state, monkeypatch):
+    """Sample one photon count on wire 0 with the uniform random number fixed at ``u``."""
     with monkeypatch.context() as m:
         m.setattr(torch, 'rand', lambda size, **kw: torch.full(size, u, **kw))
         result = cir.measure(shots=1, wires=[0], detector='pnrd', with_state=with_state, with_prob=with_state)
@@ -112,8 +112,8 @@ def _draw_fixed_pnr(cir, u, with_state, monkeypatch):
 
 @pytest.mark.parametrize('with_state', [False, True])
 @pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.float64), ('cpu', torch.float32), ('mps', torch.float32)])
-def test_pnr_tail_draw(monkeypatch, device, dtype, with_state):
-    """Sample a rare event that lies between adjacent double-precision cumulative probabilities."""
+def test_pnr_tail_sampling(monkeypatch, device, dtype, with_state):
+    """Check that a uniform random number close to 1 selects the correct photon count."""
     if device == 'mps' and not torch.backends.mps.is_available():
         pytest.skip('MPS is unavailable')
     cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
@@ -122,7 +122,7 @@ def test_pnr_tail_draw(monkeypatch, device, dtype, with_state):
     cir.to(dtype).to(device)
     state = cir()
     # Double-precision CDF at 46 and 47 is 0.999999877828 and 0.999999915962.
-    assert _draw_fixed_pnr(cir, 1 - torch.finfo(torch.float32).eps, with_state, monkeypatch) == 47
+    assert _sample_pnr_count(cir, 1 - torch.finfo(torch.float32).eps, with_state, monkeypatch) == 47
     assert state.mat_a.device.type == device
     assert state.mat_a.real.dtype == dtype
 
@@ -138,7 +138,7 @@ def test_lossy_pnr_tail_preserves_input_roundoff(monkeypatch, backend):
         cir.loss_t(0, 0.36)
         cir.to(dtype)
         cir()
-        assert _draw_fixed_pnr(cir, 1 - torch.finfo(torch.float32).eps, True, monkeypatch) == 11
+        assert _sample_pnr_count(cir, 1 - torch.finfo(torch.float32).eps, True, monkeypatch) == 11
 
 
 @pytest.mark.parametrize('with_state', [False, True])
@@ -148,7 +148,7 @@ def test_pnr_gap_is_not_a_tail_cutoff(monkeypatch, with_state):
     psi[0, 0, 0], psi[0, 8, 1] = math.sqrt(0.99), math.sqrt(0.01)
     cir = dq.QumodeCircuit(2, psi, backend='bargmann', cutoff=9)
     cir()
-    assert _draw_fixed_pnr(cir, 0.995, with_state, monkeypatch) == 8
+    assert _sample_pnr_count(cir, 0.995, with_state, monkeypatch) == 8
 
 
 def test_unresolved_pnr_tail_at_memory_limit(monkeypatch):
@@ -159,7 +159,7 @@ def test_unresolved_pnr_tail_at_memory_limit(monkeypatch):
     cir()
     monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 20 * 1024)
     with pytest.raises(ValueError, match='PNR tail'):
-        _draw_fixed_pnr(cir, 1 - 2**-51, False, monkeypatch)
+        _sample_pnr_count(cir, 1 - 2**-51, False, monkeypatch)
 
 
 @pytest.mark.parametrize('backend', ['bargmann', 'gaussian'])
@@ -192,9 +192,9 @@ def test_gaussian_count_instruments_return_the_same_native_branch(detector):
         rows = (records[0, :, 0] == n).nonzero().flatten()
         selected, p = cir.post_select(1, n, detector=detector, cutoff=1)
         assert isinstance(selected, dq.BargmannState) and selected.den_mat == sampled.den_mat
-        draws = sampled._select_batch(rows)
+        conditional_states = sampled._select_batch(rows)
         cutoff = max(n + 1, 4)
-        tensor = draws.to_fock(cutoff)
+        tensor = conditional_states.to_fock(cutoff)
         torch.testing.assert_close(tensor, selected.to_fock(cutoff).expand_as(tensor))
         expected = (1 - q) * q**n if detector == 'pnrd' or n == 0 else q
         torch.testing.assert_close(probabilities[0, rows], expected.expand(len(rows)))

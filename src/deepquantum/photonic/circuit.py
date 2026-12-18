@@ -2368,7 +2368,7 @@ class QumodeCircuit(Operation):
     def _sample_count_records(
         self, shots: int, wires: int | list[int] | None, detector: str, with_state: bool, with_prob: bool
     ) -> tuple | dict | list[dict]:
-        """Draw photon-count records for a histogram or for per-shot conditional states."""
+        """Sample photon counts for a histogram or per-shot conditional states."""
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < int(with_state):
             raise ValueError('shots must be a nonnegative integer and with_state=True requires at least one shot.')
         wires = _moment_wires(wires, self.nmode)
@@ -2400,14 +2400,14 @@ class QumodeCircuit(Operation):
         probability = weights.new_empty(batch, shots) if with_prob else None
         indices = records.new_empty(batch, shots) if with_state and remaining else None
         saved = []
-        draws = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
+        uniform_values = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
         for b in range(batch):
             branches = [(source._select_batch(b), weights[b], torch.arange(shots, device=weights.device))]
             for j, group in enumerate(positions):
                 children = []
                 last = j + 1 == len(positions)
                 for state, weight, rows in branches:
-                    counts = self._draw_port_counts(state, group, detector, draws[b, rows, j], weight)
+                    counts = self._sample_port_counts(state, group, detector, uniform_values[b, rows, j], weight)
                     records[b, rows, j] = counts
                     if last and probability is None and indices is None:
                         continue
@@ -2444,7 +2444,7 @@ class QumodeCircuit(Operation):
     def _sample_fock_count_records(
         self, source: torch.Tensor, shots: int, wires: list[int], nsubmode: int, detector: str, with_prob: bool
     ) -> tuple:
-        """Draw from the finite Fock diagonal and condition only on the reported spatial counts."""
+        """Sample from the finite Fock diagonal and condition only on the reported spatial counts."""
         from .qmath import _condition_fock_on_counts
 
         nmode = self.nmode * nsubmode
@@ -2483,12 +2483,12 @@ class QumodeCircuit(Operation):
         return (records, state, probability) if with_prob else (records, state)
 
     @torch.no_grad()
-    def _draw_port_counts(
+    def _sample_port_counts(
         self, state: BargmannState, group: list[int], detector: str, uniform: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        """Draw a spatial count without truncating the PNR tail or resolving the retained basis modes."""
+        """Sample counts at one spatial port without truncating the PNR tail or resolving individual submodes."""
         device = uniform.device
-        # Near one, float32 can round the entire CDF down to the largest draw.
+        # Near 1, rounding can prevent the float32 CDF from exceeding the largest uniform random number.
         # Recompute both the probabilities and their normalizer at the same precision.
         # Only sampling uses this temporary kernel. Conditioning uses the original state.
         if (
@@ -2509,7 +2509,7 @@ class QumodeCircuit(Operation):
             click = self._event_weight(1 - vacuum)
             return (uniform < click).long()
         # P(N < k) is fully contained in a local Fock box of width k. Extend the box
-        # until the highest uniform draw is covered, without renormalizing a truncated distribution.
+        # until the CDF exceeds every uniform random number, without renormalizing the truncated distribution.
         width = 2
         cdf = None
         while True:
@@ -2736,7 +2736,7 @@ class QumodeCircuit(Operation):
         )
 
     def _proposal_sampler_fock(self) -> tuple[int, ...]:
-        """Draw a uniform proposal from the output Fock basis."""
+        """Sample a proposal uniformly from the output Fock basis."""
         assert self.basis, 'Currently NOT supported.'
         sample = self._out_fock_basis[torch.randint(0, len(self._out_fock_basis), (1,))[0]]
         return tuple(sample.tolist())
@@ -2799,7 +2799,7 @@ class QumodeCircuit(Operation):
             return self._get_prob_gaussian([(*prefix, 0), (*prefix, 1)], state, 'threshold')
 
         def initial_threshold_pattern() -> tuple[int, ...]:
-            # The initial pattern counts as a shot, so draw its bits from successive conditional probabilities.
+            # The initial pattern counts as a shot, so sample its bits from successive conditional probabilities.
             prefix = ()
             for _ in range(nmode):
                 bit = torch.multinomial(threshold_weights(prefix), 1).item()
