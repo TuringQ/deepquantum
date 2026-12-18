@@ -574,7 +574,8 @@ def test_high_order_vacuum_moments_no_overflow_or_nan(backend):
 
 @pytest.mark.parametrize('device', ['cpu', 'mps'])
 @pytest.mark.parametrize('kind', ['raw', 'factorial', 'centered'])
-def test_fock_second_moment_hessian(device, kind):
+@pytest.mark.parametrize('powers', [None, [(2,)]], ids=['matrix', 'powers'])
+def test_fock_second_moment_hessian(device, kind, powers):
     if device == 'mps' and not torch.backends.mps.is_available():
         pytest.skip('MPS is unavailable')
 
@@ -582,9 +583,10 @@ def test_fock_second_moment_hessian(device, kind):
         cir = dq.QumodeCircuit(1, 'vac', backend='fock', cutoff=3, basis=False).to(device)
         ket = torch.stack([t.cos(), torch.zeros_like(t), t.sin()]).cfloat()
         cir(state=ket[None])
-        return cir.photon_number_moments(
-            powers=[(2,)], normal_ordered=kind == 'factorial', centered=kind == 'centered'
-        ).sum()
+        result = cir.photon_number_moments(
+            powers=powers, normal_ordered=kind == 'factorial', centered=kind == 'centered'
+        )
+        return (result[0] if powers is None else result).sum()
 
     # For cos(t)|0> + sin(t)|2>, the three moments are 4 sin²(t), 2 sin²(t) and sin²(2t).
     t = torch.tensor(0.25, device=device)

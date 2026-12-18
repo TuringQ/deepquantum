@@ -2019,66 +2019,50 @@ def photon_number_moments_fock(
     if normalize and bool((weight <= 0).any()):
         raise ValueError('Normalized moments require a positive state weight')
     out_dtype = prob.dtype
-    acc_dtype = torch.float64 if prob.device.type != 'mps' else out_dtype
-    num = torch.arange(cutoff, dtype=out_dtype, device=prob.device)
 
-    def marginal(active: list[int]) -> torch.Tensor:
+    def marginal(p: torch.Tensor, active: list[int]) -> torch.Tensor:
         traced = [axis + 1 for axis in range(nwire) if axis not in active]
-        return prob.sum(dim=traced) if traced else prob
+        return p.sum(dim=traced) if traced else p
+
+    def first_moments(p: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
+        return torch.stack([(marginal(p, [i]) * levels).sum(-1) for i in range(nwire)], dim=-1)
 
     if powers is None:
-        first = torch.stack([(marginal([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
-        second = prob.new_zeros(prob.shape[0], nwire, nwire)
-        if normal_ordered:
-            num_fac2 = num * (num - 1)
-            for i in range(nwire):
-                second[:, i, i] = (marginal([i]) * num_fac2).sum(-1)
+        num = torch.arange(cutoff, dtype=out_dtype, device=prob.device)
+
+        def second_moments(p: torch.Tensor, w: torch.Tensor, first: torch.Tensor) -> torch.Tensor:
+            if resolved_centered:
+                safe_w = torch.where(w <= 0, torch.ones_like(w), w)
+                means = first / safe_w[:, None]
+                factors = (num - means.unsqueeze(-1)).unbind(1)
+            else:
+                factors = (num,) * nwire
+            out = p.new_zeros(p.shape[0], nwire, nwire)
+            for i, x in enumerate(factors):
+                diagonal = x * (x - 1) if normal_ordered else x.square()
+                out[:, i, i] = (marginal(p, [i]) * diagonal).sum(-1)
                 for j in range(i + 1, nwire):
-                    val = (marginal([i, j]) * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
-                    second[:, i, j] = val
-                    second[:, j, i] = val
-        elif resolved_centered:
+                    product = x.unsqueeze(-1) * factors[j].unsqueeze(-2)
+                    value = (marginal(p, [i, j]) * product).sum(dim=(-2, -1))
+                    out[:, i, j] = value
+                    out[:, j, i] = value
+            return out
 
-            def eval_fock_cov(w_in: torch.Tensor, p_in: torch.Tensor) -> torch.Tensor:
-                safe_w = torch.where(w_in <= 0, torch.ones_like(w_in), w_in)
+        first = first_moments(prob, num)
+        second = second_moments(prob, weight, first)
+        if resolved_centered and not normalize and bool((weight == 0).any()):
 
-                def marg_in(active: list[int]) -> torch.Tensor:
-                    traced = [axis + 1 for axis in range(nwire) if axis not in active]
-                    return p_in.sum(dim=traced) if traced else p_in
+            def jvp_fock_cov(dw: torch.Tensor, dprob: torch.Tensor) -> torch.Tensor:
+                directional = second_moments(dprob, dw, first_moments(dprob, num))
+                return _zero_dir_finalize(directional, dw, dprob)
 
-                f_in = torch.stack([(marg_in([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
-                m_in = f_in / safe_w[:, None]
-                diffs = [num[None, :] - m_in[:, i : i + 1] for i in range(nwire)]
-                out = p_in.new_zeros(p_in.shape[0], nwire, nwire)
-                for i in range(nwire):
-                    out[:, i, i] = (marg_in([i]) * diffs[i].square()).sum(-1)
-                    for j in range(i + 1, nwire):
-                        val = (marg_in([i, j]) * (diffs[i][:, :, None] * diffs[j][:, None, :])).sum(dim=(-2, -1))
-                        out[:, i, j] = val
-                        out[:, j, i] = val
-                return out
-
-            second = eval_fock_cov(weight, prob)
-            zero_mask = weight == 0
-            if not normalize and bool(zero_mask.any()):
-
-                def jvp_fock_cov(dw: torch.Tensor, dprob: torch.Tensor) -> torch.Tensor:
-                    return _zero_dir_finalize(eval_fock_cov(dw, dprob), dw, dprob)
-
-                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_fock_cov, weight, prob)
-        else:
-            num_sq = num.square()
-            for i in range(nwire):
-                second[:, i, i] = (marginal([i]) * num_sq).sum(-1)
-                for j in range(i + 1, nwire):
-                    val = (marginal([i, j]) * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
-                    second[:, i, j] = val
-                    second[:, j, i] = val
+            second = _ZeroWeightCentered.apply(second, weight == 0, jvp_fock_cov, weight, prob)
         if normalize:
             second = second / weight[:, None, None]
             first = first / weight[:, None]
         return second, first
 
+    acc_dtype = torch.float64 if prob.device.type != 'mps' else out_dtype
     num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
 
     def eval_fock_powers(w_in: torch.Tensor, p_in: torch.Tensor, target_rows: list[tuple[int, ...]]) -> torch.Tensor:
@@ -2089,16 +2073,7 @@ def photon_number_moments_fock(
             p_acc = _ReverseGradMask.apply(p_acc, torch.finfo(out_dtype).max)
         w_acc = w_in.to(acc_dtype)
         safe_w = torch.where(w_acc <= 0, torch.ones_like(w_acc), w_acc)
-
-        def marg_acc(active: list[int]) -> torch.Tensor:
-            traced = [axis + 1 for axis in range(nwire) if axis not in active]
-            return p_acc.sum(dim=traced) if traced else p_acc
-
-        means_acc = (
-            torch.stack([(marg_acc([i]) * num_acc).sum(-1) for i in range(nwire)], dim=-1) / safe_w[:, None]
-            if resolved_centered
-            else None
-        )
+        means_acc = first_moments(p_acc, num_acc) / safe_w[:, None] if resolved_centered else None
         cols = []
         for row in target_rows:
             active = [i for i, k in enumerate(row) if k > 0]
@@ -2110,7 +2085,7 @@ def photon_number_moments_fock(
                 continue
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
-            p_act = marg_acc(active)
+            p_act = marginal(p_acc, active)
             for wire in reversed(active):
                 shape = [1] * (p_act.ndim - 1) + [cutoff]
                 if resolved_centered:
