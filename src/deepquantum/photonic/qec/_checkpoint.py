@@ -1,5 +1,6 @@
 """Checks performed before PyTorch copies a prepared optical state into another module."""
 
+import math
 import warnings
 
 import torch
@@ -18,6 +19,43 @@ def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool
             raise RuntimeError(f'size mismatch for {prefix}{name}: expected {target.shape}, got {value.shape}')
         if finite and not assign and isinstance(module, BargmannState) and name == 'coeff_c':
             module._check_comb_precision(value, target.real.dtype)
+
+
+def isolate_buffer_views(module: nn.Module, state_dict: dict, prefix: str) -> None:
+    """Give independent overlapping buffers private storage before sequential copy_ calls."""
+    spans = {}
+    # Include unwritten neighbors too: a partial restore must not alter a missing factor.
+    for owner in module.modules():
+        for tensor in owner.buffers(recurse=False):
+            if not tensor.numel() or tensor.is_meta:
+                continue
+            # data_ptr includes the view offset. Byte ranges also cover views of different dtypes.
+            start = tensor.data_ptr()
+            last = sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride(), strict=True))
+            spans.setdefault(tensor.device, []).append((start, start + (last + 1) * tensor.element_size(), tensor))
+
+    overlap = set()
+    for entries in spans.values():
+        active = []
+        for start, end, tensor in sorted(entries, key=lambda item: item[0]):
+            active = [item for item in active if item[1] > start]
+            for low, _, other in active:
+                # Interleaved slices can have intersecting spans but disjoint element addresses.
+                width = tensor.element_size()
+                if width == other.element_size() and (start - low) % width == 0:
+                    step = math.gcd(*tensor.stride(), *other.stride())
+                    if step > 1 and (start - low) // width % step:
+                        continue
+                overlap.update((tensor, other))
+            active.append((start, end, tensor))
+
+    if overlap:
+        for path, tensor in module.named_buffers(remove_duplicate=False):
+            # prepare_buffers already detaches computed buffers and warns about the old graph.
+            if tensor in overlap and prefix + path in state_dict and tensor.grad_fn is None:
+                parent, _, name = path.rpartition('.')
+                copy = tensor.detach().clone(memory_format=torch.contiguous_format)
+                setattr(module.get_submodule(parent), name, copy)
 
 
 def prepare_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool) -> None:

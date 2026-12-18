@@ -12,7 +12,7 @@ from ..gradient import _loss_readout
 from ..qmath import _moment_wires, _project_quadrature_moments
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell_moments import bell_characteristic
-from ._checkpoint import check_buffers, prepare_buffers, same_record
+from ._checkpoint import check_buffers, isolate_buffer_views, prepare_buffers, same_record
 from ._diagnostics import _xxpp_frequencies, bosonic_characteristic, bosonic_moments, displaced_trace
 from ._grid import grid_characteristic
 from .bridge import _check_units, bosonic_to_bargmann
@@ -207,6 +207,8 @@ class GKPProduct(nn.Module):
                 if path + name in state_dict:
                     check_shared(tensor, state_dict[path + name])
 
+        if not assign:
+            isolate_buffer_views(self, state_dict, prefix)
         for i in indices:
             prepare_buffers(self.factors[i], state_dict, f'{prefix}factors.{i}.', assign)
         self.__dict__.pop('_loss_fields', None)

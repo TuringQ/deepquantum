@@ -25,7 +25,9 @@ def test_complete_loss_readout_gradients(device, backend):
     second = (cov + mean @ mean.mT)[0] * (2 * dqp.kappa**2 / dqp.hbar)
     photons = initial.photon_number_mean_var()[0].sum()
     circuit = dqp.QumodeCircuit(1, source)
-    circuit.loss_t(0, encode=True)
+    # Supply an initial control so constructing the encoder does not consume
+    # the global RNG. The forward pass replaces it with the tested powers.
+    circuit.loss_t(0, inputs=0.5, encode=True)
     power = torch.tensor([[0.0], [0.52]], device=device, dtype=torch.double, requires_grad=True)
     out = circuit.to(device=device, dtype=torch.double)(power)
     if backend == 'bosonic':
@@ -56,7 +58,7 @@ def test_complete_loss_readout_gradients(device, backend):
 def test_complete_loss_retains_a_physical_linear_field(device):
     circuit = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=True)
     circuit.d(0, 0.5, 0.0)
-    circuit.loss_t(0, encode=True)
+    circuit.loss_t(0, inputs=0.5, encode=True)
     power = torch.zeros(1, dtype=torch.double, device=device, requires_grad=True)
     out = circuit.to(device=device, dtype=torch.double)(power)
     chi = GKPProduct(out).characteristic([1.0, 0.0])
@@ -75,7 +77,7 @@ def test_loss_slope_survives_conversion_and_composition(backend, angle):
     expected = (0.25 - 0.5 * q2) * k**2 * math.exp(-(k**2) / 4)
     circuit = dqp.QumodeCircuit(1, source)
     control = torch.tensor([math.pi if angle else 0.0], dtype=torch.double, requires_grad=True)
-    (circuit.loss if angle else circuit.loss_t)(0, encode=True)
+    (circuit.loss if angle else circuit.loss_t)(0, inputs=0.5, encode=True)
     out = circuit.double()(control)
     if backend == 'bosonic':
         # Reassemble stored buffers, then pass through an identity circuit.

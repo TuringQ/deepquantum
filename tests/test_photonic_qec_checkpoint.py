@@ -60,6 +60,69 @@ def test_shared_native_and_wrapped_input_roundtrip():
     torch.testing.assert_close(product.photon_number_mean_var(), expected)
 
 
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('wrapped', [False, True])
+@pytest.mark.parametrize('assign', [False, True])
+@pytest.mark.parametrize('layout', ['same', 'partial', 'adjacent', 'interleaved'])
+def test_product_checkpoint_fock_views(device, wrapped, assign, layout):
+    def factor(x):
+        state = dqp.BargmannState(x, nmode=1, cutoff=2)
+        return GKPResource(state) if wrapped else state
+
+    zero = torch.tensor([1, 0], dtype=torch.cdouble, device=device)
+    # For partial overlap the two vacuum kets need different values at the shared entry.
+    source = GKPProduct(factor(zero), factor(zero.clone() if layout == 'partial' else zero.flip(0)))
+    if layout == 'same':
+        data = zero.clone()
+        left = right = data
+    elif layout == 'partial':
+        data = zero.new_tensor([0, 1, 0])
+        left, right = data[:2], data[1:]
+    elif layout == 'adjacent':
+        data = zero.repeat(2)
+        left, right = data[:2], data[2:]
+    else:
+        data = zero.repeat_interleave(2)
+        left, right = data[::2], data[1::2]
+    target = GKPProduct(factor(left), factor(right))
+    before = data.clone()
+    target.load_state_dict(_snapshot(source), assign=assign)
+    torch.testing.assert_close(target.norm(), source.norm())
+    torch.testing.assert_close(target.photon_number_mean_var(), source.photon_number_mean_var())
+    if assign or layout in ('same', 'partial'):
+        torch.testing.assert_close(data, before)
+    else:
+        torch.testing.assert_close(left, zero)
+        torch.testing.assert_close(right, zero.flip(0))
+
+
+def test_partial_product_restore_keeps_omitted_neighbor():
+    def factor(x):
+        return dqp.BargmannState(x, nmode=1, cutoff=2)
+
+    zero = torch.tensor([1, 0], dtype=torch.cdouble)
+    target = GKPProduct(factor(zero), factor(zero))
+    source = GKPProduct(factor(zero.flip(0)), factor(zero.clone()))
+    saved = _snapshot(source)
+    del saved['factors.1.coeff_c']
+    target.load_state_dict(saved, strict=False)
+    torch.testing.assert_close(target.photon_number_mean_var(), source.photon_number_mean_var())
+
+
+def test_resource_probabilities_sharing_storage_restore_independently():
+    def factor(p):
+        return GKPResource(dqp.BargmannState([0]), probability=p)
+
+    source = GKPProduct(factor(0.25), factor(0.75))
+    p = source.factors[0].probability.new_tensor([0.5])
+    target = GKPProduct(factor(p), factor(p))
+    assert target.factors[0].probability is target.factors[1].probability is p
+    target.load_state_dict(_snapshot(source))
+    for actual, expected in zip(target.factors, source.factors, strict=True):
+        torch.testing.assert_close(actual.probability, expected.probability)
+    torch.testing.assert_close(p, p.new_tensor([0.5]))
+
+
 def test_incompatible_factor_type_rejected_before_copy():
     grid = GKPResource('0', squeezing_db=8)
     pair = gkp_bell(8, factorized=True)
