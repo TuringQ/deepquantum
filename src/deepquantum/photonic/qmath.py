@@ -817,12 +817,17 @@ def _wick_moments(
     return torch.stack([moments[order] for order in powers], dim=-1)
 
 
-def _moment_weight(weight: torch.Tensor, normalize: bool) -> torch.Tensor:
-    """Validate and broadcast the state weight over quadrature coordinates."""
+def _check_moment_weight(weight: torch.Tensor, normalize: bool) -> None:
+    """Require finite state weights and a positive trace for normalized moments."""
     if not bool(torch.isfinite(weight).all()):
         raise ValueError('Moments require a finite state weight')
     if normalize and bool((weight.real <= 0).any()):
         raise ValueError('Normalized moments require a positive state weight')
+
+
+def _moment_weight(weight: torch.Tensor, normalize: bool) -> torch.Tensor:
+    """Broadcast the validated state weight over quadrature coordinates."""
+    _check_moment_weight(weight, normalize)
     return weight.real[..., None, None]
 
 
@@ -1205,10 +1210,7 @@ def _combine_factorial_moments(
     normalize: bool,
 ) -> torch.Tensor:
     """Convert unnormalized factorial moments to the requested products in input order."""
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError('Moments require a finite state weight')
-    if normalize and bool((weight.real <= 0).any()):
-        raise ValueError('Normalized moments require a positive state weight')
+    _check_moment_weight(weight, normalize)
     weight_real = weight.real
     out_dtype = weight_real.dtype
     if normal_ordered:
@@ -1425,10 +1427,7 @@ def _gaussian_cumulant_photon_moments(
         coeff = component_weight.to(acc_complex)
         anchor = coeff.abs().argmax(1, keepdim=True)
         total = coeff.sum(1).real
-        if not bool(torch.isfinite(total).all()):
-            raise ValueError('Moments require a finite state weight')
-        if normalize and bool((total <= 0).any()):
-            raise ValueError('Normalized moments require a positive state weight')
+        _check_moment_weight(total, normalize)
         zero_mass = total == 0
         divisor = torch.where(zero_mass, torch.ones_like(total), total)
         base = coeff.reshape(-1)
@@ -1846,10 +1845,7 @@ def photon_number_moments_bosonic(
     cov, mean = _gaussian_marginal([cov, mean], wires)
     total_weight = weight.sum(-1).real
     if powers is None:
-        if not bool(torch.isfinite(total_weight).all()):
-            raise ValueError('Moments require a finite state weight')
-        if normalize and bool((total_weight <= 0).any()):
-            raise ValueError('Normalized moments require a positive state weight')
+        _check_moment_weight(total_weight, normalize)
         return _component_second_moments(
             *_gaussian_photon_number_moments_2nd(cov, mean),
             weight,
@@ -1858,20 +1854,14 @@ def photon_number_moments_bosonic(
             centered=resolved_centered,
             normalize=normalize,
         )
-    cov = cov.flatten(0, 1)
-    mean = mean.flatten(0, 1)
     out_dtype = cov.dtype
-    real_component = not (weight.is_complex() and bool(weight.imag.any())) and not (
-        mean.is_complex() and bool(mean.imag.any())
-    )
-    if ncomb == 1 and real_component:
-        # A single real Gaussian component: the cumulant recurrence avoids combining factorial moments
-        # of order mean**k, which cancel catastrophically for raw and centered moments of bright states.
-        if not bool(torch.isfinite(total_weight).all()):
-            raise ValueError('Moments require a finite state weight')
-        if normalize and bool((total_weight <= 0).any()):
-            raise ValueError('Normalized moments require a positive state weight')
-        mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean.real if mean.is_complex() else mean)
+    if (
+        ncomb == 1
+        and not (weight.is_complex() and bool(weight.imag.any()))
+        and not (mean.is_complex() and bool(mean.imag.any()))
+    ):
+        _check_moment_weight(total_weight, normalize)
+        mat_a, vec_b = _gaussian_ladder_normal_params(cov[:, 0], mean[:, 0].real)
         return _single_gaussian_moments(
             mat_a,
             vec_b,
@@ -1884,14 +1874,7 @@ def photon_number_moments_bosonic(
         )
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
     if resolved_centered:
-        return _component_centered_moments(
-            mat_a.unflatten(0, (batch, ncomb)),
-            vec_b.unflatten(0, (batch, ncomb)),
-            weight,
-            powers,
-            normalize=normalize,
-            out_dtype=out_dtype,
-        )
+        return _component_centered_moments(mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype)
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
     acc_real = torch.float64 if cov.device.type != 'mps' else out_dtype
     weight_e = (
@@ -1900,8 +1883,7 @@ def photon_number_moments_bosonic(
         else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
     )
     paired = [order + order for order in factorial_orders]
-    vals = _weighted_photon_wick(mat_a, vec_b, paired, weight_e.reshape(-1), normal_ordered=normal_ordered)
-    weighted = vals.reshape(batch, ncomb, len(factorial_orders)).sum(1)
+    weighted = _weighted_photon_wick(mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return _combine_factorial_moments(
         fmap,
@@ -2002,10 +1984,7 @@ def photon_number_moments_fock(
     prob = prob.permute(perm)
     nwire = len(wires)
     weight = prob.flatten(1).sum(-1)
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError('Moments require a finite state weight')
-    if normalize and bool((weight <= 0).any()):
-        raise ValueError('Normalized moments require a positive state weight')
+    _check_moment_weight(weight, normalize)
     out_dtype = prob.dtype
 
     def marginal(p: torch.Tensor, active: list[int]) -> torch.Tensor:

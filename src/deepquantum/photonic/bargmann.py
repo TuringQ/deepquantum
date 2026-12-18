@@ -18,6 +18,7 @@ from torch.nn import functional
 import deepquantum.photonic as dqp
 
 from .qmath import (
+    _check_moment_weight,
     _combine_factorial_moments,
     _component_centered_moments,
     _component_second_moments,
@@ -831,10 +832,7 @@ def _photon_number_moments(
         return result
 
     if powers is None:
-        if not bool(torch.isfinite(weight_real).all()):
-            raise ValueError('Moments require a finite state weight')
-        if normalize and bool((weight_real <= 0).any()):
-            raise ValueError('Normalized moments require a positive state weight')
+        _check_moment_weight(weight_real, normalize)
         if not generating.naux:
             return _component_second_moments(
                 *_ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b),
@@ -879,10 +877,7 @@ def _photon_number_moments(
         return second, first
 
     if not generating.naux and generating.nlin == 1:
-        if not bool(torch.isfinite(weight_real).all()):
-            raise ValueError('Moments require a finite state weight')
-        if normalize and bool((weight_real <= 0).any()):
-            raise ValueError('Normalized moments require a positive state weight')
+        _check_moment_weight(weight_real, normalize)
         return _single_gaussian_moments(
             generating.mat_a[:, 0],
             generating.vec_b[:, 0],
