@@ -27,7 +27,7 @@ def _frequencies(values, ref: torch.Tensor) -> torch.Tensor:
     """Resolve fixed grid frequencies without synchronizing a GPU for constant inputs."""
     if isinstance(values, tuple) and len(values) == 2 and all(isinstance(x, (int, float)) for x in values):
         if all(math.isfinite(x) and x > 0 for x in values):
-            return ref.real.new_tensor(values)
+            return torch.tensor(values, dtype=ref.real.dtype, device=ref.device)
     else:
         if isinstance(values, (tuple, list)) and any(torch.is_tensor(x) for x in values):
             values = torch.stack([torch.as_tensor(x, device=ref.device) for x in values])
@@ -51,7 +51,8 @@ def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Ten
     values = []
     # Trace rho D(alpha), contracting only one displacement, not D rho D†.
     for k, phase in zip(freq, (math.pi / 2, math.pi), strict=True):
-        kernel = Displacement([k / math.sqrt(2), k.new_tensor(phase)]).get_bargmann()
+        angle = torch.tensor(phase, dtype=k.dtype, device=k.device)
+        kernel = Displacement([k / math.sqrt(2), angle]).get_bargmann()
         joint = dm.polyexp.tensor_product(kernel)
         values.append(joint.contract([(0, 3), (1, 2)]).evaluate())
     return torch.stack(values, -1), *dm.photon_number_mean_var()

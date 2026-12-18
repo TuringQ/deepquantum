@@ -165,6 +165,38 @@ def test_fock_operator_cache_and_gradients():
     assert _fixed_displacements.cache_info() == info
 
 
+def test_fock_diagnostics_preserve_forward_tangents_at_identity():
+    rho = torch.tensor([[0.5, 0.5j], [-0.5j, 0.5]], dtype=torch.cdouble)
+    state = dqp.BargmannState(rho, nmode=1, cutoff=2, den_mat=True)
+
+    def rotate(theta):
+        circuit = dqp.QumodeCircuit(1, state)
+        circuit.ps(0, theta)
+        return _moments(circuit.double()(), (1.0, 1.0))[0][0, 0].imag
+
+    def change_frequency(k):
+        return _moments(state, torch.stack((k, k)))[0][0, 0].real
+
+    for observable, point in ((rotate, 0.0), (change_frequency, 1.0)):
+        x = torch.tensor(point, dtype=torch.double)
+        _, actual = torch.func.jvp(observable, (x,), (torch.ones_like(x),))
+        expected = (observable(x + 1e-6) - observable(x - 1e-6)) / 2e-6
+        torch.testing.assert_close(actual, expected, atol=1e-9, rtol=0)
+
+
+def test_fock_diagnostics_transform_does_not_cache_wrapped_operators():
+    def contrast(theta):
+        psi = torch.stack([theta.cos(), 1j * theta.sin()])
+        state = dqp.BargmannState(torch.outer(psi, psi.conj()), nmode=1, cutoff=2, den_mat=True)
+        return _moments(state, (1.0, 1.0))[0].real.sum()
+
+    theta = torch.tensor(0.3, dtype=torch.double)
+    info = _fixed_displacements.cache_info()
+    _, actual = torch.func.jvp(contrast, (theta,), (torch.ones_like(theta),))
+    assert _fixed_displacements.cache_info() == info
+    torch.testing.assert_close(actual, (contrast(theta + 1e-6) - contrast(theta - 1e-6)) / 2e-6)
+
+
 def test_evolved_or_differentiable_kernel_is_not_raw_fock():
     dm = dqp.BargmannState(torch.eye(3, dtype=torch.double) / 3, nmode=1, cutoff=3, den_mat=True)
     freq = torch.tensor([1.2, 2.3], dtype=torch.double)

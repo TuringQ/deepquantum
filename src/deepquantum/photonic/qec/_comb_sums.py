@@ -7,7 +7,7 @@ import torch
 import deepquantum.photonic as dqp
 
 
-def _prefix(values: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
+def _prefix(values: torch.Tensor, radius: torch.Tensor | None) -> torch.Tensor:
     """Sum over |s| <= 2r - |d| with s and d of the same parity.
 
     The final axis contains nonnegative s with ± degeneracy already included.
@@ -15,11 +15,16 @@ def _prefix(values: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
     """
     n = values.shape[-1]
     sums = torch.nn.functional.pad(values, (0, 1)).unflatten(-1, (-1, 2)).cumsum(-2).flatten(-2)
+    if radius is None:
+        # Equal supports have 2r = n - 1 on both arms. Drop the padding and read in reverse.
+        return sums[..., :n].flip(-1)
     stop = 2 * radius[:, None] - torch.arange(n, device=values.device)
     return sums.gather(-1, stop.clamp_min(0).expand_as(values)) * (stop >= 0)
 
 
-def _packet_factors(width: torch.Tensor, radius: torch.Tensor, pitch: float, size: int) -> tuple[torch.Tensor, ...]:
+def _packet_factors(
+    width: torch.Tensor, radius: torch.Tensor | None, pitch: float, size: int
+) -> tuple[torch.Tensor, ...]:
     """Factor the normalized packet weights by midpoint and separation.
 
     For indices i,j let s=i+j and d=i-j. They have the same parity and
@@ -39,7 +44,7 @@ def _packet_factors(width: torch.Tensor, radius: torch.Tensor, pitch: float, siz
 
 
 def _input_moments(
-    width: torch.Tensor, radius: torch.Tensor, center: torch.Tensor, ws: torch.Tensor, wd: torch.Tensor
+    width: torch.Tensor, radius: torch.Tensor | None, center: torch.Tensor, ws: torch.Tensor, wd: torch.Tensor
 ) -> torch.Tensor:
     """Sum mass and Weyl-ordered q², p², q⁴, p⁴, q²p² in linear time and space."""
     t = width[:, None]
@@ -55,7 +60,7 @@ def _input_moments(
 
 def _input_characteristic(
     width: torch.Tensor,
-    radius: torch.Tensor,
+    radius: torch.Tensor | None,
     center: torch.Tensor,
     ws: torch.Tensor,
     kq: torch.Tensor,
@@ -64,11 +69,11 @@ def _input_characteristic(
     """Evaluate both characteristic functions with translated overlaps."""
     t = width[:, None]
     kq, kp = kq[..., None], kp[..., None] / 2
-    phase = ws * (kq * center).cos()
+    phase_sum = _prefix(ws * (kq * center).cos(), radius)
     # Restore the displacement inside the negative square before evaluating
     # the exponential. Both signs of d are represented, including d=0.
     shifted = ws * ((-(center - kp).square() / t).exp() + (-(center + kp).square() / t).exp()) / 2
-    return (_prefix(phase, radius) * shifted).sum(-1) * (-width * kq.squeeze(-1).square() / 4).exp()
+    return (phase_sum * shifted).sum(-1) * (-width * kq.squeeze(-1).square() / 4).exp()
 
 
 def _bell_statistics(
@@ -111,8 +116,10 @@ def _bell_statistics(
 def _bell_transform(ref: torch.Tensor, controlled: bool) -> torch.Tensor:
     """Symplectic map from input position combs to the two output modes."""
     if controlled:
-        return ref.new_tensor([[0, 0, -1, 0], [0, 1, -1, 0], [1, 0, 0, -1], [0, 0, 0, 1]])
-    return ref.new_tensor([[1, -1, 0, 0], [1, 1, 0, 0], [0, 0, 1, -1], [0, 0, 1, 1]]) / math.sqrt(2)
+        matrix = [[0, 0, -1, 0], [0, 1, -1, 0], [1, 0, 0, -1], [0, 0, 0, 1]]
+        return torch.tensor(matrix, dtype=ref.dtype, device=ref.device)
+    matrix = [[1, -1, 0, 0], [1, 1, 0, 0], [0, 0, 1, -1], [0, 0, 1, 1]]
+    return torch.tensor(matrix, dtype=ref.dtype, device=ref.device) / math.sqrt(2)
 
 
 def _bell_quadratures(moments: torch.Tensor, controlled: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -120,4 +127,5 @@ def _bell_quadratures(moments: torch.Tensor, controlled: bool) -> tuple[torch.Te
     s = _bell_transform(moments, controlled)
     inputs = (moments[1:3] / moments[0]).flatten()
     cov = (s * inputs) @ s.T * (dqp.hbar / (2 * dqp.kappa**2))
-    return cov[None], cov.new_zeros(1, 4, 1)
+    # Parity fixes the mean to zero. Keep a zero derivative with respect to both source widths.
+    return cov[None], (inputs * 0).reshape(1, 4, 1)

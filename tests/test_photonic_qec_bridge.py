@@ -49,6 +49,40 @@ def test_gkp_shared_covariance_bridge(db):
     torch.testing.assert_close(back.weight, state.weight)
 
 
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_bridge_at_strong_squeezing_and_tight_threshold(device):
+    db = torch.tensor(14.0, dtype=torch.double, device=device, requires_grad=True)
+    source = dqp.GKPResource('+i', backend='bosonic', squeezing_db=db, amp_cutoff=1e-6)
+    dm = source.to_dm()
+    expected, actual = source.quality(), dqp.qec.gkp_quality(dm)
+    torch.testing.assert_close(actual, expected, atol=1e-9, rtol=0)
+    local = dqp.qec.GKPProduct(dm).characteristic([2 * math.sqrt(math.pi), 0])
+    torch.testing.assert_close(local, expected['stabilizers'][:, 0], atol=1e-10, rtol=0)
+    for field in ('stabilizers', 'photon_var'):
+        grad = torch.autograd.grad(actual[field].real.sum(), db, retain_graph=True)[0]
+        reference = torch.autograd.grad(expected[field].real.sum(), db, retain_graph=True)[0]
+        torch.testing.assert_close(grad, reference, atol=1e-9, rtol=0)
+    outside = dqp.GKPResource('0', backend='bosonic', squeezing_db=db + 2)
+    with pytest.raises(ValueError, match='out of range'):
+        outside.to_dm()
+    assert not outside.conversions
+    assert torch.isfinite(outside.quality()['photon_mean']).all()
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_bridge_reserves_range_for_variance_gradient(device):
+    # The trace fits, but derivatives of fourth-order moments with respect to c overflow.
+    db = torch.tensor(15.0, dtype=torch.double, device=device, requires_grad=True)
+    source = dqp.GKPResource('qunaught', backend='bosonic', squeezing_db=db, amp_cutoff=1e-5)
+    with pytest.raises(ValueError, match='out of range'):
+        source.to_dm()
+    assert not source.conversions
+    ref = source.quality()
+    assert torch.isfinite(torch.autograd.grad(ref['photon_var'].sum(), db)[0])
+    with torch.no_grad():
+        torch.testing.assert_close(dqp.qec.gkp_quality(source.to_dm()), ref, atol=1e-9, rtol=0)
+
+
 def test_coherent_cross_terms_and_fock_overlap():
     alpha = torch.tensor([0.4 + 0.5j, -0.6 + 0.2j], dtype=torch.cdouble)
     coeff = torch.tensor([1, 0.3 + 0.7j], dtype=torch.cdouble) * torch.exp(-alpha.abs().square() / 2)

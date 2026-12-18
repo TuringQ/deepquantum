@@ -1,4 +1,4 @@
-"""Direct single-mode GKP diagnostics for Gaussian sums and lifted Fock densities."""
+"""GKP frequency inputs and direct diagnostics for Gaussian sums and lifted Fock densities."""
 
 import math
 from functools import lru_cache
@@ -7,10 +7,20 @@ import torch
 
 import deepquantum.photonic as dqp
 
+from ..gradient import _can_specialize
 from ..qmath import photon_number_mean_var_cv, photon_number_mean_var_fock
 from ..state import BargmannState, BosonicState
 
 _BOSONIC_BLOCK_BYTES = 64 << 20
+
+
+def _xxpp_frequencies(values, device: torch.device) -> torch.Tensor:
+    """Build real frequencies without converting trainable scalar tensors to Python numbers."""
+    if isinstance(values, (tuple, list)) and any(isinstance(x, (torch.Tensor, tuple, list)) for x in values):
+        return torch.stack([_xxpp_frequencies(x, device) for x in values])
+    if torch.as_tensor(values).is_complex():
+        raise ValueError('Expected real xxpp frequencies')
+    return torch.as_tensor(values, dtype=torch.double, device=device)
 
 
 def bosonic_moments(state: BosonicState, freq: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -117,19 +127,13 @@ def fock_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor
     if (
         not state.den_mat
         or state.nmode != 1
-        or state.polyexp.aux_shape != (size, size)
-        or state.mat_a.requires_grad
-        or state.vec_b.requires_grad
         or getattr(state, '_loss_fields', None)
+        or not state.polyexp._is_fock_lift((size, size))
     ):
         return None
-    # Test the exact lift, since the auxiliary dimensions alone survive optical evolution.
-    exchange = torch.eye(4, dtype=state.mat_a.dtype, device=state.mat_a.device).roll(2, dims=0)
-    if not torch.equal(state.mat_a, exchange.expand_as(state.mat_a)) or state.vec_b.count_nonzero():
-        return None
     rho = state.coeff_c.sum(1)
-    # Bound retained operator memory, and never detach a trainable frequency.
-    if freq.requires_grad or size > 256:
+    # Do not cache tensors constructed inside torch.func or call tolist on their wrappers.
+    if size > 256 or torch._C._are_functorch_transforms_active() or not _can_specialize(freq):
         operators = _displacements(size, freq.double()).to(rho.dtype)
     else:
         operators = _fixed_displacements(size, tuple(freq.tolist()), rho.dtype, rho.device)

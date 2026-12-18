@@ -7,6 +7,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
+from ..gradient import _can_specialize
 from ..state import BosonicState
 from ._grid import orthonormalize_basis
 
@@ -75,7 +76,7 @@ def bosonic_comb(
         weights = ((1 - 2 * ((k * j) % 2)) * envelope)[None]
     else:
         weights = _logical_weights(ket, k, j, envelope, orthonormalize)
-    if not weights.requires_grad:
+    if _can_specialize(weights):
         keep = weights.ne(0).any(0)
         k, j, weights = k[keep], j[keep], weights[:, keep]
     total = weights.sum(-1, keepdim=True)

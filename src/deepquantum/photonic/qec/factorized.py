@@ -17,6 +17,7 @@ from ._comb_sums import (
     _packet_factors,
     _prefix,
 )
+from ._diagnostics import _xxpp_frequencies
 from ._grid import damping
 
 
@@ -93,14 +94,14 @@ class FactorizedBell(nn.Module):
         return math.sqrt((2 if self.method == 'qunaught_bs' else 4) * math.pi)
 
     def _support(self, threshold: float):
-        values = self.width.detach().tolist()
+        values = tuple(t.item() for t in self.width.detach().cpu().unbind())
         if not all(0 < t < 1 for t in values):
             raise ValueError('Invalid physical widths for a finite comb')
         upper = -2 * math.log(threshold) / min(values)
         if upper >= (self._pitch * (1 << 19)) ** 2:
             raise ValueError('Position comb too large for this damping and cutoff')
         radii = tuple(math.floor(math.sqrt(-2 * math.log(threshold) / t) / self._pitch) for t in values)
-        radius = self.width.new_tensor(radii, dtype=torch.long)
+        radius = None if radii[0] == radii[1] else torch.tensor(radii, dtype=torch.long, device=self.width.device)
         counts = tuple(2 * n + 1 for n in radii)
         return counts, radius, _packet_factors(self.width, radius, self._pitch, max(counts))
 
@@ -172,9 +173,7 @@ class FactorizedBell(nn.Module):
         The result has shape (...) and is real by inversion symmetry. Joint
         frequencies probe both output modes, including nonlocal grid correlations.
         """
-        if torch.as_tensor(frequencies).is_complex():
-            raise ValueError('Expected real xxpp frequencies')
-        k = torch.as_tensor(frequencies, dtype=self.width.dtype, device=self.width.device)
+        k = _xxpp_frequencies(frequencies, self.width.device)
         if not k.ndim or k.shape[-1] != 4 or not torch.isfinite(k).all():
             raise ValueError('Expected finite xxpp frequencies with shape (..., 4)')
         size = max(self.input_components)

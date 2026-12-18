@@ -33,11 +33,12 @@ from .bargmann import (
     vacuum_bargmann,
 )
 from .draw import GaussianGraphVisualizer
-from .gradient import _loss_readout
+from .gradient import _can_specialize, _loss_readout
 from .qmath import (
     _first_order_indices,
     _moment_powers,
     _moment_wires,
+    _project_quadrature_mean,
     _project_quadrature_moments,
     _quadrature_angles,
     _quadrature_mean_ladder,
@@ -619,6 +620,35 @@ class BargmannState(nn.Module):
         """
         return self._kernel_bytes(True)
 
+    @staticmethod
+    def _check_comb_product(states: Sequence['BargmannState'], *, den_mat: bool) -> None:
+        """Reject underflow before multiplying nonzero GKP coefficients, including ket outer products."""
+        if not any(state._gkp_finite for state in states):
+            return
+        first = states[0]
+        tiny = torch.finfo(first.coeff_c.real.dtype).tiny
+        if all(state is first for state in states):
+            # Outer products and repeated copies need only one comparison per coefficient.
+            copies = len(states) * (2 if den_mat and not first.den_mat else 1)
+            c = first.coeff_c.detach().abs()
+            unsafe = ((c != 0) & (c < tiny ** (1 / copies))).any()
+        else:
+            if any(
+                s.coeff_c.device != first.coeff_c.device or s.coeff_c.dtype != first.coeff_c.dtype for s in states[1:]
+            ):
+                raise ValueError('Tensor product requires a common dtype and device')
+            batch = max(state.coeff_c.shape[0] for state in states)
+            minimum = 0
+            for state in states:
+                if state.coeff_c.shape[0] not in (1, batch):
+                    raise ValueError(f'Cannot broadcast batch size {state.coeff_c.shape[0]} to {batch}')
+                c = state.coeff_c.detach().abs().flatten(1)
+                copies = 2 if den_mat and not state.den_mat else 1
+                minimum = minimum + copies * c.masked_fill(c == 0, torch.inf).amin(1).log()
+            unsafe = (minimum < math.log(tiny)).any()
+        if unsafe:
+            raise ValueError('Joint coefficients would underflow. Keep the independent factors or use GKPProduct.')
+
     def _check_product(
         self, den_mat: bool, max_memory: int | str | None = None, other: 'BargmannState | None' = None
     ) -> int | None:
@@ -636,6 +666,7 @@ class BargmannState(nn.Module):
                 f'Bargmann {kind} kernel requires {size} bytes before temporaries, exceeding the {limit} byte limit. '
                 'Reduce the batch size or keep independent states factored.'
             )
+        self._check_comb_product((self,) if other is None else (self, other), den_mat=den_mat)
         return budget
 
     def to_dm(self, *, max_memory: int | str | None = None) -> 'BargmannState':
@@ -645,6 +676,10 @@ class BargmannState(nn.Module):
             max_memory: Optional limit on newly materialized kernel buffers in bytes
                 or with units such as ``'8GB'`` or ``'8GiB'``. Existing density operators
                 are returned unchanged. This does not bound temporary storage.
+
+        Raises:
+            MemoryError: The dense output would exceed the memory limit.
+            ValueError: A protected GKP outer product would exceed the working precision.
         """
         if self.den_mat:
             return self
@@ -660,7 +695,8 @@ class BargmannState(nn.Module):
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
 
         The result uses this state's default readout cutoff. Coefficients must
-        have the same dtype and device. State weights multiply.
+        have the same dtype and device. State weights multiply. For finite GKP
+        inputs, the product is checked for coefficient underflow before expansion.
 
         Args:
             other: Independent state to append.
@@ -781,7 +817,7 @@ class BargmannState(nn.Module):
         if self._has_prepared_buffers():
             return True
         a, b = self.mat_a, self.vec_b
-        if a.requires_grad or b.requires_grad:
+        if not (_can_specialize(a) and _can_specialize(b)):
             return False
         return torch.equal(a, a[:1, :1].real.expand_as(a)) and torch.equal(b, b[:1].real.expand_as(b))
 
@@ -821,7 +857,7 @@ class BargmannState(nn.Module):
             and self.nmode == 2
             and self.mat_a.dtype == torch.cdouble
             and self.mat_a.shape[0] == 1
-            and (not self.mat_a.requires_grad or self._has_prepared_buffers())
+            and (self._has_prepared_buffers() or _can_specialize(self.mat_a))
             and not self.polyexp.naux
             and torch.equal(self.mat_a, self.mat_a[:, :1].expand_as(self.mat_a))
         )
@@ -889,6 +925,19 @@ class BargmannState(nn.Module):
         Returns:
             Real tensor of shape ``(batch, len(wires), 1)`` in the current ``hbar`` and ``kappa`` units.
         """
+        if self._has_bell_source() or self._is_gkp_grid():
+            selected = _moment_wires(wires, self.nmode)
+            angles = _quadrature_angles(phi, len(selected), self.vec_b, flatten=True)
+            if self.nmode == 1:
+                from .qec._grid import grid_quadrature_mean
+
+                first = grid_quadrature_mean(self, normalize)
+            else:
+                # Fresh Bell sources have inversion symmetry at every input squeezing.
+                # Retain the zero derivative in both the state and the homodyne angle.
+                zero = self.vec_b[:, :1, :1].real * 0
+                first = zero.expand(-1, 2 * len(selected), -1)
+            return _project_quadrature_mean(first, angles)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         first = _quadrature_mean_ladder(_annihilation_means(generating), phi)
         return first / weight[:, None, None] if normalize else first

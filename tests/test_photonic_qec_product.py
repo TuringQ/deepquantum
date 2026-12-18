@@ -230,6 +230,54 @@ def test_joint_logical_grid_survives_high_squeezing(monkeypatch):
         product.characteristic([0.0, 1.0])
 
 
+@pytest.mark.parametrize('device', DEVICES)
+def test_repeated_bell_characteristic_keeps_distinct_frequencies_and_gradients(device, monkeypatch):
+    db = torch.tensor(8.5, dtype=torch.double, device=device, requires_grad=True)
+    shared = gkp_bell(db, factorized=True, max_memory=128)
+    other = gkp_bell(db.clone(), method='controlled', factorized=True)
+    data = GKPResource.batch(['0', '1'], squeezing_db=db)
+    states = GKPProduct(shared, data, other, shared, shared)
+    k = torch.linspace(-0.13, 0.31, 18, device=device, dtype=torch.double, requires_grad=True)
+    q, p = k.chunk(2)
+
+    def local(i):
+        return torch.cat((q[i : i + 2], p[i : i + 2]))
+
+    expected = GKPProduct(data).characteristic(k[[2, 11]]) * other.characteristic(local(3))
+    for i in (0, 5, 7):
+        expected = expected * shared.characteristic(local(i))
+    original = shared.characteristic
+    calls = []
+
+    def counted(vectors):
+        calls.append(vectors.shape)
+        return original(vectors)
+
+    monkeypatch.setattr(shared, 'characteristic', counted)
+    actual = states.characteristic(k)
+    assert calls == [(3, 4)]
+    torch.testing.assert_close(actual, expected)
+    grad = torch.autograd.grad(actual.real.sum(), (k, db), retain_graph=True)
+    torch.testing.assert_close(grad, torch.autograd.grad(expected.real.sum(), (k, db)))
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_characteristic_preserves_trainable_frequencies_in_lists(device):
+    bell = gkp_bell(8.0, factorized=True).to(device)
+    product = GKPProduct(bell, bell)
+    x = torch.tensor(0.37, dtype=torch.double, device=device, requires_grad=True)
+    y = torch.tensor(-0.12, dtype=torch.double, device=device, requires_grad=True)
+    rows = [[x, 0.0, y, 0.0], [0.0, y, 0.0, -x]]
+    k = torch.stack([x, x * 0, y, x * 0, x * 0, y, x * 0, -x])
+    for source, values, vector in ((bell, rows, k.view(2, 4)), (product, rows[0] + rows[1], k)):
+        actual = source.characteristic(values)
+        expected = source.characteristic(vector)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.autograd.grad(actual.real.sum(), (x, y))
+        ref = torch.autograd.grad(expected.real.sum(), (x, y), retain_graph=True)
+        torch.testing.assert_close(grad, ref)
+
+
 def test_mixed_complex_characteristic_and_zero_frequency_gradient(monkeypatch):
     monkeypatch.setattr(dqp, 'hbar', 1.0)
     monkeypatch.setattr(dqp, 'kappa', 2**-0.5)

@@ -17,6 +17,7 @@ from torch.nn import functional
 
 import deepquantum.photonic as dqp
 
+from .gradient import _can_specialize
 from .qmath import (
     _combine_factorial_moments,
     _component_centered_moments,
@@ -259,6 +260,17 @@ class BargmannPolyExp:
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c
         )
 
+    def _is_fock_lift(self, cutoffs: tuple[int, ...]) -> bool:
+        """Whether the unchanged Fock lift can be read directly without losing derivatives."""
+        if (
+            not self.nfree
+            or self.aux_shape != cutoffs
+            or not (_can_specialize(self.mat_a) and _can_specialize(self.vec_b))
+        ):
+            return False
+        exchange = torch.eye(self.nvar, dtype=self.dtype, device=self.device).roll(self.nfree, dims=0)
+        return torch.equal(self.mat_a, exchange.expand_as(self.mat_a)) and not self.vec_b.count_nonzero()
+
     def to_fock(self, cutoffs: tuple[int, ...]) -> torch.Tensor:
         r"""Fock coefficients :math:`\psi_n=\sum_k c_k G_{(n,k)}(A,b)`, summed over the superposition axis.
 
@@ -275,10 +287,8 @@ class BargmannPolyExp:
         aux_shape = self.aux_shape
         # A Fock tensor lifted by fock_to_bargmann already contains all Taylor
         # coefficients. Avoid an O(cutoff^4) recurrence for imported density matrices.
-        if aux_shape == cutoffs and self.nfree > 0 and not self.mat_a.requires_grad and not self.vec_b.requires_grad:
-            exchange = torch.eye(self.nvar, dtype=self.dtype, device=self.device).roll(self.nfree, dims=0)
-            if torch.equal(self.mat_a, exchange.expand_as(self.mat_a)) and not self.vec_b.count_nonzero():
-                return self.coeff_c.sum(1)
+        if self._is_fock_lift(cutoffs):
+            return self.coeff_c.sum(1)
         bounds = cutoffs + aux_shape
         ones = self.mat_a.new_ones(batch * nlin)
         # Explicit sizes: with no variables left (nvar == 0) a reshape with -1 would be ambiguous.
@@ -1165,8 +1175,9 @@ def gaussian_contract(
         raise ValueError('Integrated variable pairs must use distinct valid indices')
     remaining = list(range(nvar))
     factor = mat_a.new_ones(mat_a.shape[0])
-    omega = mat_a.new_tensor([[0, 1], [1, 0]])
-    eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
+    exponent = None
+    omega = torch.tensor([[0, 1], [1, 0]], dtype=mat_a.dtype, device=mat_a.device)
+    transformed = torch._C._are_functorch_transforms_active()
     for first, second in pairs:
         pair_idx = [remaining.index(first), remaining.index(second)]
         keep_positions = [k for k in range(len(remaining)) if k not in pair_idx]
@@ -1178,8 +1189,11 @@ def gaussian_contract(
         vec_b_i = vec_b[:, idx]
         vec_b_o = vec_b[:, keep_idx]
         rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
+        lhs = omega - mat_a_ii
         try:
-            sol = torch.linalg.solve(omega - mat_a_ii, rhs)
+            # Nested vmap(jacfwd) can return invalid LU solve tangents on CPU.
+            # These systems are always 2x2. Keep the direct solve for ordinary calls.
+            sol = torch.linalg.inv(lhs) @ rhs if transformed else torch.linalg.solve(lhs, rhs)
         except RuntimeError as exc:
             if 'singular' not in str(exc).lower():
                 raise
@@ -1187,9 +1201,20 @@ def gaussian_contract(
         mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
-        det = torch.linalg.det(eye - omega @ mat_a_ii)
-        factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
+        # det(I - omega A) = -det(omega - A). Avoid a second LU factorization
+        # and its batched forward-AD path.
+        det = lhs[:, 0, 1] * lhs[:, 1, 0] - lhs[:, 0, 0] * lhs[:, 1, 1]
+        # Individual exponentials can overflow and underflow even when their product is finite.
+        # Keep each determinant on its own square-root branch.
+        term = (vec_b_i * sol[..., -1]).sum(-1) / 2
+        exponent = term if exponent is None else exponent + term
+        factor = factor / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
+    if exponent is not None:
+        # A small determinant prefactor can keep the final result representable
+        # even when exp(exponent) alone would overflow.
+        half = (exponent / 2).exp()
+        factor = factor * half * half
     return mat_a, vec_b, factor, remaining
 
 

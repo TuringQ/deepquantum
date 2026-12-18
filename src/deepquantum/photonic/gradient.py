@@ -18,6 +18,22 @@ _Fields = list[tuple[torch.Tensor, torch.Tensor]]
 _recording: ContextVar[_Fields | None] = ContextVar('loss_fields', default=None)
 
 
+def _can_specialize(value: torch.Tensor) -> bool:
+    """Allow value-dependent shortcuts only without derivatives or implicit batch levels."""
+    # A vmap level forbids scalar reads, and forward AD can carry a nonzero
+    # tangent even when the primal is zero and requires_grad is false.
+    if value.requires_grad or torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
+        return False
+    # jvp also wraps constant labels. They have no tangent and their known
+    # zeros still define the spacing of a logical-zero Bell input.
+    functorch = torch._C._functorch
+    while functorch.is_functorch_wrapped_tensor(value):
+        if functorch.is_batchedtensor(value):
+            return False
+        value = functorch.get_unwrapped(value)
+    return True
+
+
 def _coupling_fields(theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return cos(theta/2) and sin(theta/2), with the exact field zero and angle derivatives at pi."""
     full_loss = theta == torch.pi

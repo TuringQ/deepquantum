@@ -8,7 +8,8 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
-from ..qmath import _quadrature_moments_from_raw
+from ..gradient import _can_specialize
+from ..qmath import _moment_weight, _quadrature_moments_from_raw
 from ..state import BargmannState
 
 _LABELS = {'0': (1, 0), '1': (0, 1), '+': (1, 1), '-': (1, -1), '+i': (1, 1j), '-i': (1, -1j)}
@@ -129,7 +130,7 @@ def damped_comb(
         warnings.warn(
             'Comb truncated by the double precision range of the Bargmann kernel', RuntimeWarning, stacklevel=3
         )
-    if n == 0 and ket is not None and (ket.requires_grad or (ket[..., 1] != 0).any()):
+    if n == 0 and ket is not None and (not _can_specialize(ket) or (ket[..., 1] != 0).any()):
         raise ValueError('amp_cutoff removes the entire odd logical component')
     indices = torch.arange(-n, n + 1, device=t.device)
     x = indices.to(t.dtype) * pitch
@@ -149,7 +150,7 @@ def damped_comb(
             ket = orthonormalize_basis(ket, gram)
         mass = ((ket @ gram.to(ket.dtype)) * ket.conj()).sum(-1).real
         # Preserve coefficients that vanish only at a particular trainable angle.
-        if not ket.requires_grad and not orthonormalize and ket.shape[0] == 1:
+        if not orthonormalize and ket.shape[0] == 1 and _can_specialize(ket):
             keep = ket[0, parity] != 0
             x, weights, parity = x[keep], weights[:, keep], parity[keep]
     # The dense single-mode ket has one A, b and c per peak and probe.
@@ -318,15 +319,32 @@ def grid_characteristic(ket: BargmannState, k: torch.Tensor) -> torch.Tensor:
     return overlap / (scale * ket.norm())
 
 
-def grid_quadrature_moments(ket: BargmannState) -> tuple[torch.Tensor, torch.Tensor]:
-    """Read the first and symmetrized second moments of the position comb."""
+def _grid_integrals(ket: BargmannState, *, second: bool) -> tuple[torch.Tensor, ...]:
+    """Integrate the mass and selected quadrature kernels up to a common overlap scale."""
     t, y, u = _position_grid(ket)
     t = t[0]
     delta = y.T - y
     q, p = (y.T + y) / 2, -0.5j * delta / t
     h = (-delta.square() / (4 * t)).exp()
-    kernels = torch.stack((h, h * q, h * p, h * (q.square() + t / 2), h * q * p, h * (p.square() + 0.5 / t)))
-    mass, x, y, xx, xy, yy = ((u @ kernels) * u.conj()).sum(-1).real.unbind()
+    kernels = [h, h * q, h * p]
+    if second:
+        kernels.extend((h * (q.square() + t / 2), h * q * p, h * (p.square() + 0.5 / t)))
+    return ((u @ torch.stack(kernels)) * u.conj()).sum(-1).real.unbind()
+
+
+def grid_quadrature_mean(ket: BargmannState, normalize: bool) -> torch.Tensor:
+    """Evaluate first moments without computing second moments or promoting the ket."""
+    mass, x, y = _grid_integrals(ket, second=False)
+    weight = _moment_weight(mass, normalize)
+    if not normalize:
+        # Restore the same Gaussian overlap prefactor as in grid_norm.
+        weight = (1 - ket.mat_a[:, 0].real.square()).sqrt()
+    return torch.stack((x, y), -1).unsqueeze(-1) * (math.sqrt(dqp.hbar / 2) / dqp.kappa) / weight
+
+
+def grid_quadrature_moments(ket: BargmannState) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read the first and symmetrized second moments of the position comb."""
+    mass, x, y, xx, xy, yy = _grid_integrals(ket, second=True)
     unit = math.sqrt(dqp.hbar / 2) / dqp.kappa
     mean = torch.stack((x, y), -1).unsqueeze(-1) * unit
     second = torch.stack((xx, xy, xy, yy), -1).reshape(-1, 2, 2) * unit**2

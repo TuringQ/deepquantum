@@ -74,6 +74,19 @@ print(lossy.photon_number_mean_var())
 给光路设置 `den_mat=True` 无法替代这一步，光路会根据原生输入确定表示。
 Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。
 
+经过光路后，输出态可能已失去原来的晶格标定。`gkp_quality` 对没有标定的输入默认使用方格量子比特的频率。
+例如，若要沿原坐标比较 qunaught 在相移前后的对比度，请显式沿用输入频率。
+若光路包含旋转或压缩，沿原坐标的对比度和沿变换后晶格的对比度可以不同。
+
+```python
+source = dqp.GKPResource('qunaught', squeezing_db=10)
+optics = dqp.QumodeCircuit(1, source.for_circuit())
+optics.ps(0, 0.0)
+output = optics.double()()
+measured = dqp.qec.gkp_quality(output, frequencies=source.metadata['frequencies'])
+torch.testing.assert_close(measured['stabilizers'], source.quality()['stabilizers'])
+```
+
 `target_accuracy` 比较两轴复稳定子、光子数均值和方差与更细位置梳齿参考值之间的最大绝对差。
 有精度目标时，初始阈值取 `amp_cutoff` 与 `1e-4` 中较小者，逐次收紧。
 Bosonic 路径按波函数幅度阈值的平方截断 Wigner 包络。
@@ -139,7 +152,8 @@ print(density.norm(), restored.weight.sum(-1))
 受控路线对第一份逻辑零态做 Fourier 变换，再以分束器和压缩门实现单位增益 SUM。
 两条路线在有限能量下的包络一般不同。
 截断后的积态用两个单模重叠矩阵重新归一化。相同输入参数可复用，传入一对参数时分别保留梯度。
-对刚制备的单模 Bargmann 梳状 Ket 和双精度 Bell Ket，`norm()` 与 `photon_number_mean_var()` 可直接计算，无需先构造密度核。
+对刚制备的单模 Bargmann 梳状 Ket 和双精度 Bell Ket，`norm()`、`photon_number_mean_var()` 和 `quadrature_mean()` 可直接计算，无需先构造密度核。
+其中 `quadrature_mean(normalize=False)` 保留态权重，同样可以直接计算。
 原生 Bell 态保留联合截断掩码，默认的 `photon_number_moments()` 返回两模光子数协方差与均值。
 当两臂各有约 $n$ 个输入梳齿时，利用输入重叠矩阵可将完整分量对的 $O(n^4)$ 读出降到 $O(n^3)$。
 无显式内存限制时，CUDA 上的范数和单臂光子数仍使用实测更快的分块积分。改变系数、替换内核或继续施加光学门后会重新选择适用路径。
@@ -151,6 +165,8 @@ print(joint.estimate_dm_bytes())  # 2266426800，超过 1 GiB
 ```
 
 以上例子只构造三模 Ket。在此预算下 `joint.to_dm()` 会在展开前报错。
+即使联合 Ket 能用双精度表示，构造密度核时仍可能出现系数下溢。例如两份 15 dB 的逻辑零态相乘后，`to_dm()` 会拒绝这样的展开。
+只需读取独立源的观测量时，可直接使用下文的 `GKPProduct`。
 `max_memory` 可使用字节数或带单位的字符串，例如 `'8GB'` 与 `'8GiB'`。
 Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用中最小的显式预算。
 从资源检查点恢复时，保留检查点与接收资源中更严格的预算。
@@ -159,7 +175,10 @@ Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用�
 
 `resource.to_dm('photon_loss')` 返回密度核，保留原态，并将提升原因与分量数写入 `resource.conversions`。
 双向转换保留有限高斯和的复均值、复权重及相干交叉项。
-若存在辅助求导变量、复协方差或普通浮点权重无法表示的远端干涉项，转换将报错，调用方可继续使用原 Bargmann 核。
+若存在辅助求导变量、复协方差或普通浮点权重无法表示的远端干涉项，转换将报错，调用方可继续使用原表示。
+从 Bosonic 转换到 Bargmann 时还会检查迹因子的数值范围。反向求导时，光子数方差所需的四阶矩会进一步放大梯度。
+例如，15 dB 的 `qunaught` 在 `amp_cutoff=1e-5` 时能进行无梯度转换，但对压缩度求导时会触发保护。
+此时可直接在原 Bosonic 资源上调用 `quality()`，保留压缩度梯度。
 
 ### 高压缩 Bell 资源的因子化读出
 
@@ -200,6 +219,8 @@ print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p �
 ```
 
 因子之间的协方差为零。每个因子内部的关联保留，批次大小为 1 的因子可以广播。
+同一个 `FactorizedBell` 对象可表示多份共享参数、相互独立的制备。读出时将这些副本的频率合并成批次计算，每份频率的梯度独立保留。
+保存并加载因子化 Bell 态后可重建梳齿范围。直接加载原生 Bell 核会使依赖制备信息的快速读出失效，需重新评估内存预算。
 上例的模式顺序是数据模、Bell 第一臂、Bell 第二臂。`characteristic` 采用真空方差为 1/2 的规范单位，频率顺序为所有 q 后接所有 p，每个批次返回一个复数。
 任意演化后的外部态可能需要本因子的局部密度核。
 只有需要跨因子施加光学门时才调用 `register.to_bargmann()`，传入 `den_mat=True` 可请求密度核。存在混态时会自动提升。

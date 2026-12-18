@@ -82,6 +82,28 @@ def test_strong_squeezing_without_dense_kernels(device, method, monkeypatch):
             pair.to_bargmann()
 
 
+@pytest.mark.parametrize('factorized', [False, True])
+def test_bell_symmetry_preserves_zero_quadrature_gradient(factorized):
+    db = torch.tensor([5.3, 6.1], dtype=torch.double, requires_grad=True)
+    pair = gkp_bell(tuple(db), factorized=factorized)
+    mean = pair.quadrature_moments()[1]
+    torch.testing.assert_close(torch.autograd.grad(mean.sum(), db)[0], torch.zeros_like(db))
+
+
+@pytest.mark.parametrize('factorized', [False, True])
+@pytest.mark.parametrize('method', METHODS)
+def test_bell_forward_derivative_preserves_source_grid(factorized, method):
+    # A fixed logical zero has only even peaks, also when jvp wraps its constant amplitudes.
+    def readout(level):
+        pair = gkp_bell(level, method=method, factorized=factorized)
+        return torch.stack((pair.photon_number_mean_var()[0].sum(), pair.quadrature_moments()[0][0, 0, 0]))
+
+    db = torch.tensor(5.5, dtype=torch.double)
+    value, slope = torch.func.jvp(readout, (db,), (torch.ones_like(db),))
+    torch.testing.assert_close(value, readout(db))
+    torch.testing.assert_close(slope, (readout(db + 1e-5) - readout(db - 1e-5)) / 2e-5, atol=1e-8, rtol=0)
+
+
 def test_characteristic_chunking_gradients_and_roundtrip():
     source = gkp_bell((7.0, 11.0), method='controlled', factorized=True, amp_cutoff=1e-6, max_memory=128)
     target = gkp_bell(10.0, factorized=True)
@@ -99,6 +121,21 @@ def test_characteristic_chunking_gradients_and_roundtrip():
             target.characteristic(bad)
     with pytest.raises(ValueError, match='precision'):
         gkp_bell(30.0, factorized=True).to_bargmann()
+
+
+def test_equal_support_keeps_independent_bell_widths_after_restore():
+    levels = torch.tensor([6.0, 6.2], dtype=torch.double, requires_grad=True)
+    pair = gkp_bell(tuple(levels), factorized=True)
+    assert pair.input_components[0] == pair.input_components[1]
+    k = levels.new_tensor([0.03, 0.28, 0.12, -0.13])
+    expected = _displaced_overlap(gkp_bell(tuple(levels)), k).real
+    actual = pair.characteristic(k)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, levels)[0], torch.autograd.grad(expected, levels)[0])
+    target = gkp_bell((7.0, 11.0), factorized=True)
+    assert target.input_components[0] != target.input_components[1]
+    target.load_state_dict(pair.state_dict())
+    torch.testing.assert_close(target.characteristic(k), actual)
 
 
 @pytest.mark.parametrize('device', DEVICES)

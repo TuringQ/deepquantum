@@ -72,7 +72,7 @@ def prepare_grid(
         with torch.no_grad():
             if eps.tanh() <= torch.finfo(eps.dtype).eps:
                 raise ValueError('Damping too small for a double precision reference')
-            freq = eps.new_tensor(metadata['frequencies'])
+            freq = torch.tensor(metadata['frequencies'], dtype=eps.dtype, device=eps.device)
             reference = _reference(ket, eps, freq, orthonormalize, max_memory)
             scale = max(1.0, torch.stack([x.abs().amax() for x in reference]).amax().item())
             if target_accuracy < 100 * torch.finfo(eps.dtype).eps * scale:

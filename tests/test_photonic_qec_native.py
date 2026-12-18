@@ -94,6 +94,20 @@ def test_differentiable_bosonic_and_grid_branch(device):
         torch.testing.assert_close(*gradients, atol=1e-8, rtol=0)
 
 
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('backend', ['bargmann', 'bosonic'])
+def test_grid_keeps_zero_coefficients_with_forward_tangents(device, backend):
+    def energy(theta):
+        grid = GKPResource((theta, 0.0), squeezing_db=4.5, backend=backend, amp_cutoff=1e-6)
+        return grid.quality()['photon_mean'].sum()
+
+    zero = torch.zeros((), device=device, dtype=torch.double)
+    _, slope = torch.func.jvp(energy, (zero,), (torch.ones_like(zero),))
+    expected = (energy(zero + 1e-6) - energy(zero - 1e-6)) / 2e-6
+    assert expected.abs() > 0.1
+    torch.testing.assert_close(slope, expected, atol=1e-8, rtol=0)
+
+
 def test_preserve_native_and_explicit_conversion():
     source = dqp.GKPState(0.7, 0.1, epsilon=0.1).to(torch.double)
     r = GKPResource(source, backend='auto')

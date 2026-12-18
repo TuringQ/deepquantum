@@ -77,13 +77,15 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
 
     The transpose in the exponent is essential for complex interference terms.
     No Fock cutoff, renormalization or assumption of purity enters the conversion.
+    Trainable inputs require extra numerical range for gradients of photon variance.
+    If the trace factor is too large, evaluate the original Bosonic state directly.
 
     Args:
         state: Gaussian sum in xxpp order, using the current photonic units.
 
     Raises:
-        ValueError: Covariances are not real symmetric positive definite or the
-            weighted kernel coefficients exceed the working precision.
+        ValueError: Covariances are not real symmetric positive definite, or
+            the kernel coefficients or trace factors exceed the working precision.
     """
     _check_units(state)
     cov, mean, weight = state.cov, state.mean, state.weight
@@ -106,7 +108,15 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     linear = inv.to(x.dtype) @ x
     mat_a = basis @ (eye - inv).to(x.dtype) @ basis.mT
     vec_b = (basis @ linear).squeeze(-1)
-    coeff_c = _weight(weight, -log_det - (x * linear).sum((-2, -1)) / 2)
+    exponent = -log_det - (x * linear).sum((-2, -1)) / 2
+    # The inverse trace factor grows exponentially with site energy. A reverse
+    # derivative of photon variance can also carry two powers of that energy.
+    limit = math.log(torch.finfo(x.real.dtype).max)
+    trainable = torch.is_grad_enabled() and (exponent.requires_grad or weight.requires_grad)
+    margin = (2 if trainable else 1) * math.log1p(limit)
+    if (-exponent.real > limit - margin).any():
+        raise ValueError('Gaussian trace or moment gradient out of range. Keep the Bosonic representation')
+    coeff_c = _weight(weight, exponent)
     # BosonicState permits one shared covariance for all terms, e.g. for GKP states.
     shape = coeff_c.shape
     poly = BargmannPolyExp(mat_a.expand(*shape, -1, -1), vec_b.expand(*shape, -1), coeff_c)

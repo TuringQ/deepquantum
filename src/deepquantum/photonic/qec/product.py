@@ -11,7 +11,7 @@ from ..bargmann import BargmannPolyExp
 from ..qmath import _moment_wires, _project_quadrature_moments
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell_moments import bell_characteristic
-from ._diagnostics import bosonic_moments
+from ._diagnostics import _xxpp_frequencies, bosonic_moments
 from ._grid import grid_characteristic
 from .bridge import _check_units, bosonic_to_bargmann
 from .factorized import FactorizedBell
@@ -43,8 +43,6 @@ def _local_pair(state, quadratures: bool):
 
 def _characteristic(state, k):
     """Evaluate one normalized local factor of a joint displacement."""
-    if isinstance(state, FactorizedBell):
-        return state.characteristic(k)
     if isinstance(state, BosonicState):
         _check_units(state)
         k = k * (math.sqrt(2 / dqp.hbar) * dqp.kappa)
@@ -161,23 +159,34 @@ class GKPProduct(nn.Module):
         r"""Evaluate one joint exp(i k^T r) expectation per batch in canonical xxpp order.
 
         The real frequency vector has length twice the total mode count.
-        An unstructured factor may require its own density kernel.
+        Repeated references to a factorized Bell source share one batched
+        evaluation with independent frequencies. An unstructured factor may
+        require its own density kernel.
         """
-        if torch.as_tensor(frequencies).is_complex():
-            raise ValueError('Expected real xxpp frequencies')
         states = self._states(readout=True)
         device = next(states[0].buffers()).device
-        k = torch.as_tensor(frequencies, device=device, dtype=torch.double)
+        k = _xxpp_frequencies(frequencies, device)
         if k.shape != (2 * self.nmode,) or not torch.isfinite(k).all():
             raise ValueError('Expected a finite xxpp frequency vector with two entries per mode')
-        q, p = k.chunk(2)
+        xp = k.reshape(2, self.nmode)
         result = k.new_ones(self.batch, dtype=torch.cdouble)
+        bells = {}
         start = 0
         for state in states:
             stop = start + state.nmode
-            local = torch.cat((q[start:stop], p[start:stop]))
-            result = result * _characteristic(state, local)
+            local = xp[:, start:stop]
+            if isinstance(state, FactorizedBell):
+                bells.setdefault(state, []).append(local)
+            else:
+                result = result * _characteristic(state, local.flatten())
             start = stop
+        # Evaluate each shared source once, keeping distinct frequencies and their derivatives.
+        for state, vectors in bells.items():
+            # Stack views only once, avoiding a separate allocation per copy.
+            values = state.characteristic(
+                vectors[0].flatten() if len(vectors) == 1 else torch.stack(vectors).flatten(1)
+            )
+            result = result * (values if values.ndim == 0 else values.prod())
         if not torch.isfinite(result).all():
             raise ValueError('Nonfinite characteristic function. Check local weights and numerical precision')
         return result
@@ -283,18 +292,11 @@ class GKPProduct(nn.Module):
                 state = bosonic_to_bargmann(state)
             native.append(state)
         native = BargmannState._common_dtype(native)
+        # Check the joint density range before allocating even the individual outer products.
+        if len(native) > 1:
+            BargmannState._check_comb_product(native, den_mat=True)
         if den_mat or any(state.den_mat for state in native):
             native = [state.to_dm(max_memory=budget) for state in native]
-        # Products of individually safe vacuum coefficients can underflow
-        # before a subsequent Gaussian integral cancels their exponents.
-        if len(native) > 1 and any(state._gkp_finite for state in native):
-            minimum = 0
-            for state in native:
-                c = state.coeff_c.detach().abs().flatten(1)
-                minimum = minimum + c.masked_fill(c == 0, torch.inf).amin(1).log()
-            floor = math.log(torch.finfo(native[0].coeff_c.real.dtype).tiny)
-            if (minimum < (floor if native[0].den_mat else floor / 2)).any():
-                raise ValueError('Joint coefficients would underflow. Keep the independent factors')
         joint = native[0]
         for state in native[1:]:
             joint = joint.tensor_product(state, max_memory=budget)

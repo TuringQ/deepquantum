@@ -68,6 +68,36 @@ def test_inherited_limit_checks_implicit_expansions():
     assert vacuum.tensor_product(vacuum).to_dm().den_mat
 
 
+@pytest.mark.parametrize('method', ['grid', 'qunaught_bs', 'controlled'])
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize('normalize', [True, False])
+def test_quadrature_mean_without_promotion(method, device, normalize):
+    level = torch.tensor(7.5, device=device, dtype=torch.double, requires_grad=True)
+    if method == 'grid':
+        state = dqp.GKPResource.batch(['0', '+i'], squeezing_db=level, max_memory='4KiB').state
+        # Break parity to check both quadratures with a nonzero mean.
+        state.coeff_c = state.coeff_c * (1 + (0.1 + 0.3j) * state.vec_b[..., 0])
+    else:
+        state = dqp.qec.gkp_bell(level, method=method, max_memory='16KiB')
+    with pytest.raises(MemoryError):
+        state.to_dm()
+    ref = dqp.BargmannState(state.polyexp)
+    wires = list(reversed(range(state.nmode)))
+    phi = level.new_tensor([[0.31, -0.2][: state.nmode]], requires_grad=True)
+    expected = ref.quadrature_mean(wires, phi, normalize=normalize)
+    actual = state.quadrature_mean(wires, phi, normalize=normalize)
+    torch.testing.assert_close(actual, expected, atol=1e-10, rtol=0)
+    torch.testing.assert_close(
+        state.quadrature_mean(normalize=normalize), ref.quadrature_mean(normalize=normalize), atol=1e-10, rtol=0
+    )
+    grad = torch.autograd.grad(actual.sum(), (phi, level), retain_graph=True)
+    torch.testing.assert_close(grad, torch.autograd.grad(expected.sum(), (phi, level)), atol=1e-9, rtol=0)
+    if method != 'grid':
+        state.coeff_c = state.coeff_c * 0.8
+        with pytest.raises(MemoryError):
+            state.quadrature_mean(normalize=normalize)
+
+
 def test_resource_budget_and_same_lattice_promotion():
     resource = dqp.GKPResource('qunaught', squeezing_db=10, backend='bargmann', max_memory='1KiB')
     assert _dense_bytes(resource.state) < 1024 < resource.estimate_dm_bytes()
@@ -82,6 +112,29 @@ def test_resource_budget_and_same_lattice_promotion():
     torch.testing.assert_close(dqp.qec.gkp_quality(density)['stabilizers'], source.quality()['stabilizers'])
 
 
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_comb_product_checks_range_before_expansion(monkeypatch, device):
+    # The joint ket fits at 15 dB, but its smallest nonzero density coefficients do not.
+    source = dqp.GKPResource('0', squeezing_db=15).to(device).state
+    pair = source.tensor_product(source)
+    rho = source.to_dm()
+    factored = dqp.qec.GKPProduct(source, source)
+    torch.testing.assert_close(factored.norm(), source.norm().square())
+    torch.testing.assert_close(factored.photon_number_mean_var()[0], source.photon_number_mean_var()[0].expand(1, 2))
+    monkeypatch.setattr(dqp.BargmannPolyExp, 'tensor_product', lambda *args: pytest.fail('Unsafe allocation'))
+    for read in (
+        pair.to_dm,
+        pair.norm,
+        pair.photon_number_mean_var,
+        lambda: rho.tensor_product(source),
+        lambda: factored.to_bargmann(den_mat=True),
+    ):
+        with pytest.raises(ValueError, match='underflow'):
+            read()
+    with pytest.raises(MemoryError):
+        pair.to_dm(max_memory=1)
+
+
 def test_three_mode_resource_budget(monkeypatch):
     data = dqp.GKPResource('+i', squeezing_db=15, force_bargmann=True).state
     with pytest.warns(RuntimeWarning, match='precision'):
@@ -93,6 +146,18 @@ def test_three_mode_resource_budget(monkeypatch):
     monkeypatch.setattr(dqp.BargmannPolyExp, 'tensor_product', lambda *args: pytest.fail('Unsafe allocation'))
     with pytest.raises(MemoryError, match=str(size)):
         joint.to_dm()
+
+
+def test_product_range_check_preserves_native_input_errors():
+    left = dqp.GKPResource.batch(['0', '1'], squeezing_db=7).state
+    right = dqp.GKPResource.batch(['0', '1', '+'], squeezing_db=7).state
+    with pytest.raises(ValueError, match='broadcast'):
+        left.tensor_product(right)
+    with pytest.raises(ValueError, match='dtype and device'):
+        left.tensor_product(dqp.BargmannState([1]))
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match='dtype and device'):
+            left.tensor_product(dqp.GKPResource('0', squeezing_db=7).cuda().state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
