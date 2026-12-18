@@ -628,13 +628,17 @@ class BargmannState(nn.Module):
         Returns:
             The squared norm or trace, with shape ``(batch,)``.
         """
+        return self._norm(input_dtype=self.mat_a.real.dtype)
+
+    def _norm(self, *, input_dtype: torch.dtype) -> torch.Tensor:
+        """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
         if not self.den_mat:
             polyexp = polyexp.tensor_product(polyexp.conj())
         value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
-        tolerance = 100 * torch.finfo(value.real.dtype).eps * (1 + value.real.abs())
+        tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
         if bool((value.imag.abs() > tolerance).any()):
             raise ValueError('State norm or trace has a significant imaginary component')
         return value.real

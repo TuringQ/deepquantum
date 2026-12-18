@@ -88,6 +88,80 @@ def test_sampled_threshold_memory_feeds_next_step(submodes):
         torch.testing.assert_close(alternative, data.new_tensor([0.719704, 0.622951]), atol=1e-6, rtol=0)
 
 
+def _draw_fixed_pnr(cir, u, with_state, monkeypatch):
+    # Fix only the draw for the single sample, shot and port.
+    with monkeypatch.context() as m:
+        m.setattr(torch, 'rand', lambda size, **kw: torch.full(size, u, **kw))
+        result = cir.measure(shots=1, wires=[0], detector='pnrd', with_state=with_state, with_prob=with_state)
+    if not with_state:
+        assert len(result) == 1
+        ((event, shots),) = result.items()
+        assert shots == 1
+        return event.state.item()
+    record, state, prob = result
+    count = record.item()
+    reference, weight = cir.post_select([0], [count])
+    assert record.device == state.mat_a.device == prob.device == reference.mat_a.device
+    assert prob.dtype == state.mat_a.real.dtype == reference.mat_a.real.dtype
+    assert prob.item() == pytest.approx(weight.item(), rel=2e-4, abs=0)
+    assert state.norm().item() == pytest.approx(1.0, abs=2e-5)
+    cutoff = max(16, count + 1)
+    torch.testing.assert_close(state.to_fock(cutoff), reference.to_fock(cutoff), atol=2e-5, rtol=2e-4)
+    return count
+
+
+@pytest.mark.parametrize('with_state', [False, True])
+@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.float64), ('cpu', torch.float32), ('mps', torch.float32)])
+def test_pnr_tail_draw(monkeypatch, device, dtype, with_state):
+    """Sample a rare event that lies between adjacent double-precision cumulative probabilities."""
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.s2([0, 1], r=torch.tensor(1.1, dtype=dtype), theta=torch.tensor(0.2, dtype=dtype))
+    cir.d(0, r=torch.tensor(1.2, dtype=dtype), theta=torch.tensor(0.1, dtype=dtype))
+    cir.to(dtype).to(device)
+    state = cir()
+    # Double-precision CDF at 46 and 47 is 0.999999877828 and 0.999999915962.
+    assert _draw_fixed_pnr(cir, 1 - torch.finfo(torch.float32).eps, with_state, monkeypatch) == 47
+    assert state.mat_a.device.type == device
+    assert state.mat_a.real.dtype == dtype
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+def test_lossy_pnr_tail_preserves_input_roundoff(monkeypatch, backend):
+    # The original single-precision density kernel can have a small imaginary trace after loss.
+    for dtype in (torch.float32, torch.float64):
+        cir = dq.QumodeCircuit(2, 'vac', backend=backend, den_mat=True)
+        cir.s2([0, 1], r=0.6, theta=0.2)
+        cir.d(0, r=0.75, theta=0.1)
+        cir.bs([0, 1], [0.51, 0.6])
+        cir.loss_t(0, 0.36)
+        cir.to(dtype)
+        cir()
+        assert _draw_fixed_pnr(cir, 1 - torch.finfo(torch.float32).eps, True, monkeypatch) == 11
+
+
+@pytest.mark.parametrize('with_state', [False, True])
+def test_pnr_gap_is_not_a_tail_cutoff(monkeypatch, with_state):
+    """Preserve a nonzero probability above several consecutive empty photon bins."""
+    psi = torch.zeros(1, 9, 2, dtype=torch.cdouble)
+    psi[0, 0, 0], psi[0, 8, 1] = math.sqrt(0.99), math.sqrt(0.01)
+    cir = dq.QumodeCircuit(2, psi, backend='bargmann', cutoff=9)
+    cir()
+    assert _draw_fixed_pnr(cir, 0.995, with_state, monkeypatch) == 8
+
+
+def test_unresolved_pnr_tail_at_memory_limit(monkeypatch):
+    # The budget fits the norm and the first eight bins but not the next doubling.
+    psi = torch.zeros(1, 9, dtype=torch.cdouble)
+    psi[0, 0], psi[0, 8] = math.sqrt(1 - 2**-50), 2**-25
+    cir = dq.QumodeCircuit(1, psi, backend='bargmann', cutoff=9)
+    cir()
+    monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 20 * 1024)
+    with pytest.raises(ValueError, match='PNR tail'):
+        _draw_fixed_pnr(cir, 1 - 2**-51, False, monkeypatch)
+
+
 @pytest.mark.parametrize('backend', ['bargmann', 'gaussian'])
 def test_coherent_pnr_tail_matches_poisson(backend):
     cir = dq.QumodeCircuit(2, 'vac', backend=backend, cutoff=2)

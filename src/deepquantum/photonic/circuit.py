@@ -2485,6 +2485,20 @@ class QumodeCircuit(Operation):
         self, state: BargmannState, group: list[int], detector: str, uniform: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
         """Draw a spatial count without truncating the PNR tail or resolving the retained basis modes."""
+        device = uniform.device
+        # Near one, float32 can round the entire CDF down to the largest draw.
+        # Recompute both the probabilities and their normalizer at the same precision.
+        # Only sampling uses this temporary kernel. Conditioning uses the original state.
+        if (
+            detector == 'pnrd'
+            and uniform.dtype == torch.float32
+            and bool((uniform >= 1 - 100 * torch.finfo(uniform.dtype).eps).any())
+        ):
+            work_device = torch.device('cpu') if device.type == 'mps' else device
+            # Move off MPS before casting. MPS does not implement complex128.
+            state = state._new(state.polyexp.to(device=work_device).to(dtype=torch.complex128))
+            weight = state._norm(input_dtype=uniform.dtype)[0]
+            uniform = uniform.to(work_device).double()
         marginal = state._marginal(group)
         if detector == 'threshold':
             resolved = [[i] for i in range(len(group))]
@@ -2495,8 +2509,18 @@ class QumodeCircuit(Operation):
         # P(N < k) is fully contained in a local Fock box of width k. Extend the box
         # until the highest uniform draw is covered, without renormalizing a truncated distribution.
         width = 2
+        cdf = None
         while True:
-            tensor = marginal.to_fock(width)
+            try:
+                tensor = marginal.to_fock(width)
+            except MemoryError as exc:
+                # A gap in the distribution can span many widths. Only stop at the
+                # recurrence's pre-allocation guard, never assign missing mass to a bin.
+                if cdf is not None and cdf[-1] >= 1 - 100 * torch.finfo(cdf.dtype).eps:
+                    raise ValueError(
+                        'PNR tail unresolved within the working-set limit. Check the state precision.'
+                    ) from exc
+                raise
             dim = width ** len(group)
             diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
             diagonal = self._event_weight(diagonal / weight)
@@ -2505,7 +2529,7 @@ class QumodeCircuit(Operation):
             mass = diagonal.new_zeros(len(group) * (width - 1) + 1).scatter_add_(0, total, diagonal)
             cdf = mass[:width].cumsum(0)
             if bool((uniform < cdf[-1]).all()):
-                return torch.searchsorted(cdf, uniform, right=True)
+                return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
 
     def _prob_dict_to_measure_result(self, prob_dict: dict, shots: int, with_prob: bool) -> dict:
