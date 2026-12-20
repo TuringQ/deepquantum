@@ -694,6 +694,13 @@ def test_vmap_matches_batched_decomposition():
     in_dims_2 = torch.func.vmap(lambda x: _decomposed_angles(x, 'cssl'), in_dims=2)
     torch.testing.assert_close(in_dims_2(u.permute(1, 2, 0)), expected, atol=1e-12, rtol=0)
 
+    # Both batch axes must be removed before checking the individual matrices.
+    grid = u.permute(1, 2, 0).unsqueeze(1).repeat(1, 2, 1, 1)
+    nested = torch.func.vmap(in_dims_2, in_dims=1)
+    assert not _unitarity_warnings(lambda: nested(grid))
+    grid[0, 1, :, 2] *= 1.1
+    assert len(_unitarity_warnings(lambda: nested(grid))) == 1
+
     # vmap(jacrev) through a singular rotation runs and matches the unbatched Jacobians. The singular-gradient
     # warning is skipped under vmap, where it cannot read the values back.
     theta = torch.tensor([0.0, 0.3], dtype=torch.double)

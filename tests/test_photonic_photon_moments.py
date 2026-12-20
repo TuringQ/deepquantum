@@ -238,6 +238,23 @@ def test_bosonic_weight_gradient_after_cat_input_override():
     torch.testing.assert_close(torch.autograd.grad(first, weight)[0], torch.tensor([-0.75, 0.25]))
 
 
+def test_odd_cat_variance_under_vmap():
+    def variance(r: torch.Tensor) -> torch.Tensor:
+        cir = dq.QumodeCircuit(1, dq.CatState(r, 0.0), backend='bosonic')
+        cir()
+        return cir.photon_number_mean_var()[1].squeeze()
+
+    r = torch.tensor([0.01, 0.4], dtype=torch.double)
+    grad, var = torch.vmap(torch.func.grad_and_value(variance))(r)
+    x = r.square()
+    mean = x / x.tanh()
+    expected = x.square() + mean * (1 - mean)
+    torch.testing.assert_close(var, expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(grad, 4 * r**3 + (1 - 2 * mean) * 2 * expected / r, rtol=1e-10, atol=1e-12)
+    with pytest.raises(ValueError, match='nonzero displacement'):
+        torch.vmap(variance)(torch.tensor([0.01, 0.0]))
+
+
 def test_cat_zero_amplitude():
     with pytest.raises(ValueError, match='nonzero displacement'):
         dq.CatState(0.0, 0.0, p=1)

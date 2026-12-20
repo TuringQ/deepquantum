@@ -16,6 +16,7 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..qmath import partial_trace
+from ..utils import _validation_values
 
 
 def photon_number_mean_var_fock(
@@ -491,10 +492,11 @@ def resolve_photon_centering(
 
 def check_moment_weight(weight: torch.Tensor, normalize: bool) -> None:
     """Require finite state weights and a positive trace for normalized moments."""
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError('Moments require a finite state weight')
-    if normalize and bool((weight.real <= 0).any()):
-        raise ValueError('Normalized moments require a positive state weight')
+    with _validation_values(weight) as (values, _):
+        if not torch.isfinite(values).all():
+            raise ValueError('Moments require a finite state weight')
+        if normalize and (values.real <= 0).any():
+            raise ValueError('Normalized moments require a positive state weight')
 
 
 def quadrature_weight(weight: torch.Tensor, normalize: bool) -> torch.Tensor:

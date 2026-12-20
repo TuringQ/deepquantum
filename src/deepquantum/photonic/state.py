@@ -13,7 +13,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import apply_complex_fix
+from ..utils import _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -1113,8 +1113,9 @@ class CatState(BosonicState):
         if p.is_floating_point():
             phase = phase * torch.exp(-1j * torch.pi * (p - parity))
         norm = -exponent.expm1() + (1 + phase.real) * overlap
-        if norm == 0:
-            raise ValueError('An odd cat state requires a nonzero displacement.')
+        with _validation_values(norm) as (values, _):
+            if (values == 0).any():
+                raise ValueError('An odd cat state requires a nonzero displacement.')
         # Each diagonal term and its interference partner contribute 1/2 to the real trace.
         interference = 0.5 * overlap * phase / norm + 0j
         diagonal = 0.5 - interference.real + 0j

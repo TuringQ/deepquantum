@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from ..utils import _validation_values
+
 _VALID_METHODS = (
     'rssr',
     'rsdr',
@@ -168,8 +170,7 @@ class UnitaryDecomposer:
         if n_dim == 0:
             return
         tol = 1e-5 if tensor.dtype == torch.complex64 else 1e-6
-        with torch._C._DisableFuncTorch():
-            tensor, vmapped = _plain_values(tensor)
+        with _validation_values(tensor) as (tensor, vmapped):
             tensor = tensor.reshape(-1, n_dim, n_dim)  # vmap adds leading dimensions
             # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
             if tensor.device.type == 'cpu':
@@ -435,22 +436,6 @@ def _derivative_levels(tensor: torch.Tensor) -> tuple[bool, bool]:
         vmapped = vmapped or functorch.is_batchedtensor(tensor)
         tensor = functorch.get_unwrapped(tensor)
     return differentiable, vmapped
-
-
-def _plain_values(tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
-    """Unwrap a tensor for validation, moving any ``vmap`` axes to the front.
-
-    Keep ``torch.func`` disabled while reading the result so transforms do not wrap it again.
-    """
-    functorch = torch._C._functorch
-    vmapped = False
-    while functorch.is_functorch_wrapped_tensor(tensor):
-        if functorch.is_batchedtensor(tensor):
-            tensor = functorch.get_unwrapped(tensor).movedim(functorch.maybe_get_bdim(tensor), 0)
-            vmapped = True
-        else:
-            tensor = functorch.get_unwrapped(tensor)
-    return tensor.detach(), vmapped
 
 
 def _track_singular_pair(
