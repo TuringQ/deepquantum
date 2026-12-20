@@ -154,16 +154,35 @@ def test_preencoded_defaults_preserve_data_gradient_and_snapshot(compile_context
     torch.testing.assert_close(source.grad, -torch.tensor([0.4]).sin())
 
 
+def test_encoder_data_shape_and_reupload():
+    circuit = dq.QubitCircuit(1)
+    circuit.u3(0, encode=True)
+    encoding = compile_circuit(circuit).encoding
+    encoding.validate_data(torch.zeros(3))
+    encoding.validate_data(torch.zeros(2, 4))
+    with pytest.raises(ValueError, match='at least 3'):
+        encoding.validate_data(torch.zeros(2))
+
+    circuit.reupload = True
+    encoding = compile_circuit(circuit).encoding
+    encoding.validate_data(torch.zeros(2))
+    with pytest.raises(ValueError, match='empty'):
+        encoding.validate_data(torch.empty(1, 0))
+    with pytest.raises(ValueError, match='2D batch'):
+        encoding.validate_data(torch.zeros(1, 1, 3))
+
+
 def test_encoded_hamiltonian_matches_default_and_explains_flat_data_failure():
     circuit = dq.QubitCircuit(1)
     circuit.hamiltonian([[0.4, 'x0'], [0.1, 'y0']], t=0.7, encode=True)
     plan = compile_circuit(circuit)
     _, (matrix,) = plan.encoding.bind(plan.encoding.default_data, torch.empty(0))
     torch.testing.assert_close(matrix, circuit.operators[0].update_matrix())
+    data = torch.tensor([0.3])
     with pytest.raises(ValueError):
-        circuit.encode(torch.tensor([0.3]))
+        circuit.encode(data)
     with pytest.raises(ValueError, match='HamiltonianGate.*flat data'):
-        plan.encoding.validate_data()
+        plan.encoding.validate_data(data)
 
 
 def test_combined_gate_uses_enclosing_controls_and_targets_after_remap():
@@ -193,10 +212,11 @@ def test_fixed_zero_width_encoder_and_invalid_flat_combined_encoder():
     composite.requires_grad = False
     circuit.add(composite, encode=True)
     plan = compile_circuit(circuit)
+    data = torch.tensor([0.1])
     with pytest.raises(TypeError):
-        circuit(torch.tensor([0.1]))
+        circuit(data)
     with pytest.raises(ValueError, match='encoder data'):
-        plan.encoding.validate_data()
+        plan.encoding.validate_data(data)
 
 
 @pytest.mark.parametrize('method, wires', [('reset', (0,)), ('move', (0, 1))])

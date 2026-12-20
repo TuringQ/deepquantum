@@ -106,13 +106,7 @@ class CircuitExecutor:
                 self._last_data.record_stream(torch.cuda.current_stream(self.gpu_device))
             samples = self._last_data
             if data is not None and encoding.ndata:
-                encoding.validate_data()
-                if not isinstance(data, torch.Tensor) or data.ndim not in (1, 2):
-                    raise ValueError('data must be a 1D sample or a 2D batch of samples')
-                if data.numel() == 0:
-                    raise ValueError('encoder data cannot be empty')
-                if data.shape[-1] < encoding.ndata and not encoding.reupload:
-                    raise ValueError(f'the circuit needs at least {encoding.ndata} input values per sample')
+                encoding.validate_data(data)
                 samples = data.to(self.gpu_device)
                 samples = samples[..., : encoding.ndata]
             # Cache the sample before reupload so each forward builds its own gradient graph.

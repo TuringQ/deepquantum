@@ -103,10 +103,16 @@ class EncodingPlan:
         self._native_slots: dict[int, int] = {}
         self.matrices: list[_MatrixBinding] = []
 
-    def validate_data(self) -> None:
-        """Check that the registered encoders accept a flat feature vector."""
+    def validate_data(self, data: torch.Tensor) -> None:
+        """Check that the encoders accept the supplied feature vector or batch."""
         if self._data_error:
             raise ValueError(self._data_error)
+        if not isinstance(data, torch.Tensor) or data.ndim not in (1, 2):
+            raise ValueError('data must be a 1D sample or a 2D batch of samples')
+        if data.numel() == 0:
+            raise ValueError('encoder data cannot be empty')
+        if data.shape[-1] < self.ndata and not self.reupload:
+            raise ValueError(f'the circuit needs at least {self.ndata} input values per sample')
 
     def _source(self, gate: Gate, name: str) -> slice | None:
         offset = self._offsets.get((id(gate._buffers), name))
