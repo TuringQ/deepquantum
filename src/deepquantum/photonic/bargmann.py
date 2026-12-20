@@ -18,21 +18,18 @@ from torch.nn import functional
 import deepquantum.photonic as dqp
 
 from .moments import (
-    _check_moment_weight,
-    _combine_factorial_moments,
-    _component_centered_moments,
-    _component_second_moments,
-    _ladder_photon_number_moments_2nd,
-    _required_factorial_orders,
-    _single_gaussian_moments,
-    _weighted_photon_wick,
-    _wick_moments,
     _zero_weight_centered_second,
+    check_moment_weight,
+    combine_factorial_moments,
+    component_centered_moments,
+    component_second_moments,
+    ladder_photon_second_moments,
+    required_factorial_orders,
+    single_gaussian_moments,
+    weighted_photon_wick,
+    wick_moments,
 )
-from .qmath import (
-    fock_combinations,
-    quadrature_to_ladder,
-)
+from .qmath import fock_combinations, quadrature_to_ladder
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
@@ -780,7 +777,7 @@ def _homodyne_moments(
         mean = first / denominator[:, None]
         vec_b = vec_b - functional.pad(mean[:, None, :], (0, generating.naux))
     if not generating.naux:
-        moments = _wick_moments(mat_a, vec_b, powers) * generating.coeff_c.unsqueeze(-1)
+        moments = wick_moments(mat_a, vec_b, powers) * generating.coeff_c.unsqueeze(-1)
         return moments.sum(1).real
     projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c)
     indices = [tuple(i for i, n in enumerate(row) for _ in range(n)) for row in powers]
@@ -823,7 +820,7 @@ def _photon_number_moments(
     ) -> dict[tuple[int, ...], torch.Tensor]:
         if not gen.naux:
             paired = [order + order for order in orders]
-            vals = _weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
+            vals = weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
             return {order: vals[..., idx] for idx, order in enumerate(orders)}
         result: dict[tuple[int, ...], torch.Tensor] = {}
         for order in orders:
@@ -834,10 +831,10 @@ def _photon_number_moments(
         return result
 
     if powers is None:
-        _check_moment_weight(weight_real, normalize)
+        check_moment_weight(weight_real, normalize)
         if not generating.naux:
-            return _component_second_moments(
-                *_ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b),
+            return component_second_moments(
+                *ladder_photon_second_moments(generating.mat_a, generating.vec_b),
                 generating.coeff_c,
                 weight_real,
                 normal_ordered=normal_ordered,
@@ -879,8 +876,8 @@ def _photon_number_moments(
         return second, first
 
     if not generating.naux and generating.nlin == 1:
-        _check_moment_weight(weight_real, normalize)
-        return _single_gaussian_moments(
+        check_moment_weight(weight_real, normalize)
+        return single_gaussian_moments(
             generating.mat_a[:, 0],
             generating.vec_b[:, 0],
             weight_real,
@@ -892,7 +889,7 @@ def _photon_number_moments(
         )
 
     if not generating.naux and centered:
-        return _component_centered_moments(
+        return component_centered_moments(
             generating.mat_a, generating.vec_b, generating.coeff_c, powers, normalize=normalize, out_dtype=out_dtype
         )
     gen_eval = generating
@@ -906,9 +903,9 @@ def _photon_number_moments(
     # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
     # precision as the factorial moments instead of upcasting the lower-precision state weight.
     w_eval = _generating_weight(gen_eval)
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
+    factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
     fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
-    return _combine_factorial_moments(
+    return combine_factorial_moments(
         fmap, powers, w_eval, normal_ordered=normal_ordered, centered=centered, normalize=normalize
     ).to(out_dtype)
 

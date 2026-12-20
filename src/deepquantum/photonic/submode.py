@@ -34,12 +34,12 @@ from .gate import (
 )
 from .hardware import HardwareModel, Loss, _HardwareRun, _PluginBinding
 from .moments import (
-    _fock_annihilation_means,
-    _fock_state_weight,
-    _moment_weight,
-    _project_quadrature_moments,
-    _quadrature_mean_ladder,
+    fock_annihilation_means,
+    fock_state_weight,
+    project_quadrature_moments,
+    quadrature_mean_ladder,
     quadrature_moments_fock,
+    quadrature_weight,
 )
 from .operation import Delay, Operation
 from .qmath import (
@@ -364,11 +364,11 @@ def _fock_lo_moments(
     for block, state in factors:
         nmode = result.nmode * len(block)
         selected = [w * len(block) + k for w in wires for k in range(len(block))]
-        weight = _fock_state_weight(state, nmode, cutoff, result.den_mat)
+        weight = fock_state_weight(state, nmode, cutoff, result.den_mat)
         safe = torch.where(weight == 0, 1, weight)
         profile = coefficients[:, list(block)]
         if centered is None:
-            alpha = _fock_annihilation_means(state, nmode, cutoff, selected, result.den_mat)
+            alpha = fock_annihilation_means(state, nmode, cutoff, selected, result.den_mat)
             alpha = (profile.conj() * alpha.reshape(-1, *profile.shape)).sum(-1)
             first = first + alpha / safe[:, None]
         else:
@@ -377,15 +377,15 @@ def _fock_lo_moments(
             first = first + (projection @ mean) / safe[:, None, None]
             covariance = covariance + (projection @ cov @ projection.mT) / safe[:, None, None]
         mass = mass * weight
-    weight = _moment_weight(mass, normalize)
+    weight = quadrature_weight(mass, normalize)
     if centered is None:
-        mean = _quadrature_mean_ladder(first, phi)
+        mean = quadrature_mean_ladder(first, phi)
         return mean if normalize else weight * mean
     if not centered:
         covariance = covariance + first @ first.mT
     if not normalize:
         covariance, first = weight * covariance, weight * first
-    return (covariance, first) if phi is None else _project_quadrature_moments(covariance, first, phi)
+    return (covariance, first) if phi is None else project_quadrature_moments(covariance, first, phi)
 
 
 def _bargmann_lo_state(result: SubmodeResult, wires: list[int], lo: Any) -> BargmannState:

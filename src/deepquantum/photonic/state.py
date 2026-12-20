@@ -32,14 +32,14 @@ from .bargmann import (
 from .draw import GaussianGraphVisualizer
 from .gradient import _loss_readout
 from .moments import (
-    _first_order_indices,
-    _moment_powers,
-    _moment_wires,
-    _project_quadrature_moments,
-    _quadrature_angles,
-    _quadrature_mean_ladder,
-    _quadrature_moments_ladder,
-    _resolve_photon_moment_options,
+    first_order_indices,
+    moment_powers,
+    moment_wires,
+    project_quadrature_moments,
+    quadrature_angles,
+    quadrature_mean_ladder,
+    quadrature_moments_ladder,
+    resolve_photon_centering,
 )
 from .qmath import (
     cv_to_wigner,
@@ -664,7 +664,7 @@ class BargmannState(nn.Module):
         self, wires: int | list[int] | None, *, require_positive: bool = True
     ) -> tuple[BargmannPolyExp, torch.Tensor]:
         """Validate selected modes and construct the moment generating function and state weight."""
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         density = self.to_dm()
         weight = density.norm()
         if require_positive and bool((weight <= 0).any()):
@@ -686,7 +686,7 @@ class BargmannState(nn.Module):
             Real tensor of shape ``(batch, len(wires), 1)`` in the current ``hbar`` and ``kappa`` units.
         """
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
-        first = _quadrature_mean_ladder(_annihilation_means(generating), phi)
+        first = quadrature_mean_ladder(_annihilation_means(generating), phi)
         return first / weight[:, None, None] if normalize else first
 
     @overload
@@ -759,13 +759,13 @@ class BargmannState(nn.Module):
         if centered is None:
             centered = powers is None
         if powers is not None:
-            angles = _quadrature_angles(phi, nwire, weight)
-            terms = _moment_powers(powers, nwire)
-            columns = _first_order_indices(terms)
+            angles = quadrature_angles(phi, nwire, weight)
+            terms = moment_powers(powers, nwire)
+            columns = first_order_indices(terms)
             if columns is None:
                 moments = _homodyne_moments(generating, angles, terms, weight, centered=centered)
             else:
-                first = _quadrature_mean_ladder(_annihilation_means(generating, columns), angles[columns])
+                first = quadrature_mean_ladder(_annihilation_means(generating, columns), angles[columns])
                 moments = first.squeeze(-1)
                 if centered:
                     moments = moments * 0
@@ -775,7 +775,7 @@ class BargmannState(nn.Module):
             # Its Hessian is the centered second cumulant, independent of the
             # displacement, including at a zero reflected or transmitted field.
             matrix, linear = generating.mat_a[:, 0], generating.vec_b[:, 0, nwire:]
-            covariance, _ = _quadrature_moments_ladder(
+            covariance, _ = quadrature_moments_ladder(
                 torch.zeros_like(linear),
                 matrix[:, :nwire, nwire:],
                 matrix[:, nwire:, nwire:],
@@ -788,7 +788,7 @@ class BargmannState(nn.Module):
             # A normalized moment has zero sensitivity to an independent overall weight.
             factor = (1 + weight * 0 if normalize else weight)[:, None, None]
             covariance, first = covariance * factor, first * factor
-            return (covariance, first) if phi is None else _project_quadrature_moments(covariance, first, phi)
+            return (covariance, first) if phi is None else project_quadrature_moments(covariance, first, phi)
         alpha = _annihilation_means(generating)
         normal, anomalous = [], []
         for i in range(nwire):
@@ -798,10 +798,10 @@ class BargmannState(nn.Module):
             )
         normal = torch.stack(normal, dim=-2)
         anomalous = torch.stack(anomalous, dim=-2)
-        second, first = _quadrature_moments_ladder(
+        second, first = quadrature_moments_ladder(
             alpha, normal, anomalous, weight, centered=centered, normalize=normalize
         )
-        return (second, first) if phi is None else _project_quadrature_moments(second, first, phi)
+        return (second, first) if phi is None else project_quadrature_moments(second, first, phi)
 
     @_loss_readout
     def photon_number_mean_var(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -817,7 +817,7 @@ class BargmannState(nn.Module):
             ``(mean, var)``, each with shape ``(batch, len(wires))``.
             The state weight must be positive.
         """
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         return self._photon_number_groups([[wire] for wire in wires])
 
     def _photon_number_groups(self, groups: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -893,10 +893,10 @@ class BargmannState(nn.Module):
             For :math:`K` modes, ``(second, mean)`` of shape ``(batch, K, K)`` and ``(batch, K)``
             if ``powers=None``. Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
         """
-        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         nwire = generating.nfree // 2
-        terms = None if powers is None else _moment_powers(powers, nwire)
+        terms = None if powers is None else moment_powers(powers, nwire)
         return _photon_number_moments(
             generating,
             terms,

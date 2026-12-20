@@ -1,4 +1,9 @@
-"""Photon-number and quadrature moments of photonic states."""
+"""Photon-number and quadrature moments of photonic states.
+
+The ``photon_number_moments_*`` functions return the covariance and mean by
+default. With explicit ``powers``, each row specifies one exponent per selected
+wire in readout order and yields one column of the result.
+"""
 
 import itertools
 import math
@@ -21,7 +26,7 @@ def _moment_index(value: Any) -> int:
     return operator_index(value)
 
 
-def _moment_wires(wires: int | list[int] | None, nmode: int) -> list[int]:
+def moment_wires(wires: int | list[int] | None, nmode: int) -> list[int]:
     """Validate distinct mode indices, preserving their readout order."""
     if wires is None:
         wires = list(range(nmode))
@@ -36,7 +41,7 @@ def _moment_wires(wires: int | list[int] | None, nmode: int) -> list[int]:
     return wires
 
 
-def _quadrature_angles(phi: Any, nwire: int, like: torch.Tensor, *, flatten: bool = False) -> torch.Tensor:
+def quadrature_angles(phi: Any, nwire: int, like: torch.Tensor, *, flatten: bool = False) -> torch.Tensor:
     """Get one angle per selected mode, optionally flattening legacy mean-readout inputs."""
     options = {'dtype': like.real.dtype, 'device': like.device}
     if isinstance(phi, (list, tuple)) and len(phi):
@@ -51,29 +56,29 @@ def _quadrature_angles(phi: Any, nwire: int, like: torch.Tensor, *, flatten: boo
     return angles.expand(nwire)
 
 
-def _project_quadrature_mean(first: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
-    """Rotate xxpp means along the selected angles without allocating a projection matrix."""
+def project_quadrature_mean(first: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
+    """Project ``xxpp`` means onto one quadrature per mode without building a projection matrix."""
     x, p = first.chunk(2, dim=-2)
     return x * angles.cos()[:, None] + p * angles.sin()[:, None]
 
 
-def _project_quadrature_moments(
+def project_quadrature_moments(
     second: torch.Tensor, first: torch.Tensor, phi: Any
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Project xxpp first and second moments onto one quadrature per selected mode."""
-    angles = _quadrature_angles(phi, first.shape[-2] // 2, first)
+    """Project ``xxpp`` first and second moments onto one quadrature per selected mode."""
+    angles = quadrature_angles(phi, first.shape[-2] // 2, first)
     projection = torch.cat([angles.cos().diag(), angles.sin().diag()], dim=-1)
     return projection @ second @ projection.mT, projection @ first
 
 
-def _quadrature_mean_ladder(alpha: torch.Tensor, phi: Any) -> torch.Tensor:
+def quadrature_mean_ladder(alpha: torch.Tensor, phi: Any) -> torch.Tensor:
     """Rotate annihilation means into quadrature units, retaining their state weight."""
-    angles = _quadrature_angles(phi, alpha.shape[-1], alpha, flatten=True)
+    angles = quadrature_angles(phi, alpha.shape[-1], alpha, flatten=True)
     mean = (alpha * torch.exp(-1j * angles)).real
     return (dqp.hbar**0.5 / dqp.kappa * mean).unsqueeze(-1)
 
 
-def _moment_powers(powers: Sequence[Sequence[int]] | torch.Tensor, nwire: int) -> list[tuple[int, ...]]:
+def moment_powers(powers: Sequence[Sequence[int]] | torch.Tensor, nwire: int) -> list[tuple[int, ...]]:
     """Validate one nonnegative integer exponent per selected mode and preserve row order."""
     if isinstance(powers, torch.Tensor):
         powers = powers.tolist()
@@ -91,17 +96,22 @@ def _moment_powers(powers: Sequence[Sequence[int]] | torch.Tensor, nwire: int) -
     return terms
 
 
-def _first_order_indices(powers: list[tuple[int, ...]]) -> list[int] | None:
+def first_order_indices(powers: list[tuple[int, ...]]) -> list[int] | None:
     """Return the requested mean columns in order if every product has degree one."""
     if all(sum(row) == 1 for row in powers):
         return [row.index(1) for row in powers]
     return None
 
 
-def _wick_moments(
+def wick_moments(
     cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int, ...]], *, weight: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """Evaluate raw Gaussian moments by removing a single factor or a Wick pair from each product."""
+    """Evaluate raw Gaussian moments by Wick recursion.
+
+    For ``mean`` of shape ``(..., K)`` and ``cov`` of shape ``(..., K, K)``, each row
+    of ``powers`` has ``K`` exponents. The result has shape ``(..., len(powers))``.
+    An optional ``weight`` sets the zeroth moment and scales all higher moments.
+    """
 
     def lower(order: tuple[int, ...], wire: int) -> tuple[int, ...]:
         return order[:wire] + (order[wire] - 1,) + order[wire + 1 :]
@@ -146,7 +156,7 @@ def _wick_moments(
     return torch.stack([moments[order] for order in powers], dim=-1)
 
 
-def _check_moment_weight(weight: torch.Tensor, normalize: bool) -> None:
+def check_moment_weight(weight: torch.Tensor, normalize: bool) -> None:
     """Require finite state weights and a positive trace for normalized moments."""
     if not bool(torch.isfinite(weight).all()):
         raise ValueError('Moments require a finite state weight')
@@ -154,13 +164,13 @@ def _check_moment_weight(weight: torch.Tensor, normalize: bool) -> None:
         raise ValueError('Normalized moments require a positive state weight')
 
 
-def _moment_weight(weight: torch.Tensor, normalize: bool) -> torch.Tensor:
+def quadrature_weight(weight: torch.Tensor, normalize: bool) -> torch.Tensor:
     """Broadcast the validated state weight over quadrature coordinates."""
-    _check_moment_weight(weight, normalize)
+    check_moment_weight(weight, normalize)
     return weight.real[..., None, None]
 
 
-def _quadrature_moments_from_raw(
+def quadrature_moments_from_raw(
     second: torch.Tensor,
     first: torch.Tensor,
     weight: torch.Tensor,
@@ -169,7 +179,7 @@ def _quadrature_moments_from_raw(
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Center and normalize weighted quadrature moments independently."""
-    weight = _moment_weight(weight, normalize)
+    weight = quadrature_weight(weight, normalize)
     if centered:
         # A zero-probability event contributes zero to unnormalized centered moments.
         denominator = torch.where(weight == 0, torch.ones_like(weight), weight)
@@ -180,7 +190,7 @@ def _quadrature_moments_from_raw(
     return second, first
 
 
-def _quadrature_moments_ladder(
+def quadrature_moments_ladder(
     alpha: torch.Tensor,
     normal: torch.Tensor,
     anomalous: torch.Tensor,
@@ -206,7 +216,7 @@ def _quadrature_moments_ladder(
     xp = 2 * scale * (anomalous.imag + normal.imag)
     second = torch.cat([torch.cat([xx, xp], dim=-1), torch.cat([xp.mT, pp], dim=-1)], dim=-2)
     mean = 2 * scale**0.5 * torch.cat([alpha.real, alpha.imag], dim=-1).unsqueeze(-1)
-    return _quadrature_moments_from_raw(second, mean, weight, centered=centered, normalize=normalize)
+    return quadrature_moments_from_raw(second, mean, weight, centered=centered, normalize=normalize)
 
 
 def quadrature_moments_fock(
@@ -219,7 +229,7 @@ def quadrature_moments_fock(
     centered: bool = True,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Get ``xxpp`` quadrature moments from a Fock state tensor.
+    """Return the quadrature second moments and mean of a Fock state tensor in ``xxpp`` order.
 
     Normally ordered ladder moments retain the vacuum commutator at the cutoff
     boundary. Pure inputs are evaluated without constructing a density matrix.
@@ -255,11 +265,11 @@ def quadrature_moments_fock(
         anomalous.append(torch.stack([expectation(lower(value, wire + 1)) for value in lowered], dim=-1))
     normal = torch.stack(normal, dim=-2)
     anomalous = torch.stack(anomalous, dim=-2)
-    return _quadrature_moments_ladder(alpha, normal, anomalous, weight, centered=centered, normalize=normalize)
+    return quadrature_moments_ladder(alpha, normal, anomalous, weight, centered=centered, normalize=normalize)
 
 
-def _gaussian_marginal(state: list[torch.Tensor], wires: list[int]) -> list[torch.Tensor]:
-    """Select the joint covariance and mean on the requested wires in xxpp order."""
+def gaussian_marginal(state: list[torch.Tensor], wires: list[int]) -> list[torch.Tensor]:
+    """Select the joint covariance and mean on the requested wires in ``xxpp`` order."""
     cov, mean = state
     nmode = cov.shape[-1] // 2
     if wires == list(range(nmode)):
@@ -269,7 +279,7 @@ def _gaussian_marginal(state: list[torch.Tensor], wires: list[int]) -> list[torc
 
 
 def _photon_number_mean_var_gaussian(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Get the expectation value and variance of the photon number for single-mode Gaussian states."""
+    """Compute the photon-number mean and variance of each single-mode Gaussian component."""
     coef = dqp.kappa**2 / dqp.hbar
     cov = cov.reshape(-1, 2, 2)
     mean = mean.reshape(-1, 2, 1)
@@ -281,7 +291,7 @@ def _photon_number_mean_var_gaussian(cov: torch.Tensor, mean: torch.Tensor) -> t
 def _photon_number_mean_var_bosonic(
     cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Get the expectation value and variance of the photon number for single-mode Bosonic states."""
+    """Combine single-mode Gaussian means and variances with the Bosonic weights."""
     shape_cov = cov.shape
     shape_mean = mean.shape
     cov = cov.reshape(*shape_cov[:2], 2, 2).reshape(-1, 2, 2)
@@ -300,7 +310,10 @@ def _photon_number_mean_var_bosonic(
 def photon_number_mean_var_cv(
     cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Get the expectation value and variance of the photon number for single-mode Gaussian (Bosonic) states."""
+    """Return the photon-number mean and variance of single-mode Gaussian or Bosonic states.
+
+    With ``weight``, the second axis indexes the Gaussian components of each state.
+    """
     if weight is None:
         return _photon_number_mean_var_gaussian(cov, mean)
     else:
@@ -310,7 +323,7 @@ def photon_number_mean_var_cv(
 def photon_number_mean_var_fock(
     state: torch.Tensor, nmode: int, cutoff: int, wires: list[int], den_mat: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Get photon-number expectation and variance for Fock state tensors.
+    """Return the photon-number mean and variance for each selected Fock mode.
 
     Each result has shape ``(batch, len(wires))``. Moments retain the state weight,
     and variance is computed as the second moment minus the squared first moment.
@@ -336,7 +349,7 @@ def photon_number_mean_var_fock(
     return torch.stack(num_exp_list, dim=-1), torch.stack(var_list, dim=-1)
 
 
-def _resolve_photon_moment_options(
+def resolve_photon_centering(
     powers: Sequence[Sequence[int]] | torch.Tensor | None,
     normal_ordered: bool,
     centered: bool | None,
@@ -349,7 +362,7 @@ def _resolve_photon_moment_options(
     return centered
 
 
-def _stirling_second(max_order: int) -> list[list[int]]:
+def stirling_second(max_order: int) -> list[list[int]]:
     """Tabulate the Stirling numbers of the second kind :math:`S(k,j)` up to ``max_order``."""
     table = [[0] * (k + 1) for k in range(max_order + 1)]
     table[0][0] = 1
@@ -489,7 +502,7 @@ def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
     return tensor * tensor.new_tensor(float(coef))
 
 
-def _shifted_stirling_table(max_order: int, mean: torch.Tensor) -> list[list[torch.Tensor]]:
+def shifted_stirling_table(max_order: int, mean: torch.Tensor) -> list[list[torch.Tensor]]:
     r"""Tabulate :math:`C_{kj}` in :math:`(n-\mu)^k=\sum_j C_{kj}\,n^{\underline{j}}` for mean :math:`\mu`."""
     table: list[list[torch.Tensor]] = [[torch.ones_like(mean)]]
     for k in range(1, max_order + 1):
@@ -506,7 +519,7 @@ def _shifted_stirling_table(max_order: int, mean: torch.Tensor) -> list[list[tor
     return table
 
 
-def _required_factorial_orders(
+def required_factorial_orders(
     powers: list[tuple[int, ...]],
     *,
     normal_ordered: bool,
@@ -529,7 +542,7 @@ def _required_factorial_orders(
     return list(factorial_orders)
 
 
-def _combine_factorial_moments(
+def combine_factorial_moments(
     factorial_map: dict[tuple[int, ...], torch.Tensor],
     powers: list[tuple[int, ...]],
     weight: torch.Tensor,
@@ -539,7 +552,7 @@ def _combine_factorial_moments(
     normalize: bool,
 ) -> torch.Tensor:
     """Convert unnormalized factorial moments to the requested products in input order."""
-    _check_moment_weight(weight, normalize)
+    check_moment_weight(weight, normalize)
     weight_real = weight.real
     out_dtype = weight_real.dtype
     if normal_ordered:
@@ -550,7 +563,7 @@ def _combine_factorial_moments(
     w_acc = weight_real.to(acc_dtype)
     if not centered:
         max_order = max((max(row, default=0) for row in powers), default=0)
-        stirling = _stirling_second(max_order)
+        stirling = stirling_second(max_order)
         raw_values = []
         for row in powers:
             ranges = [range(1, c + 1) if c else (0,) for c in row]
@@ -582,7 +595,7 @@ def _combine_factorial_moments(
             if max_i > 0:
                 unit = tuple(1 if j == i else 0 for j in range(nwire))
                 mean_i = f_vals[unit] / safe_w
-                tables[i] = _shifted_stirling_table(max_i, mean_i)
+                tables[i] = shifted_stirling_table(max_i, mean_i)
         cols = []
         for row in target_rows:
             ranges = [range(c + 1) if c else (0,) for c in row]
@@ -634,7 +647,7 @@ def _combine_factorial_moments(
     return result.to(out_dtype)
 
 
-def _gaussian_photon_number_moments_2nd(
+def gaussian_photon_second_moments(
     cov: torch.Tensor, mean: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return covariance, factorial second moments and means after subtracting the vacuum covariance."""
@@ -663,7 +676,7 @@ def _gaussian_photon_number_moments_2nd(
     return cov_n, g2_num, first
 
 
-def _ladder_photon_number_moments_2nd(
+def ladder_photon_second_moments(
     mat_a: torch.Tensor, vec_b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Return covariance, factorial second moments and means from the :math:`(\hat a^\dagger,\hat a)` kernel."""
@@ -688,7 +701,7 @@ def _ladder_photon_number_moments_2nd(
     return cov_n, g2_num, first
 
 
-def _gaussian_ladder_normal_params(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def gaussian_normal_ordered_kernel(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Build the normally ordered Gaussian kernel in :math:`(\hat a^\dagger,\hat a)` order."""
     nwire = cov.shape[-1] // 2
     scale = cov.new_full((), dqp.hbar / (4 * dqp.kappa**2))
@@ -756,7 +769,7 @@ def _gaussian_cumulant_photon_moments(
         coeff = component_weight.to(acc_complex)
         anchor = coeff.abs().argmax(1, keepdim=True)
         total = coeff.sum(1).real
-        _check_moment_weight(total, normalize)
+        check_moment_weight(total, normalize)
         zero_mass = total == 0
         divisor = torch.where(zero_mass, torch.ones_like(total), total)
         base = coeff.reshape(-1)
@@ -828,7 +841,7 @@ def _gaussian_cumulant_photon_moments(
         fac_cum[r] = tr_r + disp_r if grouped else (tr_r + disp_r).real
 
     max_ord = max((max(row, default=0) for row in reduced_powers), default=0)
-    stirling = _stirling_second(max_ord)
+    stirling = stirling_second(max_ord)
     cum: dict[tuple[int, ...], torch.Tensor] = {}
     for r in ordered:
         deg = sum(r)
@@ -937,7 +950,7 @@ def _gaussian_cumulant_photon_moments(
     return result.to(out_dtype)
 
 
-def _component_centered_moments(
+def component_centered_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
     coeff: torch.Tensor,
@@ -958,7 +971,7 @@ def _component_centered_moments(
     )
 
 
-def _component_second_moments(
+def component_second_moments(
     cov: torch.Tensor,
     g2: torch.Tensor,
     first: torch.Tensor,
@@ -1002,7 +1015,7 @@ def _component_second_moments(
     return second, mean
 
 
-def _weighted_photon_wick(
+def weighted_photon_wick(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
     paired: list[tuple[int, ...]],
@@ -1010,7 +1023,11 @@ def _weighted_photon_wick(
     *,
     normal_ordered: bool = True,
 ) -> torch.Tensor:
-    """Compute weighted Wick moments without forming an unweighted high power."""
+    """Compute weighted photon-number factorial moments by Wick recursion.
+
+    Each row of ``paired`` repeats the same exponents for creation and annihilation
+    operators. Set ``normal_ordered=False`` when preparing a table for ordinary moments.
+    """
     # Each active mode contributes two nonzero entries, one for each ladder operator.
     joint = any(sum(c > 0 for c in row) > 2 for row in paired)
     if mat_a.device.type == 'mps' and len(paired) > 1 and len(paired[0]) > 2:
@@ -1029,17 +1046,17 @@ def _weighted_photon_wick(
         if len(groups) > 1:
             columns = {}
             for group in groups.values():
-                values = _weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
+                values = weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
                 columns.update(zip(group, values.unbind(-1), strict=True))
             return torch.stack([columns[row] for row in paired], dim=-1)
     if weight is None and not joint:
-        return _wick_moments(mat_a, vec_b, paired)
+        return wick_moments(mat_a, vec_b, paired)
     # A joint product can be finite even when the moment of one mode alone overflows.
     if mat_a.device.type != 'mps':
-        return _wick_moments(mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight)
+        return wick_moments(mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight)
     degree = max(map(sum, paired))
     if not degree:
-        return _wick_moments(mat_a, vec_b, paired, weight=weight)
+        return wick_moments(mat_a, vec_b, paired, weight=weight)
 
     # A singleton costs one unit of degree, a covariance costs two. Estimate the growth
     # per variable, leaving 16 exponent bits of headroom in float32. Cap the seed boost at
@@ -1080,11 +1097,11 @@ def _weighted_photon_wick(
         weight = weight * torch.exp2(boost)
         row_shift = row_shift - boost.unsqueeze(-1)
     s = torch.exp2(-shift)
-    values = _wick_moments(mat_a * s.unsqueeze(-1) * s.unsqueeze(-2), vec_b * s, paired, weight=weight)
+    values = wick_moments(mat_a * s.unsqueeze(-1) * s.unsqueeze(-2), vec_b * s, paired, weight=weight)
     return values * torch.exp2(row_shift)
 
 
-def _single_gaussian_moments(
+def single_gaussian_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
     weight: torch.Tensor,
@@ -1099,7 +1116,7 @@ def _single_gaussian_moments(
     seed = None if normalize else weight
     if normal_ordered:
         paired = [row + row for row in powers]
-        result = _weighted_photon_wick(mat_a, vec_b, paired, seed).real.to(out_dtype)
+        result = weighted_photon_wick(mat_a, vec_b, paired, seed).real.to(out_dtype)
     else:
         result = _gaussian_cumulant_photon_moments(
             mat_a, vec_b, powers, centered=centered, out_dtype=out_dtype, weight=seed
@@ -1119,8 +1136,11 @@ def photon_number_moments_gaussian(
     centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-    """Compute photon-number moments from the quadrature covariance and mean of a Gaussian state."""
-    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+    """Compute photon-number moments from a Gaussian covariance and mean in ``xxpp`` order.
+
+    Gaussian states have unit weight, so ``normalize`` has no effect.
+    """
+    resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
     if cov.ndim == 2:
         cov = cov.unsqueeze(0)
     if mean.ndim == 2:
@@ -1128,19 +1148,19 @@ def photon_number_moments_gaussian(
     batch = max(cov.shape[0], mean.shape[0])
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
-    cov, mean = _gaussian_marginal([cov, mean], wires)
+    cov, mean = gaussian_marginal([cov, mean], wires)
     if powers is None:
-        cov_n, g2_num, first = _gaussian_photon_number_moments_2nd(cov, mean)
+        cov_n, g2_num, first = gaussian_photon_second_moments(cov, mean)
         if normal_ordered:
             return g2_num, first
         if resolved_centered:
             return cov_n, first
         return g2_num + first.diag_embed(), first
-    mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
+    mat_a, vec_b = gaussian_normal_ordered_kernel(cov, mean)
     if not normal_ordered:
         return _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=resolved_centered, out_dtype=cov.dtype)
     paired = [row + row for row in powers]
-    return _weighted_photon_wick(mat_a, vec_b, paired, None).real.to(cov.dtype)
+    return weighted_photon_wick(mat_a, vec_b, paired, None).real.to(cov.dtype)
 
 
 def photon_number_moments_bosonic(
@@ -1156,10 +1176,10 @@ def photon_number_moments_bosonic(
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Compute photon-number moments of a weighted sum of Gaussian components.
 
-    Center each component about the full state's mean. Signed or complex weights can cause
-    cancellation, especially when the total weight is small.
+    The component axis follows the optional batch axis. Central moments use the full
+    state's mean. Signed or complex weights can cancel, especially at low total weight.
     """
-    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+    resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
     if cov.ndim == 3:
         cov = cov.unsqueeze(0)
     if mean.ndim == 3:
@@ -1171,12 +1191,12 @@ def photon_number_moments_bosonic(
     cov = cov.expand(batch, ncomb, -1, -1)
     mean = mean.expand(batch, ncomb, -1, -1)
     weight = weight.expand(batch, ncomb)
-    cov, mean = _gaussian_marginal([cov, mean], wires)
+    cov, mean = gaussian_marginal([cov, mean], wires)
     total_weight = weight.sum(-1).real
     if powers is None:
-        _check_moment_weight(total_weight, normalize)
-        return _component_second_moments(
-            *_gaussian_photon_number_moments_2nd(cov, mean),
+        check_moment_weight(total_weight, normalize)
+        return component_second_moments(
+            *gaussian_photon_second_moments(cov, mean),
             weight,
             total_weight,
             normal_ordered=normal_ordered,
@@ -1189,9 +1209,9 @@ def photon_number_moments_bosonic(
         and not (weight.is_complex() and bool(weight.imag.any()))
         and not (mean.is_complex() and bool(mean.imag.any()))
     ):
-        _check_moment_weight(total_weight, normalize)
-        mat_a, vec_b = _gaussian_ladder_normal_params(cov[:, 0], mean[:, 0].real)
-        return _single_gaussian_moments(
+        check_moment_weight(total_weight, normalize)
+        mat_a, vec_b = gaussian_normal_ordered_kernel(cov[:, 0], mean[:, 0].real)
+        return single_gaussian_moments(
             mat_a,
             vec_b,
             total_weight,
@@ -1201,10 +1221,10 @@ def photon_number_moments_bosonic(
             normalize=normalize,
             out_dtype=out_dtype,
         )
-    mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
+    mat_a, vec_b = gaussian_normal_ordered_kernel(cov, mean)
     if resolved_centered:
-        return _component_centered_moments(mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype)
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
+        return component_centered_moments(mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype)
+    factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
     acc_real = torch.float64 if cov.device.type != 'mps' else out_dtype
     weight_e = (
         weight.to(acc_real)
@@ -1212,9 +1232,9 @@ def photon_number_moments_bosonic(
         else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
     )
     paired = [order + order for order in factorial_orders]
-    weighted = _weighted_photon_wick(mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered).sum(1)
+    weighted = weighted_photon_wick(mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
-    return _combine_factorial_moments(
+    return combine_factorial_moments(
         fmap,
         powers,
         weight_e.sum(-1).real,
@@ -1296,8 +1316,8 @@ def photon_number_moments_fock(
     centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-    """Contract the diagonal probabilities of a Fock state tensor with the requested photon counts."""
-    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+    """Compute photon-number moments from Fock probabilities, tracing out unselected modes."""
+    resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
     if den_mat:
         rho = state.reshape(-1, cutoff**nmode, cutoff**nmode)
         prob = torch.diagonal(rho, dim1=1, dim2=2).reshape([-1] + [cutoff] * nmode).real
@@ -1313,7 +1333,7 @@ def photon_number_moments_fock(
     prob = prob.permute(perm)
     nwire = len(wires)
     weight = prob.flatten(1).sum(-1)
-    _check_moment_weight(weight, normalize)
+    check_moment_weight(weight, normalize)
     out_dtype = prob.dtype
 
     def marginal(p: torch.Tensor, active: list[int]) -> torch.Tensor:
@@ -1428,7 +1448,7 @@ def photon_number_moments_fock(
     return result.to(out_dtype)
 
 
-def _fock_annihilation_means(
+def fock_annihilation_means(
     state: torch.Tensor, nmode: int, cutoff: int, wires: list[int], den_mat: bool
 ) -> torch.Tensor:
     """Read the unnormalized annihilation mean from adjacent number coherences on each wire."""
@@ -1457,7 +1477,7 @@ def _fock_annihilation_means(
     return torch.stack(mean, dim=-1)
 
 
-def _fock_state_weight(state: torch.Tensor, nmode: int, cutoff: int, den_mat: bool) -> torch.Tensor:
+def fock_state_weight(state: torch.Tensor, nmode: int, cutoff: int, den_mat: bool) -> torch.Tensor:
     """Return the retained trace or squared norm in each Fock batch entry."""
     if den_mat:
         return state.reshape(-1, cutoff**nmode, cutoff**nmode).diagonal(dim1=-2, dim2=-1).sum(-1).real
@@ -1474,14 +1494,14 @@ def quadrature_mean_fock(
     phi: Any = None,
     normalize: bool = False,
 ) -> torch.Tensor:
-    """Get the rotated quadrature expectation for Fock state tensors.
+    """Return the rotated quadrature mean of a Fock state tensor.
 
     ``phi`` is shared or gives one angle per selected mode, with zero as the default.
     Only adjacent Fock coherences contribute, so no state rotation is needed.
     The result has shape ``(batch, len(wires), 1)``. Set ``normalize=True`` to divide by the state weight.
     """
     state = state.reshape([-1] + [cutoff] * nmode * (2 if den_mat else 1))
-    first = _quadrature_mean_ladder(_fock_annihilation_means(state, nmode, cutoff, wires, den_mat), phi)
+    first = quadrature_mean_ladder(fock_annihilation_means(state, nmode, cutoff, wires, den_mat), phi)
     if normalize:
-        first = first / _moment_weight(_fock_state_weight(state, nmode, cutoff, den_mat), normalize=True)
+        first = first / quadrature_weight(fock_state_weight(state, nmode, cutoff, den_mat), normalize=True)
     return first

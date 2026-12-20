@@ -55,24 +55,24 @@ from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
 from .measurement import Generaldyne, Homodyne
 from .moments import (
-    _first_order_indices,
-    _gaussian_marginal,
-    _moment_powers,
-    _moment_weight,
-    _moment_wires,
-    _project_quadrature_mean,
-    _project_quadrature_moments,
-    _quadrature_angles,
-    _quadrature_moments_from_raw,
-    _resolve_photon_moment_options,
-    _wick_moments,
+    first_order_indices,
+    gaussian_marginal,
+    moment_powers,
+    moment_wires,
     photon_number_mean_var_cv,
     photon_number_mean_var_fock,
     photon_number_moments_bosonic,
     photon_number_moments_fock,
     photon_number_moments_gaussian,
+    project_quadrature_mean,
+    project_quadrature_moments,
+    quadrature_angles,
     quadrature_mean_fock,
     quadrature_moments_fock,
+    quadrature_moments_from_raw,
+    quadrature_weight,
+    resolve_photon_centering,
+    wick_moments,
 )
 from .operation import Channel, Delay, Gate, Operation
 from .qmath import (
@@ -982,7 +982,7 @@ class QumodeCircuit(Operation):
         moments = self._tdm_gaussian_moments(
             state, self._nmode_tdm, f'Pass the full Gaussian state of all {self._nmode_tdm} concurrent modes.'
         )
-        return _gaussian_marginal(moments, list(self._tdm_loop_map()))
+        return gaussian_marginal(moments, list(self._tdm_loop_map()))
 
     @staticmethod
     def _tdm_gaussian_moments(
@@ -1468,7 +1468,7 @@ class QumodeCircuit(Operation):
         """Trace out the complement of ``keep`` and restore the requested mode order."""
         if isinstance(state, BargmannState):
             return state if keep == list(range(state.nmode)) else state._marginal(keep)
-        return _gaussian_marginal(state, keep)
+        return gaussian_marginal(state, keep)
 
     def _prepare_tdm_readout(
         self,
@@ -2373,7 +2373,7 @@ class QumodeCircuit(Operation):
         """Sample photon counts for a histogram or per-shot conditional states."""
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < int(with_state):
             raise ValueError('shots must be a nonnegative integer and with_state=True requires at least one shot.')
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         source = self._state_for_photon_counting(detector)
         nsubmode = 1
         if isinstance(source, dqp.SubmodeResult):
@@ -2754,7 +2754,7 @@ class QumodeCircuit(Operation):
             return self._measure_dict(shots, with_prob, wires)
         cov, mean = self._get_output_state()
         if mcmc or with_prob:
-            cov, mean = _gaussian_marginal([cov, mean], wires)
+            cov, mean = gaussian_marginal([cov, mean], wires)
         batch = cov.shape[0]
         if shots == 0:
             return [{} for _ in range(batch)]
@@ -2797,7 +2797,7 @@ class QumodeCircuit(Operation):
         @cache
         def threshold_weights(prefix: tuple[int, ...]) -> torch.Tensor:
             wires = list(range(len(prefix) + 1))
-            state = _gaussian_marginal([cov, mean], wires)
+            state = gaussian_marginal([cov, mean], wires)
             return self._get_prob_gaussian([(*prefix, 0), (*prefix, 1)], state, 'threshold')
 
         def initial_threshold_pattern() -> tuple[int, ...]:
@@ -2898,7 +2898,7 @@ class QumodeCircuit(Operation):
         purity = bool(GaussianState._purity_mask(cov).all())
         nmode = cov.shape[-1] // 2
         if not purity and wires != list(range(nmode)):
-            cov, mean = _gaussian_marginal([cov, mean], wires)
+            cov, mean = gaussian_marginal([cov, mean], wires)
             nmode = len(wires)
             wires = list(range(nmode))
         batch = cov.shape[0]
@@ -3067,14 +3067,14 @@ class QumodeCircuit(Operation):
             )
         if self.backend == 'fock' and self.basis:
             raise NotImplementedError('Fock photon-number moments require basis=False')
-        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
         wires = self.wires if wires is None else wires
         state = self._get_output_state()
         if self.backend in ('gaussian', 'bosonic') and self._state_units != (dqp.hbar, dqp.kappa):
             raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
         if self.backend == 'bargmann':
             if self._with_delay:
-                wires = [self._unroll_dict[w][-1] for w in _moment_wires(wires, self.nmode)]
+                wires = [self._unroll_dict[w][-1] for w in moment_wires(wires, self.nmode)]
             return state.photon_number_moments(
                 wires,
                 powers=powers,
@@ -3082,8 +3082,8 @@ class QumodeCircuit(Operation):
                 centered=resolved_centered,
                 normalize=normalize,
             )
-        selected = _moment_wires(wires, self.nmode)
-        terms = None if powers is None else _moment_powers(powers, len(selected))
+        selected = moment_wires(wires, self.nmode)
+        terms = None if powers is None else moment_powers(powers, len(selected))
         if self.backend == 'fock':
             return photon_number_moments_fock(
                 state,
@@ -3124,7 +3124,7 @@ class QumodeCircuit(Operation):
         if wires is None and phi is None and self.measurements:
             wires = [measurement.wires[0] for measurement in self.measurements]
             phi = torch.cat([measurement.phi for measurement in self.measurements])
-        selected = _moment_wires(self.wires if wires is None else wires, self.nmode)
+        selected = moment_wires(self.wires if wires is None else wires, self.nmode)
         if self._with_delay and self.backend == 'bargmann' and self._submode_circuit is None:
             selected = [self._unroll_dict[w][-1] for w in selected]
         return selected, phi
@@ -3197,7 +3197,7 @@ class QumodeCircuit(Operation):
         if self.backend == 'bargmann':
             if normalize is None:
                 # Preserve the two-argument call and tensor angles for existing state subclasses.
-                return state.quadrature_mean(wires, _quadrature_angles(phi, len(wires), state.vec_b, flatten=True))
+                return state.quadrature_mean(wires, quadrature_angles(phi, len(wires), state.vec_b, flatten=True))
             return state.quadrature_mean(wires, phi, normalize=normalize)
         if self.backend == 'fock':
             assert not self.basis
@@ -3210,8 +3210,8 @@ class QumodeCircuit(Operation):
             weight = state[2]
             first = (first * weight[..., None, None]).sum(1)
             if normalize:
-                first = first / _moment_weight(weight.sum(-1), normalize=True)
-        return _project_quadrature_mean(first, _quadrature_angles(phi, len(wires), first, flatten=True))
+                first = first / quadrature_weight(weight.sum(-1), normalize=True)
+        return project_quadrature_mean(first, quadrature_angles(phi, len(wires), first, flatten=True))
 
     @overload
     def quadrature_moments(
@@ -3315,28 +3315,28 @@ class QumodeCircuit(Operation):
             indices = wires + [wire + self.nmode for wire in wires]
             mean = state[1][..., indices, :]
             if powers is not None:
-                terms = _moment_powers(powers, len(wires))
-                columns = _first_order_indices(terms)
+                terms = moment_powers(powers, len(wires))
+                columns = first_order_indices(terms)
                 if columns is not None:
-                    angles = _quadrature_angles(phi, len(wires), mean)
-                    first = _project_quadrature_mean(mean, angles)[:, columns, 0]
+                    angles = quadrature_angles(phi, len(wires), mean)
+                    first = project_quadrature_mean(mean, angles)[:, columns, 0]
                     return first * 0 if centered else first
             cov = state[0][..., indices, :][..., indices]
             if self.backend == 'bosonic':
                 weight = state[2][..., None, None]
                 raw = ((cov + mean @ mean.mT) * weight).sum(1)
                 first = (mean * weight).sum(1)
-                second, first = _quadrature_moments_from_raw(
+                second, first = quadrature_moments_from_raw(
                     raw.real, first.real, state[2].sum(-1), centered=centered, normalize=normalize
                 )
             elif powers is not None:
-                cov, mean = _project_quadrature_moments(cov, mean, phi)
+                cov, mean = project_quadrature_moments(cov, mean, phi)
                 mean = mean.squeeze(-1)
                 # Centering cancels the displacement, including its gradient.
-                return _wick_moments(cov, mean * 0 if centered else mean, terms)
+                return wick_moments(cov, mean * 0 if centered else mean, terms)
             else:
                 second, first = (cov if centered else cov + mean @ mean.mT), mean
-        return (second, first) if phi is None else _project_quadrature_moments(second, first, phi)
+        return (second, first) if phi is None else project_quadrature_moments(second, first, phi)
 
     def _get_local_covs_means(
         self, cov: torch.Tensor, mean: torch.Tensor, wires: list[int]
@@ -3649,7 +3649,7 @@ class QumodeCircuit(Operation):
         if keep is None:
             keep = [w for w in range(nmode) if w not in wires]
         else:
-            keep = _moment_wires(keep, nmode) if self._with_delay else self._convert_indices(keep)
+            keep = moment_wires(keep, nmode) if self._with_delay else self._convert_indices(keep)
         if not keep or len(set(keep)) != len(keep) or set(keep) & set(wires):
             raise ValueError('Retain at least one unmeasured spatial wire.')
         submode_circuit = self._submode_circuit
