@@ -14,6 +14,7 @@ from . import (
     kensingtonian_,
     mapper,
     measurement,
+    moments,
     operation,
     qmath,
     state,

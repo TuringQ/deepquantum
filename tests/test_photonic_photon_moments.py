@@ -420,8 +420,8 @@ def test_photon_number_moments_small_state_weight_and_batched_non_gaussian(backe
     torch.testing.assert_close(w_p_cen / 1e-200, p_cen)
 
 
-def test_direct_qmath_broadcast_and_unbatched_bosonic_shapes():
-    from deepquantum.photonic.qmath import photon_number_moments_bosonic, photon_number_moments_gaussian
+def test_direct_moments_broadcast_and_unbatched_bosonic_shapes():
+    from deepquantum.photonic.moments import photon_number_moments_bosonic, photon_number_moments_gaussian
 
     cov1 = torch.eye(4, dtype=torch.double).unsqueeze(0)
     mean3 = torch.randn(3, 4, 1, dtype=torch.double)
@@ -723,7 +723,7 @@ def test_joint_fock_zero_probability_gradients(device):
 
 def test_fock_level_terms_with_float32_accumulation():
     # MPS accumulates in float32: the factor 35**26 overflows there, so it must be applied in chunks.
-    from deepquantum.photonic.qmath import _fock_level_terms
+    from deepquantum.photonic.moments import _fock_level_terms
 
     num = torch.arange(36, dtype=torch.float32)
 

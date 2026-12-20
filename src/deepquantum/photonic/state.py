@@ -31,7 +31,7 @@ from .bargmann import (
 )
 from .draw import GaussianGraphVisualizer
 from .gradient import _loss_readout
-from .qmath import (
+from .moments import (
     _first_order_indices,
     _moment_powers,
     _moment_wires,
@@ -40,6 +40,8 @@ from .qmath import (
     _quadrature_mean_ladder,
     _quadrature_moments_ladder,
     _resolve_photon_moment_options,
+)
+from .qmath import (
     cv_to_wigner,
     dirac_rep,
     fock_to_wigner,

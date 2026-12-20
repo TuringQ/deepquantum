@@ -17,7 +17,7 @@ from torch.nn import functional
 
 import deepquantum.photonic as dqp
 
-from .qmath import (
+from .moments import (
     _check_moment_weight,
     _combine_factorial_moments,
     _component_centered_moments,
@@ -28,6 +28,8 @@ from .qmath import (
     _weighted_photon_wick,
     _wick_moments,
     _zero_weight_centered_second,
+)
+from .qmath import (
     fock_combinations,
     quadrature_to_ladder,
 )

@@ -33,21 +33,23 @@ from .gate import (
     UAnyGate,
 )
 from .hardware import HardwareModel, Loss, _HardwareRun, _PluginBinding
+from .moments import (
+    _fock_annihilation_means,
+    _fock_state_weight,
+    _moment_weight,
+    _project_quadrature_moments,
+    _quadrature_mean_ladder,
+    quadrature_moments_fock,
+)
 from .operation import Delay, Operation
 from .qmath import (
     _convolve_counts,
-    _fock_annihilation_means,
     _fock_conditional_blocks,
     _fock_isometry,
-    _fock_state_weight,
     _group_count_axes,
-    _moment_weight,
     _normalize_coefficients,
-    _project_quadrature_moments,
-    _quadrature_mean_ladder,
     fock_combinations,
     group_probabilities,
-    quadrature_moments_fock,
 )
 from .source import SinglePhotonSource, Submodes
 from .state import BargmannState, BosonicState, FockState, GaussianState

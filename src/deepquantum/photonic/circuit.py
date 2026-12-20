@@ -54,8 +54,7 @@ from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
 from .measurement import Generaldyne, Homodyne
-from .operation import Channel, Delay, Gate, Operation
-from .qmath import (
+from .moments import (
     _first_order_indices,
     _gaussian_marginal,
     _moment_powers,
@@ -67,18 +66,21 @@ from .qmath import (
     _quadrature_moments_from_raw,
     _resolve_photon_moment_options,
     _wick_moments,
-    align_shape,
-    fock_combinations,
-    measure_fock_tensor,
-    permanent,
     photon_number_mean_var_cv,
     photon_number_mean_var_fock,
     photon_number_moments_bosonic,
     photon_number_moments_fock,
     photon_number_moments_gaussian,
-    product_factorial,
     quadrature_mean_fock,
     quadrature_moments_fock,
+)
+from .operation import Channel, Delay, Gate, Operation
+from .qmath import (
+    align_shape,
+    fock_combinations,
+    measure_fock_tensor,
+    permanent,
+    product_factorial,
     quadrature_to_ladder,
     sample_homodyne_fock,
     sample_reject_bosonic,
