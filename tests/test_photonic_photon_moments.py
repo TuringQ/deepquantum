@@ -8,6 +8,11 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
+from deepquantum.photonic.moments import (
+    photon_number_moments_bosonic,
+    photon_number_moments_fock,
+    photon_number_moments_gaussian,
+)
 
 _requires_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS is unavailable')
 _cpu_mps = ['cpu', pytest.param('mps', marks=_requires_mps)]
@@ -421,8 +426,6 @@ def test_photon_number_moments_small_state_weight_and_batched_non_gaussian(backe
 
 
 def test_direct_moments_broadcast_and_unbatched_bosonic_shapes():
-    from deepquantum.photonic.moments import photon_number_moments_bosonic, photon_number_moments_gaussian
-
     cov1 = torch.eye(4, dtype=torch.double).unsqueeze(0)
     mean3 = torch.randn(3, 4, 1, dtype=torch.double)
     cov_a, mean_a = photon_number_moments_gaussian(cov1, mean3, [0, 1])
@@ -1439,23 +1442,12 @@ def test_photon_number_moments_loss_endpoint_gradients(backend):
     torch.testing.assert_close(g_g2[:, 0], torch.tensor([0.0, 0.0625], dtype=torch.double), atol=1e-6, rtol=1e-5)
 
 
-def test_qmath_default_centered_matches_circuit():
-    from deepquantum.photonic.qmath import (
-        photon_number_moments_bosonic,
-        photon_number_moments_fock,
-        photon_number_moments_gaussian,
-    )
-
+def test_explicit_photon_powers_match_circuit_defaults():
     cir_f = dq.QumodeCircuit(1, [1], cutoff=2, basis=False)
     ket = cir_f()
-    torch.testing.assert_close(
-        photon_number_moments_fock(ket, 1, 2, [0], powers=[(1,)]),
-        cir_f.photon_number_moments(powers=[(1,)]),
-    )
-    torch.testing.assert_close(
-        photon_number_moments_fock(ket, 1, 2, [0], powers=[(1,)]),
-        torch.tensor([[1.0]]),
-    )
+    first = photon_number_moments_fock(ket, 1, 2, [0], powers=[(1,)])
+    torch.testing.assert_close(first, cir_f.photon_number_moments(powers=[(1,)]))
+    torch.testing.assert_close(first, torch.tensor([[1.0]]))
 
     cir_g = dq.QumodeCircuit(1, 'vac', backend='gaussian')
     cir_g.d(0, 0.5, 0.0)

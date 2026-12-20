@@ -17,13 +17,6 @@ import deepquantum.photonic as dqp
 from ..qmath import block_sample, decimal_to_list, is_unitary, list_to_decimal, partial_trace
 from .draw import plot_wigner
 from .gradient import transmittance_grad as transmittance_grad
-from .moments import photon_number_mean_var_cv as photon_number_mean_var_cv
-from .moments import photon_number_mean_var_fock as photon_number_mean_var_fock
-from .moments import photon_number_moments_bosonic as photon_number_moments_bosonic
-from .moments import photon_number_moments_fock as photon_number_moments_fock
-from .moments import photon_number_moments_gaussian as photon_number_moments_gaussian
-from .moments import quadrature_mean_fock as quadrature_mean_fock
-from .moments import quadrature_moments_fock as quadrature_moments_fock
 from .utils import mem_to_chunksize
 
 
