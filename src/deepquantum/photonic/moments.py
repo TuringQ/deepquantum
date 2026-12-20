@@ -1387,11 +1387,11 @@ class _ReverseGradMask(torch.autograd.Function):
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(prob: torch.Tensor, limit: float) -> torch.Tensor:
+    def forward(prob: torch.Tensor, _limit: float) -> torch.Tensor:
         return prob.view_as(prob)
 
     @staticmethod
-    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], _output: torch.Tensor) -> None:
         prob, limit = inputs
         ctx.limit = limit
         ctx.save_for_backward(prob == 0)
@@ -1477,45 +1477,39 @@ class _ZeroWeightCentered(torch.autograd.Function):
     def forward(
         y_regular: torch.Tensor,
         zero_mask: torch.Tensor,
-        jvp_fn: Callable[..., torch.Tensor],
-        weight: torch.Tensor,
-        *args: torch.Tensor,
+        _jvp_fn: Callable[..., torch.Tensor],
+        _weight: torch.Tensor,
+        *_args: torch.Tensor,
     ) -> torch.Tensor:
+        # setup_context binds the derivative rule and jvp receives one tangent per input.
         mask = zero_mask.reshape([-1] + [1] * (y_regular.ndim - 1))
         return torch.where(mask, torch.zeros_like(y_regular), y_regular)
 
     @staticmethod
-    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
-        y_regular, zero_mask, jvp_fn, weight, *args = inputs
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], _output: torch.Tensor) -> None:
+        _, zero_mask, jvp_fn, weight, *args = inputs
         ctx.jvp_fn = jvp_fn
         ctx.nargs = len(args)
         ctx.save_for_backward(zero_mask, weight)
-        ctx.save_for_forward(zero_mask, y_regular, weight, *args)
+        ctx.save_for_forward(zero_mask)
 
     @staticmethod
     def jvp(
         ctx: Any,
-        dy_regular: torch.Tensor | None,
+        dy_regular: torch.Tensor,
         _dmask: Any,
         _dfn: Any,
-        dw: torch.Tensor | None,
-        *dargs: torch.Tensor | None,
+        dw: torch.Tensor,
+        *dargs: torch.Tensor,
     ) -> torch.Tensor:
-        zero_mask, y_regular, weight, *args = ctx.saved_tensors
-        dy = torch.zeros_like(y_regular) if dy_regular is None else dy_regular
-        if not bool(zero_mask.any()):
-            return dy
-        dw_val = torch.zeros_like(weight) if dw is None else dw
-        dargs_val = tuple(torch.zeros_like(a) if da is None else da for a, da in zip(args, dargs, strict=True))
-        dy_zero = ctx.jvp_fn(dw_val, *dargs_val)
-        mask = zero_mask.reshape([-1] + [1] * (dy.ndim - 1))
-        return torch.where(mask, dy_zero.to(dy.dtype), dy)
+        (zero_mask,) = ctx.saved_tensors
+        dy_zero = ctx.jvp_fn(dw, *dargs)
+        mask = zero_mask.reshape([-1] + [1] * (dy_regular.ndim - 1))
+        return torch.where(mask, dy_zero.to(dy_regular.dtype), dy_regular)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
         zero_mask, weight = ctx.saved_tensors
-        if not bool(zero_mask.any()):
-            return (grad_out, None, None, None, *([None] * ctx.nargs))
         mask = zero_mask.reshape([-1] + [1] * (grad_out.ndim - 1))
         active = mask & (grad_out != 0)
         nan = torch.full_like(grad_out, float('nan'))
