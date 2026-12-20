@@ -71,15 +71,20 @@ class FermionToBosonMapper:
         frozen_orbitals: Sequence[int] | None = None,
         active_orbitals: Sequence[int] | None = None,
     ) -> None:
-        (
-            self._geometry,
-            self._basis,
-            self._multiplicity,
-            self._charge,
-            self._n_electrons,
-            self._frozen_orbitals,
-            self._requested_active_orbitals,
-        ) = _validate_mapper_args(geometry, basis, multiplicity, charge, frozen_orbitals, active_orbitals)
+        self._geometry = _normalize_geometry(geometry)
+        if not isinstance(basis, str) or not basis.strip():
+            raise ValueError('basis must be a non-empty string.')
+        if not _is_strict_int(multiplicity) or int(multiplicity) < 1:
+            raise ValueError('multiplicity must be an integer >= 1.')
+        if not _is_strict_int(charge):
+            raise ValueError('charge must be an integer.')
+        self._basis = basis.strip()
+        self._multiplicity = int(multiplicity)
+        self._charge = int(charge)
+        self._n_electrons = _count_electrons(self._geometry, self._charge, self._multiplicity)
+        self._frozen_orbitals, self._requested_active_orbitals = _orbital_selection(
+            frozen_orbitals, active_orbitals, self._n_electrons, self._multiplicity
+        )
         # Filled from PySCF by construct_h_fermion() when active_orbitals is None.
         self._resolved_active_orbitals: tuple[int, ...] | None = None
 
@@ -423,6 +428,68 @@ def _normalize_geometry(
     return tuple(normalized)
 
 
+_ELEMENT_SYMBOLS = (  # noqa: SIM905 (one string keeps the 103 symbols readable)
+    'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr '
+    'Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb '
+    'Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr'
+).split()
+_ATOMIC_NUMBERS = {symbol: z for z, symbol in enumerate(_ELEMENT_SYMBOLS, start=1)}
+"""Atomic numbers of the element symbols accepted by OpenFermion's ``MolecularData`` (H to Lr)."""
+
+
+def _count_electrons(geometry: Sequence[tuple[str, Sequence[float]]], charge: int, multiplicity: int) -> int:
+    """Return the electron count and check that it supports the requested multiplicity."""
+    n_protons = 0
+    for symbol, _ in geometry:
+        if symbol not in _ATOMIC_NUMBERS:
+            raise ValueError(
+                f'Unknown element symbol {symbol!r} in geometry; use a standard symbol from H to Lr '
+                "with an upper-case first letter, e.g. 'H', 'Li', 'Cl'."
+            )
+        n_protons += _ATOMIC_NUMBERS[symbol]
+    if charge > n_protons:
+        raise ValueError(f'charge={charge} exceeds the {n_protons} protons of the molecule.')
+    n_electrons = n_protons - charge
+    unpaired = multiplicity - 1
+    if n_electrons < unpaired or (n_electrons - unpaired) % 2 != 0:
+        raise ValueError(
+            f'multiplicity={multiplicity} is incompatible with the {n_electrons} electron(s) given by '
+            f'geometry and charge={charge}: the electron count minus (multiplicity - 1) must be a '
+            'non-negative even integer.'
+        )
+    return n_electrons
+
+
+def _orbital_selection(
+    frozen_orbitals: Sequence[int] | None,
+    active_orbitals: Sequence[int] | None,
+    n_electrons: int,
+    multiplicity: int,
+) -> tuple[tuple[int, ...], tuple[int, ...] | None]:
+    """Validate and return the frozen and requested active orbitals."""
+    unpaired = multiplicity - 1
+    frozen = _normalize_orbital_indices(frozen_orbitals, 'frozen_orbitals')
+    active = None if active_orbitals is None else _normalize_orbital_indices(active_orbitals, 'active_orbitals')
+    if active is not None and set(frozen).intersection(active):
+        raise ValueError('frozen_orbitals and active_orbitals must be disjoint.')
+
+    n_active_electrons = n_electrons - 2 * len(frozen)
+    if n_active_electrons < 0:
+        raise ValueError(
+            f'frozen_orbitals freezes {2 * len(frozen)} electrons, more than the {n_electrons} of the molecule.'
+        )
+    if n_active_electrons < unpaired:
+        raise ValueError(
+            f'Active space has {n_active_electrons} electron(s) after freezing {len(frozen)} '
+            f'core orbital(s), which cannot accommodate {unpaired} unpaired electron(s) for '
+            f'multiplicity={multiplicity}.'
+        )
+    if active is not None:
+        _check_active_space(n_active_electrons, len(active), multiplicity)
+
+    return frozen, active
+
+
 def _normalize_orbital_indices(indices: Sequence[int] | None, name: str) -> tuple[int, ...]:
     """Validate and normalize spatial orbital indices into a duplicate-free tuple."""
     if indices is None:
@@ -469,30 +536,6 @@ def _check_matrix_size(n: int, m: int, max_memory_gib: float) -> None:
         )
 
 
-_ELEMENT_SYMBOLS = (  # noqa: SIM905 (one string keeps the 103 symbols readable)
-    'H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr '
-    'Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb '
-    'Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr'
-).split()
-_ATOMIC_NUMBERS = {symbol: z for z, symbol in enumerate(_ELEMENT_SYMBOLS, start=1)}
-"""Atomic numbers of the element symbols accepted by OpenFermion's ``MolecularData`` (H to Lr)."""
-
-
-def _count_electrons(geometry: Sequence[tuple[str, Sequence[float]]], charge: int) -> int:
-    """Return the electron count of a normalized geometry with net ``charge``."""
-    n_protons = 0
-    for symbol, _ in geometry:
-        if symbol not in _ATOMIC_NUMBERS:
-            raise ValueError(
-                f'Unknown element symbol {symbol!r} in geometry; use a standard symbol from H to Lr '
-                "with an upper-case first letter, e.g. 'H', 'Li', 'Cl'."
-            )
-        n_protons += _ATOMIC_NUMBERS[symbol]
-    if charge > n_protons:
-        raise ValueError(f'charge={charge} exceeds the {n_protons} protons of the molecule.')
-    return n_protons - charge
-
-
 _FCI_MEMORY_WARNING_GIB = 4.0
 """Estimated FCI solver memory in GiB above which :meth:`FermionToBosonMapper.fci_energy` warns."""
 
@@ -511,64 +554,6 @@ def _warn_fci_memory(norb: int, nelec: tuple[int, int], max_space: int) -> None:
             RuntimeWarning,
             stacklevel=3,
         )
-
-
-def _validate_mapper_args(
-    geometry: Sequence[tuple[str, Sequence[float]]],
-    basis: str,
-    multiplicity: int,
-    charge: int,
-    frozen_orbitals: Sequence[int] | None,
-    active_orbitals: Sequence[int] | None,
-) -> tuple[
-    tuple[tuple[str, tuple[float, float, float]], ...],
-    str,
-    int,
-    int,
-    int,
-    tuple[int, ...],
-    tuple[int, ...] | None,
-]:
-    """Validate the molecular settings and return immutable inputs with the total electron count."""
-    geometry_norm = _normalize_geometry(geometry)
-    if not isinstance(basis, str) or not basis.strip():
-        raise ValueError('basis must be a non-empty string.')
-    if not _is_strict_int(multiplicity) or int(multiplicity) < 1:
-        raise ValueError('multiplicity must be an integer >= 1.')
-    if not _is_strict_int(charge):
-        raise ValueError('charge must be an integer.')
-
-    multiplicity = int(multiplicity)
-    charge = int(charge)
-    n_electrons = _count_electrons(geometry_norm, charge)
-    unpaired = multiplicity - 1
-    if n_electrons < unpaired or (n_electrons - unpaired) % 2 != 0:
-        raise ValueError(
-            f'multiplicity={multiplicity} is incompatible with the {n_electrons} electron(s) given by '
-            f'geometry and charge={charge}: the electron count minus (multiplicity - 1) must be a '
-            'non-negative even integer.'
-        )
-
-    frozen = _normalize_orbital_indices(frozen_orbitals, 'frozen_orbitals')
-    active = None if active_orbitals is None else _normalize_orbital_indices(active_orbitals, 'active_orbitals')
-    if active is not None and set(frozen).intersection(active):
-        raise ValueError('frozen_orbitals and active_orbitals must be disjoint.')
-
-    n_active_electrons = n_electrons - 2 * len(frozen)
-    if n_active_electrons < 0:
-        raise ValueError(
-            f'frozen_orbitals freezes {2 * len(frozen)} electrons, more than the {n_electrons} of the molecule.'
-        )
-    if n_active_electrons < unpaired:
-        raise ValueError(
-            f'Active space has {n_active_electrons} electron(s) after freezing {len(frozen)} '
-            f'core orbital(s), which cannot accommodate {unpaired} unpaired electron(s) for '
-            f'multiplicity={multiplicity}.'
-        )
-    if active is not None:
-        _check_active_space(n_active_electrons, len(active), multiplicity)
-
-    return geometry_norm, basis.strip(), multiplicity, charge, n_electrons, frozen, active
 
 
 _INTEGRAL_NOISE_FACTOR = 1e3
