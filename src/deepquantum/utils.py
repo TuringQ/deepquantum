@@ -1,7 +1,8 @@
 """Utilities"""
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
@@ -53,3 +54,36 @@ def apply_complex_fix(fn: Any, tensors_dict: dict[str, torch.Tensor]) -> dict[st
     probe = fn(torch.empty(0, dtype=first_tensor.real.dtype, device=first_tensor.device))
     target_dtype = dq.dtype_map.get(probe.dtype, probe.dtype)
     return {name: tensor.to(probe.device, target_dtype) for name, tensor in tensors_dict.items()}
+
+
+def _wire_indices(indices: int | list[int], nwire: int) -> list[int]:
+    """Return distinct wire indices in the supplied order, allowing an empty list of controls."""
+    if isinstance(indices, int):
+        indices = [indices]
+    assert isinstance(indices, list) and all(isinstance(i, int) for i in indices), 'Invalid input type'
+    assert all(0 <= i < nwire for i in indices), 'Invalid input'
+    assert len(set(indices)) == len(indices), 'Invalid input'
+    return indices
+
+
+def _check_wire_range(minmax: list[int], nwire: int) -> None:
+    """Check the inclusive bounds of a contiguous range of wires."""
+    assert isinstance(minmax, list) and len(minmax) == 2
+    assert all(isinstance(i, int) for i in minmax)
+    assert 0 <= minmax[0] <= minmax[1] < nwire
+
+
+@contextmanager
+def _validation_values(tensor: torch.Tensor) -> Iterator[tuple[torch.Tensor, bool]]:
+    """Yield detached values with batch axes first and a flag indicating whether vmap is active."""
+    with torch._C._DisableFuncTorch():
+        functorch = torch._C._functorch
+        batch_dims = []
+        while functorch.is_functorch_wrapped_tensor(tensor):
+            if functorch.is_batchedtensor(tensor):
+                batch_dims.append(functorch.maybe_get_bdim(tensor))
+            tensor = functorch.get_unwrapped(tensor)
+        # Each vmap dimension is relative to the axes left by the outer maps.
+        for i, dim in enumerate(reversed(batch_dims)):
+            tensor = tensor.movedim(i + dim, i)
+        yield tensor.detach(), bool(batch_dims)

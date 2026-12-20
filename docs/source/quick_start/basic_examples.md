@@ -81,7 +81,9 @@ print(cir3.expectation())
 
 ##  Benchmark for gradient calculation
 
-For quantum simulators, operational efficiency is a crucial performance metric. In tasks like VQE and quantum machine learning, aside from the forward evolution of quantum circuits, gradient calculation is a pivotal factor affecting efficiency. Comparisons between DeepQuantum, Qiskit and VQNet are illustrated as follows.
+For quantum simulators, operational efficiency is a crucial performance metric.
+In tasks like VQE and quantum machine learning, aside from the forward evolution of quantum circuits, gradient calculation is a pivotal factor affecting efficiency.
+Comparisons between DeepQuantum, Qiskit and VQNet are illustrated as follows.
 
 ```python
 import deepquantum as dq
@@ -152,8 +154,10 @@ The results are shown below：
 
 ##  Large-Scale Simulation
 
-Simulating quantum circuits on classical computers demands exponentially growing computational resources as the number of qubits increases. DeepQuantum's underlying implementation of tensor network algorithms enables support for large-scale simulations.
-Users simply need to set mps=True in QubitCircuit and can adjust the precision of the tensor-network-based approximate quantum state using chi. A larger chi results in greater simulation accuracy but slower runtime.
+Simulating quantum circuits on classical computers demands exponentially growing computational resources as the number of qubits increases.
+DeepQuantum's underlying implementation of tensor network algorithms enables support for large-scale simulations.
+Users simply need to set mps=True in QubitCircuit and can adjust the precision of the tensor-network-based approximate quantum state using chi.
+A larger chi results in greater simulation accuracy but slower runtime.
 
 ```python
 batch = 2
@@ -172,7 +176,8 @@ print(cir.expectation())
 ##  Quantum Fourier Transform
 
 The quantum Fourier transform is a quantum analog of the discrete Fourier transform.
-DeepQuantum implements the quantum Fourier transform based on the Ansatz class (which validates the newly added arguments on top of QubitCircuit). Users can easily reproduce and develop various quantum algorithms based on the Ansatz class.
+DeepQuantum implements the quantum Fourier transform based on the Ansatz class (which validates the newly added arguments on top of QubitCircuit).
+Users can easily reproduce and develop various quantum algorithms based on the Ansatz class.
 The specific implementation is provided below.
 
 ```python
@@ -207,7 +212,8 @@ class QuantumFourierTransform(dq.Ansatz):
 
 ##  Quantum Phase Estimation
 
-The Quantum Phase Estimation algorithm is a key component in many quantum algorithms. Assuming a unitary operator U acting on its eigenvector $$\ket{u}$$ introduces a phase $$e^{2{\pi}i{\psi}}$$, where the role of the phase estimation algorithm is to estimate the phase $$\psi$$.
+The Quantum Phase Estimation algorithm is a key component in many quantum algorithms.
+Assuming a unitary operator U acting on its eigenvector $$\ket{u}$$ introduces a phase $$e^{2{\pi}i{\psi}}$$, where the role of the phase estimation algorithm is to estimate the phase $$\psi$$.
 Below is an example demonstrating the implemented Quantum Phase Estimation in DeepQuantum, specifically for the phase shift gate on a single qubit.
 
 ```python
@@ -223,8 +229,10 @@ print(phase_est == phase)
 
 ##  Shor's Algorithm
 
-Shor's Algorithm is one of the most prominent quantum algorithms, designed to solve the problem of factoring integers. Given an integer N, the goal is to find its prime factors.
-Here, we demonstrate Shor's Algorithm using DeepQuantum. In the minimum example of factorizing the integer 15, a specific controlled-Ua gate is utilized to simplify the circuit.
+Shor's Algorithm is one of the most prominent quantum algorithms, designed to solve the problem of factoring integers.
+Given an integer N, the goal is to find its prime factors.
+Here, we demonstrate Shor's Algorithm using DeepQuantum.
+In the minimum example of factorizing the integer 15, a specific controlled-Ua gate is utilized to simplify the circuit.
 
 ```python
 import math

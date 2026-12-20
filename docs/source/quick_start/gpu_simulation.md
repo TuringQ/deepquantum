@@ -6,8 +6,10 @@ The executor supports statevector simulation, measurement sampling, and adjoint 
 
 ## Installation
 
-Run the commands from a DeepQuantum source checkout. Choose the section for your GPU, then run the GHZ example below in that Conda environment.
-Both examples use Python 3.10. For CoreX, match the Python version to the PyTorch wheel from Iluvatar (`cp310` for Python 3.10 or `cp311` for Python 3.11).
+Run the commands from a DeepQuantum source checkout.
+Choose the section for your GPU, then run the GHZ example below in that Conda environment.
+Both examples use Python 3.10.
+For CoreX, match the Python version to the PyTorch wheel from Iluvatar (`cp310` for Python 3.10 or `cp311` for Python 3.11).
 
 ### NVIDIA cuQuantum
 
@@ -23,7 +25,8 @@ export CUDA_HOME=/usr/local/cuda-12.6  # Adjust to your CUDA Toolkit path.
 
 ### Iluvatar ixquantum
 
-Install the GPU driver and CoreX toolkit from Iluvatar (天数智芯). Obtain the CoreX PyTorch wheel and the ixquantum SDK files from Iluvatar as well.
+Install the GPU driver and CoreX toolkit from Iluvatar (天数智芯).
+Obtain the CoreX PyTorch wheel and the ixquantum SDK files from Iluvatar as well.
 
 - `custatevec.h` is the C API header used to compile the DeepQuantum GPU extension.
 - `libcustatevec.so.1.8.0` is the ixquantum shared library that DeepQuantum links to and calls at runtime.
@@ -51,7 +54,9 @@ The extension compiles on first use and is cached for subsequent runs.
 
 ## Build and run a circuit
 
-Choose the backend and device when creating the executor. The examples use `backend='cuquantum'` for NVIDIA. Set `backend='ixquantum'` for Iluvatar.
+Choose the backend and device when creating the executor.
+The examples use `backend='cuquantum'` for NVIDIA.
+Set `backend='ixquantum'` for Iluvatar.
 This example checks that the three-qubit GHZ state has amplitude $1/\sqrt{2}$ on each of `000` and `111` and zero on every other bit string.
 
 ```python
@@ -72,12 +77,15 @@ executor.close()
 ```
 
 The state is a `complex64` tensor, with qubit 0 as the most significant bit, matching `QubitCircuit`.
-Treat the returned state as read-only. The executor reuses its storage, so use `state.clone()` to keep or modify a copy.
-`executor.close()` releases the executor's GPU resources. To run the circuit again after closing it, create a new executor.
+Treat the returned state as read-only.
+The executor reuses its storage, so use `state.clone()` to keep or modify a copy.
+`executor.close()` releases the executor's GPU resources.
+To run the circuit again after closing it, create a new executor.
 
 ## Train a circuit
 
-Use `encode=True` for angles supplied by the input data. A rotation added without an angle or `encode=True` has a trainable parameter owned by the circuit.
+Use `encode=True` for angles supplied by the input data.
+A rotation added without an angle or `encode=True` has a trainable parameter owned by the circuit.
 
 ```python
 import torch
@@ -101,7 +109,10 @@ for x in samples:
 executor.close()
 ```
 
-Each forward reads the current input and circuit weights. `executor.expectation()` reads the resulting state. Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`. Finish all backward passes before the next forward.
+Each forward reads the current input and circuit weights.
+`executor.expectation()` reads the resulting state.
+Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`.
+Finish all backward passes before the next forward.
 If you differentiate the same output again with a retained graph, the executor replays the single-sample forward or reuses the saved batch states.
 
 Use `executor(data=samples[0])` to run one sample, or `executor(data=samples)` to run a batch with one sample per row.
@@ -117,12 +128,15 @@ Set `reupload=True` on the source circuit to cycle through each sample's feature
 ## Best practices
 
 Build and edit the circuit with `QubitCircuit`, then create a `dq.custatevec.CircuitExecutor`.
-In variational training, reuse the executor across optimization steps. Each step can supply new input data to gates marked `encode=True` and update trainable parameters such as rotation angles or phases.
+In variational training, reuse the executor across optimization steps.
+Each step can supply new input data to gates marked `encode=True` and update trainable parameters such as rotation angles or phases.
 Create a new executor if you change the gates, their wiring, the initial state, or the observables.
 Do the same if you replace a bound parameter tensor or change which parameters are trainable.
 
 Use the original circuit for composition, `inverse()`, `get_unitary()`, `pattern()`, and checkpoints.
 
-The executor supports pure-state unitary circuits with a fixed initial state, including controlled gates, encoded rotations and layers, and exact Pauli expectations. After a forward, `executor.measure(shots=100)` samples bit strings from the final state. Pass `with_prob=True` to include their probabilities.
+The executor supports pure-state unitary circuits with a fixed initial state, including controlled gates, encoded rotations and layers, and exact Pauli expectations.
+After a forward, `executor.measure(shots=100)` samples bit strings from the final state.
+Pass `with_prob=True` to include their probabilities.
 
 Density matrices, MPS, noise, mid-circuit measurement, conditional operations, and gradients through the returned statevector are outside the executor's scope.
