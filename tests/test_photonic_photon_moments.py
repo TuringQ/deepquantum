@@ -1335,28 +1335,29 @@ def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
             assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
 
 
+@pytest.mark.parametrize('backend', ['fock', 'bargmann'])
 @pytest.mark.parametrize(
     'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
 )
-def test_zero_weight_centered_conical_singularity_backward_and_jvp(diag_probs, expected_var_slope, expected_m4_slope):
+def test_zero_weight_centered_moment_gradients(backend, diag_probs, expected_var_slope, expected_m4_slope):
     base = torch.diag(torch.tensor(diag_probs, dtype=torch.complex128))
+    orders = [(0,), (1,), (2,), (4,)]
 
-    def eval_fock(t_val, *, powers=None, centered=True):
-        rho = (t_val * base).unsqueeze(0)
-        cir = dq.QumodeCircuit(1, 'vac', cutoff=2, basis=False, den_mat=True).double()
-        cir(state=rho)
-        out = cir.photon_number_moments(powers=powers, centered=centered, normalize=False)
-        return out[0] if isinstance(out, tuple) else out
+    def moments(weight, powers=None):
+        cir = dq.QumodeCircuit(1, 'vac', backend=backend, cutoff=2, basis=False, den_mat=True).double()
+        cir(state=weight.reshape(-1, 1, 1) * base)
+        if powers is None:
+            return cir.photon_number_moments(normalize=False)[0]
+        return cir.photon_number_moments(powers=powers, centered=True, normalize=False)
 
-    # Reverse-mode AD on zero-weight centered moments of order >= 2 must return NaN (never bogus 1.0),
-    # while order 0 (weight) and order 1 (identically zero) remain smoothly differentiable.
+    # At zero weight only the trace and first central moment have a unique gradient with respect to the state.
     t = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
-    var = eval_fock(t).sum()
+    var = moments(t).sum()
     assert var.item() == 0.0
     (g_var,) = torch.autograd.grad(var, t)
     assert torch.isnan(g_var)
 
-    p_cen = eval_fock(t, powers=[(0,), (1,), (2,), (4,)])
+    p_cen = moments(t, orders)
     assert torch.count_nonzero(p_cen) == 0
     (g0,) = torch.autograd.grad(p_cen[0, 0], t, retain_graph=True)
     (g1,) = torch.autograd.grad(p_cen[0, 1], t, retain_graph=True)
@@ -1366,26 +1367,22 @@ def test_zero_weight_centered_conical_singularity_backward_and_jvp(diag_probs, e
     torch.testing.assert_close(g1, torch.tensor(0.0, dtype=torch.double))
     assert torch.isnan(g2) and torch.isnan(g4)
 
-    # Forward-mode JVP yields the exact directional right derivative along rho_0.
-    t0 = torch.tensor(0.0, dtype=torch.double)
-    dt = torch.tensor(1.0, dtype=torch.double)
-    v_out, dv_out = torch.func.jvp(lambda x: eval_fock(x).sum(), (t0,), (dt,))
+    # Along rho(t) = t * base, the right derivative is the central moment of base.
+    t0, dt = t.detach(), torch.ones_like(t)
+    v_out, dv_out = torch.func.jvp(lambda x: moments(x).sum(), (t0,), (dt,))
     assert v_out.item() == 0.0
     torch.testing.assert_close(dv_out, torch.tensor(expected_var_slope, dtype=torch.double))
 
-    p_out, dp_out = torch.func.jvp(lambda x: eval_fock(x, powers=[(0,), (1,), (2,), (4,)]), (t0,), (dt,))
+    p_out, dp_out = torch.func.jvp(lambda x: moments(x, orders), (t0,), (dt,))
     assert torch.count_nonzero(p_out) == 0
     torch.testing.assert_close(
         dp_out[0],
         torch.tensor([1.0, 0.0, expected_var_slope, expected_m4_slope], dtype=torch.double),
     )
 
-    # Batched non-poisoning: differentiating only the positive-weight row keeps batch[0] grad = 0 (not NaN).
+    # The zero-weight row must not affect gradients of the other row.
     t_batch = torch.tensor([0.0, 0.4], dtype=torch.double, requires_grad=True)
-    rho_batch = t_batch[:, None, None] * base.unsqueeze(0)
-    cir_b = dq.QumodeCircuit(1, 'vac', cutoff=2, basis=False, den_mat=True).double()
-    cir_b(state=rho_batch)
-    cov_b, _ = cir_b.photon_number_moments(normalize=False)
+    cov_b = moments(t_batch)
     (g_valid_only,) = torch.autograd.grad(cov_b[1].sum(), t_batch, retain_graph=True)
     torch.testing.assert_close(
         g_valid_only, torch.tensor([0.0, expected_var_slope], dtype=torch.double), atol=1e-12, rtol=1e-11
