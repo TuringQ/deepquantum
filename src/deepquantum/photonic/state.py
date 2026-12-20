@@ -946,6 +946,7 @@ class BosonicState(nn.Module):
 
     def __init__(self, state: str | list = 'vac', nmode: int | None = None, cutoff: int | None = None) -> None:
         super().__init__()
+        self._normalized_source = state == 'vac'
         if state == 'vac':
             if nmode is None:
                 nmode = 1
@@ -1080,14 +1081,13 @@ class CatState(BosonicState):
     Args:
         r: Displacement magnitude :math:`|r|`. Default: ``None``
         theta: Displacement angle :math:`\theta`. Default: ``None``
-        p: Parity, where :math:`\theta=p\pi`. ``p=0`` corresponds to an even cat state, and ``p=1`` an odd cat state.
-            Default: 1
+        p: Parity setting the relative phase :math:`p\pi`. Use ``0`` for an even cat or ``1`` for an odd cat.
+            An odd cat requires a nonzero displacement. Default: 1
         cutoff: The Fock space truncation. Default: ``None``
     """
 
     def __init__(self, r: Any = None, theta: Any = None, p: int = 1, cutoff: int | None = None) -> None:
         nmode = 1
-        covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2)
         if r is None:
             r = torch.rand(1)[0]
         if theta is None:
@@ -1098,28 +1098,30 @@ class CatState(BosonicState):
             theta = torch.tensor(theta, dtype=torch.float)
         if not isinstance(p, torch.Tensor):
             p = torch.tensor(p, dtype=torch.long)
-        real_part = r * torch.cos(theta)
-        imag_part = r * torch.sin(theta)
-        means = (
-            torch.stack(
-                [
-                    torch.stack([real_part, imag_part]) + 0j,
-                    -torch.stack([real_part, imag_part]) + 0j,
-                    torch.stack([imag_part, -real_part]) * 1j,
-                    -torch.stack([imag_part, -real_part]) * 1j,
-                ]
-            )
-            * dqp.hbar**0.5
-            / dqp.kappa
-        )
-        temp = torch.exp(-2 * r**2)
-        w0 = 0.5 / (1 + temp * torch.cos(p * torch.pi)) + 0j
-        w1 = w0
-        w2 = torch.exp(-1j * torch.pi * p) * temp * w0
-        w3 = torch.exp(1j * torch.pi * p) * temp * w0
-        weights = torch.stack([w0, w1, w2, w3])
+        alpha = torch.stack([r * theta.cos(), r * theta.sin()])
+        covs = torch.eye(2, dtype=alpha.dtype, device=alpha.device) * (dqp.hbar / (4 * dqp.kappa**2))
+        cross = torch.stack([alpha[1], -alpha[0]]) * 1j
+        axis = alpha + 0j
+        means = torch.stack([axis, -axis, cross, -cross]) * (dqp.hbar**0.5 / dqp.kappa)
+
+        # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
+        exponent = -2 * alpha.square().sum(0)
+        overlap = exponent.exp()
+        # Integer parity has an exact real phase, including for floating-point tensors.
+        parity = p.round() if p.is_floating_point() else p
+        phase = 1 - 2 * (parity % 2)
+        if p.is_floating_point():
+            phase = phase * torch.exp(-1j * torch.pi * (p - parity))
+        norm = -exponent.expm1() + (1 + phase.real) * overlap
+        if norm == 0:
+            raise ValueError('An odd cat state requires a nonzero displacement.')
+        # Each diagonal term and its interference partner contribute 1/2 to the real trace.
+        interference = 0.5 * overlap * phase / norm + 0j
+        diagonal = 0.5 - interference.real + 0j
+        weights = torch.stack([diagonal, diagonal, interference, interference.conj()])
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
+        self._normalized_source = True
 
 
 # ruff: noqa: E741
@@ -1183,6 +1185,7 @@ class GKPState(BosonicState):
         covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2) * (1 - exp_eps) / (1 + exp_eps)
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
+        self._normalized_source = True
 
     def _update_weight(self, k: torch.Tensor, l: torch.Tensor, theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
         """Compute the updated coefficients c_{k, l}(theta, phi) for given k, l, theta, and phi.
@@ -1410,4 +1413,6 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     cov = xpxp_to_xxpp(vmap(combine_tensors)(covs))
     mean = xpxp_to_xxpp(vmap(combine_tensors)(means, ndim_ds=1))
     weight = vmap(multi_kron)(weights)
-    return BosonicState([cov, mean, weight], nmode, cutoff)
+    combined = BosonicState([cov, mean, weight], nmode, cutoff)
+    combined._normalized_source = all(state._normalized_source for state in states)
+    return combined

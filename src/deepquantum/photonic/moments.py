@@ -12,7 +12,6 @@ from operator import index as operator_index
 from typing import Any
 
 import torch
-from torch import vmap
 
 import deepquantum.photonic as dqp
 
@@ -55,10 +54,18 @@ def photon_number_mean_var_cv(
 
     With ``weight``, the second axis indexes the Gaussian components of each state.
     """
+    variance, _, first = gaussian_photon_second_moments(cov, mean)
+    first = first[..., 0]
+    variance = variance[..., 0, 0]
     if weight is None:
-        return _photon_number_mean_var_gaussian(cov, mean)
-    else:
-        return _photon_number_mean_var_bosonic(cov, mean, weight)
+        return first.reshape(-1), variance.reshape(-1)
+    exp = (weight * first).sum(-1)
+    var = (weight * variance).sum(-1) + ((weight * first.square()).sum(-1) - exp.square())
+    if exp.is_complex():
+        zeros = exp.real.new_zeros(1)
+        assert torch.allclose(exp.imag, zeros, atol=1e-6)
+        assert torch.allclose(var.imag, zeros, atol=1e-6)
+    return exp.real, var.real
 
 
 def photon_number_moments_fock(
@@ -252,11 +259,13 @@ def photon_number_moments_bosonic(
     normal_ordered: bool = False,
     centered: bool | None = None,
     normalize: bool = True,
+    prepared: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Compute photon-number moments of a weighted sum of Gaussian components.
 
     The component axis follows the optional batch axis. Central moments use the full
     state's mean. Signed or complex weights can cancel, especially at low total weight.
+    Set ``prepared`` only for normalized sources with a common covariance.
     """
     resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
     if cov.ndim == 3:
@@ -271,9 +280,20 @@ def photon_number_moments_bosonic(
     mean = mean.expand(batch, ncomb, -1, -1)
     weight = weight.expand(batch, ncomb)
     cov, mean = gaussian_marginal([cov, mean], wires)
-    total_weight = weight.sum(-1).real
+    # Differentiating a sum of large signed coefficients can swamp the displacement gradient.
+    total_weight = 1 + 0 * weight[:, 0].real if prepared else weight.sum(-1).real
     if powers is None:
         check_moment_weight(total_weight, normalize)
+        if prepared:
+            # Preparations of vacuum, cat and GKP modes share a single covariance.
+            if cov.device.type != 'mps':
+                mean = mean.cdouble()
+            second, g2, first = gaussian_photon_second_moments(cov[:, :1], mean, coeff=weight)
+            if normal_ordered:
+                second = g2
+            elif not resolved_centered:
+                second = g2 + first.diag_embed()
+            return second.to(cov.dtype), first.to(cov.dtype)
         return component_second_moments(
             *gaussian_photon_second_moments(cov, mean),
             weight,
@@ -300,9 +320,17 @@ def photon_number_moments_bosonic(
             normalize=normalize,
             out_dtype=out_dtype,
         )
-    mat_a, vec_b = gaussian_normal_ordered_kernel(cov, mean)
+    mat_a, vec_b = gaussian_normal_ordered_kernel(cov[:, :1] if prepared else cov, mean)
+    if prepared:
+        # The last column carries the reference displacement and the exact trace.
+        # The other columns carry displacement differences and component weights.
+        ref = reference_component(vec_b, weight)
+        vec_b = torch.cat([vec_b - ref, ref], 1)
+        weight = torch.cat([weight, total_weight[:, None].to(weight.dtype)], 1)
     if resolved_centered:
-        return component_centered_moments(mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype)
+        return component_centered_moments(
+            mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype, with_reference=prepared
+        )
     factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
     acc_real = torch.float64 if cov.device.type != 'mps' else out_dtype
     weight_e = (
@@ -311,12 +339,15 @@ def photon_number_moments_bosonic(
         else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
     )
     paired = [order + order for order in factorial_orders]
-    weighted = weighted_photon_wick(mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered).sum(1)
+    weighted = weighted_photon_wick(
+        mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered, with_reference=prepared
+    )
+    weighted = weighted[:, -1] if prepared else weighted.sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return combine_factorial_moments(
         fmap,
         powers,
-        weight_e.sum(-1).real,
+        total_weight if prepared else weight_e.sum(-1).real,
         normal_ordered=normal_ordered,
         centered=False,
         normalize=normalize,
@@ -610,39 +641,13 @@ def fock_state_weight(state: torch.Tensor, nmode: int, cutoff: int, den_mat: boo
 # Gaussian photon counts
 
 
-def _photon_number_mean_var_gaussian(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute the photon-number mean and variance of each single-mode Gaussian component."""
-    coef = dqp.kappa**2 / dqp.hbar
-    cov = cov.reshape(-1, 2, 2)
-    mean = mean.reshape(-1, 2, 1)
-    exp = coef * (vmap(torch.trace)(cov) + (mean.mT @ mean).squeeze()) - 1 / 2
-    var = coef**2 * (vmap(torch.trace)(cov @ cov) + 2 * (mean.mT @ cov.to(mean.dtype) @ mean).squeeze()) * 2 - 1 / 4
-    return exp, var
-
-
-def _photon_number_mean_var_bosonic(
-    cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Combine single-mode Gaussian means and variances with the Bosonic weights."""
-    shape_cov = cov.shape
-    shape_mean = mean.shape
-    cov = cov.reshape(*shape_cov[:2], 2, 2).reshape(-1, 2, 2)
-    mean = mean.reshape(*shape_mean[:2], 2, 1).reshape(-1, 2, 1)
-    exp_gaussian, var_gaussian = _photon_number_mean_var_gaussian(cov, mean)
-    exp_gaussian = exp_gaussian.reshape(shape_cov[:2])
-    var_gaussian = var_gaussian.reshape(shape_cov[:2])
-    exp = (weight * exp_gaussian).sum(-1)
-    var = (weight * var_gaussian).sum(-1) + (weight * exp_gaussian**2).sum(-1) - exp**2
-    zeros = cov.new_zeros(1)
-    assert torch.allclose(exp.imag, zeros, atol=1e-6)
-    assert torch.allclose(var.imag, zeros, atol=1e-6)
-    return exp.real, var.real
-
-
 def gaussian_photon_second_moments(
-    cov: torch.Tensor, mean: torch.Tensor
+    cov: torch.Tensor, mean: torch.Tensor, *, coeff: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return covariance, factorial second moments and means after subtracting the vacuum covariance."""
+    """Compute photon covariance, factorial second moments and means.
+
+    With coefficients, components must share a covariance and have unit total weight.
+    """
     nwire = cov.shape[-1] // 2
     scale = cov.new_full((), dqp.hbar / (4 * dqp.kappa**2))
     v = (cov / scale).to(mean.dtype)
@@ -652,19 +657,39 @@ def gaussian_photon_second_moments(
     dp = delta[..., nwire:, nwire:]
     dxp = delta[..., :nwire, nwire:]
     dpx = delta[..., nwire:, :nwire]
-    mux = mu[..., :nwire]
-    mup = mu[..., nwire:]
-    first = 0.25 * (dx.diagonal(dim1=-2, dim2=-1) + dp.diagonal(dim1=-2, dim2=-1) + mux.square() + mup.square())
-    frob_sq = dx.square() + dp.square() + dxp.square() + dpx.square()
-    disp = (
-        mux.unsqueeze(-1) * dx * mux.unsqueeze(-2)
-        + mux.unsqueeze(-1) * dxp * mup.unsqueeze(-2)
-        + mup.unsqueeze(-1) * dpx * mux.unsqueeze(-2)
-        + mup.unsqueeze(-1) * dp * mup.unsqueeze(-2)
-    )
-    excess_corr = 0.125 * frob_sq + 0.25 * disp
-    cov_n = excess_corr + first.diag_embed()
-    g2_num = excess_corr + first.unsqueeze(-1) * first.unsqueeze(-2)
+
+    def displacement(left: torch.Tensor, right: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return bilinear displacement terms of the mean and excess correlation."""
+        x, p = left.chunk(2, dim=-1)
+        y, q = right.chunk(2, dim=-1)
+        local = 0.25 * (x * y + p * q)
+        extra = 0.25 * (
+            x.unsqueeze(-1) * dx * y.unsqueeze(-2)
+            + x.unsqueeze(-1) * dxp * q.unsqueeze(-2)
+            + p.unsqueeze(-1) * dpx * y.unsqueeze(-2)
+            + p.unsqueeze(-1) * dp * q.unsqueeze(-2)
+        )
+        return local, extra
+
+    reference = mu if coeff is None else reference_component(mu.real, coeff)
+    first, excess = displacement(reference, reference)
+    first = first + 0.25 * (dx.diagonal(dim1=-2, dim2=-1) + dp.diagonal(dim1=-2, dim2=-1))
+    excess = excess + 0.125 * (dx.square() + dp.square() + dxp.square() + dpx.square())
+    if coeff is not None:
+        # Factor the difference of quadratic terms before adding the common background.
+        offset, corr = displacement(mu - reference, mu + reference)
+        shift = (coeff[..., None] * offset).sum(1).real
+        corr = (corr + corr.mT) * 0.5 + offset.unsqueeze(-1) * offset.unsqueeze(-2)
+        spread = (coeff[..., None, None] * corr).sum(1).real
+        first = first[:, 0].real
+        excess = excess[:, 0].real + spread
+        cross = first.unsqueeze(-1) * shift.unsqueeze(-2)
+        g2_num = excess + first.unsqueeze(-1) * first.unsqueeze(-2) + (cross + cross.mT)
+        excess = excess - shift.unsqueeze(-1) * shift.unsqueeze(-2)
+        first = first + shift
+    else:
+        g2_num = excess + first.unsqueeze(-1) * first.unsqueeze(-2)
+    cov_n = excess + first.diag_embed()
     return cov_n, g2_num, first
 
 
@@ -797,6 +822,23 @@ def single_gaussian_moments(
     return result
 
 
+def reference_component(values: torch.Tensor, coeff: torch.Tensor) -> torch.Tensor:
+    """Select the displacement of the component with the largest absolute weight in each batch."""
+    index = coeff.abs().argmax(1, keepdim=True)
+    return values.gather(1, index[..., None].expand(-1, 1, values.shape[-1]))
+
+
+def _component_product(terms: torch.Tensor, moments: torch.Tensor) -> torch.Tensor:
+    """Update weighted Gaussian components and their sum in the last column.
+
+    The last term is common to all components. The preceding terms are differences
+    from it. Multiply the common term by the already summed moment just once.
+    """
+    product = terms * moments
+    local = product[:, :-1] + terms[:, -1:] * moments[:, :-1]
+    return torch.cat([local, product.sum(1, keepdim=True)], 1)
+
+
 def component_centered_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -805,15 +847,17 @@ def component_centered_moments(
     *,
     normalize: bool,
     out_dtype: torch.dtype,
+    with_reference: bool = False,
 ) -> torch.Tensor:
-    """Translate every Gaussian term to the same center before summing its moments."""
+    """Compute moments about the full state's mean, keeping any reference column separate."""
     return _gaussian_cumulant_photon_moments(
-        mat_a.flatten(0, 1),
-        vec_b.flatten(0, 1),
+        mat_a if with_reference else mat_a.flatten(0, 1),
+        vec_b if with_reference else vec_b.flatten(0, 1),
         powers,
         centered=True,
         out_dtype=out_dtype,
         component_weight=coeff,
+        with_reference=with_reference,
         normalize=normalize,
     )
 
@@ -827,6 +871,7 @@ def _gaussian_cumulant_photon_moments(
     out_dtype: torch.dtype,
     weight: torch.Tensor | None = None,
     component_weight: torch.Tensor | None = None,
+    with_reference: bool = False,
     normalize: bool = True,
 ) -> torch.Tensor:
     r"""Compute Gaussian photon-number moments from factorial cumulants.
@@ -841,13 +886,18 @@ def _gaussian_cumulant_photon_moments(
 
     Cache the derivatives of :math:`(I-AX)^{-1}` in ``p_mat``. Centering shifts only the
     first cumulants. For a mixture, use the common mean and sum the weighted moments.
+    With ``with_reference``, compute cumulant differences against the last column
+    and carry the summed moment in that column throughout the recurrence.
     """
     nwire = vec_b.shape[-1] // 2
     batch = mat_a.shape[0]
     acc_real = torch.float64 if mat_a.device.type != 'mps' else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
     grouped = component_weight is not None
-    if grouped:
+    if with_reference:
+        base = component_weight.to(acc_complex)
+        coeff, total = base[:, :-1], base[:, -1].real
+    elif grouped:
         coeff = component_weight.to(acc_complex)
         anchor = coeff.abs().argmax(1, keepdim=True)
         total = coeff.sum(1).real
@@ -888,12 +938,18 @@ def _gaussian_cumulant_photon_moments(
         offset = min(16, max(map(sum, reduced_powers)))
         base = base * 4.0**offset
 
+    # For shared covariance, b^T Q b - r^T Q r = (b-r)^T Q (b+r) for symmetric Q.
+    left = b_act
+    if with_reference:
+        ref = b_act[:, -1:]
+        b_act = torch.cat([b_act[:, :-1] + 2 * ref, ref], 1)
+
     a_col_s = [a_act[..., :, i + nact] for i in range(nact)]
     a_col_t = [a_act[..., :, i] for i in range(nact)]
-    be_s = [b_act[..., i + nact] for i in range(nact)]
-    be_t = [b_act[..., i] for i in range(nact)]
+    be_s = [left[..., i + nact] for i in range(nact)]
+    be_t = [left[..., i] for i in range(nact)]
 
-    eye = torch.eye(2 * nact, dtype=acc_complex, device=a_act.device).expand(batch, -1, -1)
+    eye = torch.eye(2 * nact, dtype=acc_complex, device=a_act.device).expand_as(a_act)
     p_mat: dict[tuple[int, ...], torch.Tensor] = {zero: eye}
     fac_cum: dict[tuple[int, ...], torch.Tensor] = {}
     for r in ordered:
@@ -920,7 +976,10 @@ def _gaussian_cumulant_photon_moments(
         assert p_r is not None and disp_r is not None
         p_mat[r] = p_r
         tr_r = p_r.diagonal(dim1=-2, dim2=-1).sum(-1) / (2 * deg)
-        fac_cum[r] = tr_r + disp_r if grouped else (tr_r + disp_r).real
+        if with_reference:
+            fac_cum[r] = torch.cat([disp_r[:, :-1], tr_r + disp_r[:, -1:]], 1)
+        else:
+            fac_cum[r] = tr_r + disp_r if grouped else (tr_r + disp_r).real
 
     max_ord = max((max(row, default=0) for row in reduced_powers), default=0)
     stirling = stirling_second(max_ord)
@@ -930,7 +989,11 @@ def _gaussian_cumulant_photon_moments(
         if deg == 0:
             continue
         if centered and deg == 1:
-            if grouped:
+            if with_reference:
+                residual = fac_cum[r][:, :-1]
+                shift = (residual * coeff).sum(1, keepdim=True).real
+                cum[r] = torch.cat([residual, -shift.to(acc_complex)], 1)
+            elif grouped:
                 # Only the first cumulant changes under translation. Use one real reference
                 # so that equal component means cancel before multiplying by the weights.
                 local = fac_cum[r].reshape_as(coeff)
@@ -977,14 +1040,17 @@ def _gaussian_cumulant_photon_moments(
                 for a, b in zip(r_prime, q, strict=True):
                     if a:
                         coef *= math.comb(a, b)
-                term = _scale_by_int(cumulants[q_plus] * mom[rem], coef)
+                kappa = cumulants[q_plus]
+                term = _component_product(kappa, mom[rem]) if with_reference else kappa * mom[rem]
+                term = _scale_by_int(term, coef)
                 acc = term if acc is None else acc + term
                 if dcum is not None:
                     product = dcum[q_plus] * mom[rem] + cumulants[q_plus] * dmom[rem]
                     dterm = _scale_by_int(product, coef)
                     dmom[r] = dmom[r] + dterm if r in dmom else dterm
             mom[r] = a_act.real.new_zeros(batch) if acc is None else acc
-
+        if with_reference:
+            return torch.stack([mom[row][:, -1].real for row in reduced_powers], dim=-1)
         values = mom if dcum is None else dmom
         result = torch.stack([values[row] for row in reduced_powers], dim=-1)
         if grouped:
@@ -993,9 +1059,9 @@ def _gaussian_cumulant_photon_moments(
 
     result = evaluate(cum)
     if grouped:
-        if normalize:
+        if not with_reference and normalize:
             result = result / total[:, None]
-        elif bool(zero_mass.any()) and any(sum(r) >= 2 for r in reduced_powers):
+        elif not with_reference and bool(zero_mass.any()) and any(sum(r) >= 2 for r in reduced_powers):
             # At zero the incident direction determines the center. Re-evaluate with the
             # derivative of the weighted first moment divided by the derivative of the mass.
             def jvp_fn(dw: torch.Tensor, dbase: torch.Tensor, *dk: torch.Tensor) -> torch.Tensor:
@@ -1036,13 +1102,20 @@ def _gaussian_cumulant_photon_moments(
 
 
 def wick_moments(
-    cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int, ...]], *, weight: torch.Tensor | None = None
+    cov: torch.Tensor,
+    mean: torch.Tensor,
+    powers: list[tuple[int, ...]],
+    *,
+    weight: torch.Tensor | None = None,
+    with_reference: bool = False,
 ) -> torch.Tensor:
     """Evaluate raw Gaussian moments by Wick recursion.
 
     For ``mean`` of shape ``(..., K)`` and ``cov`` of shape ``(..., K, K)``, each row
     of ``powers`` has ``K`` exponents. The result has shape ``(..., len(powers))``.
     An optional ``weight`` sets the zeroth moment and scales all higher moments.
+    With ``with_reference``, the last column on the component axis of ``mean`` holds
+    the reference displacement and the same column of the result holds the weighted sum.
     """
 
     def lower(order: tuple[int, ...], wire: int) -> tuple[int, ...]:
@@ -1077,7 +1150,7 @@ def wick_moments(
         i, rest, pairs = dependencies[order]
         if i not in singles:
             singles[i] = mean[..., i]
-        value = singles[i] * moments[rest]
+        value = _component_product(singles[i], moments[rest]) if with_reference else singles[i] * moments[rest]
         for j, count, other in pairs:
             # Keep the original upper-triangular source even when removing the larger index first.
             key = (i, j) if i <= j else (j, i)
@@ -1095,6 +1168,7 @@ def weighted_photon_wick(
     weight: torch.Tensor | None,
     *,
     normal_ordered: bool = True,
+    with_reference: bool = False,
 ) -> torch.Tensor:
     """Compute weighted photon-number factorial moments by Wick recursion.
 
@@ -1119,17 +1193,21 @@ def weighted_photon_wick(
         if len(groups) > 1:
             columns = {}
             for group in groups.values():
-                values = weighted_photon_wick(mat_a, vec_b, group, weight, normal_ordered=normal_ordered)
+                values = weighted_photon_wick(
+                    mat_a, vec_b, group, weight, normal_ordered=normal_ordered, with_reference=with_reference
+                )
                 columns.update(zip(group, values.unbind(-1), strict=True))
             return torch.stack([columns[row] for row in paired], dim=-1)
     if weight is None and not joint:
         return wick_moments(mat_a, vec_b, paired)
     # A joint product can be finite even when the moment of one mode alone overflows.
     if mat_a.device.type != 'mps':
-        return wick_moments(mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight)
+        return wick_moments(
+            mat_a.to(torch.complex128), vec_b.to(torch.complex128), paired, weight=weight, with_reference=with_reference
+        )
     degree = max(map(sum, paired))
     if not degree:
-        return wick_moments(mat_a, vec_b, paired, weight=weight)
+        return wick_moments(mat_a, vec_b, paired, weight=weight, with_reference=with_reference)
 
     # A singleton costs one unit of degree, a covariance costs two. Estimate the growth
     # per variable, leaving 16 exponent bits of headroom in float32. Cap the seed boost at
@@ -1141,6 +1219,9 @@ def weighted_photon_wick(
         # Leave up to 112 bits for pair growth without changing the scale of coherent states.
         pair_bound = torch.maximum(pair_bound.clamp_max(1), pair_bound * 2.0 ** (-112.0 / degree))
     bound = vec_b.detach().abs() + pair_bound
+    if with_reference:
+        # All terms entering the same sum must have the same scale.
+        bound = bound.amax(1, keepdim=True)
     log_bound = bound.clamp_min(2.0**-60).log2()
     # For S_ii = 2**(-shift_i), W_r(S A S, S b) = 2**(-r @ shift) W_r(A, b).
     orders = torch.tensor(paired, device=log_bound.device, dtype=log_bound.dtype)
@@ -1162,6 +1243,8 @@ def weighted_photon_wick(
             # Protect the bright product's adjoints without overflowing the seed or
             # underflowing the dimmest product's correction.
             available = -weight.detach().abs().clamp(2.0**-120, 1.0).log2()
+            if with_reference:
+                available = available.amin(1, keepdim=True)
             room = (112.0 + row_shift.amin(-1)).clamp_min(0)
             boost = torch.minimum(row_shift.amax(-1).clamp_min(0), torch.minimum(available, room))
         else:
@@ -1170,7 +1253,9 @@ def weighted_photon_wick(
         weight = weight * torch.exp2(boost)
         row_shift = row_shift - boost.unsqueeze(-1)
     s = torch.exp2(-shift)
-    values = wick_moments(mat_a * s.unsqueeze(-1) * s.unsqueeze(-2), vec_b * s, paired, weight=weight)
+    values = wick_moments(
+        mat_a * s.unsqueeze(-1) * s.unsqueeze(-2), vec_b * s, paired, weight=weight, with_reference=with_reference
+    )
     return values * torch.exp2(row_shift)
 
 

@@ -172,6 +172,80 @@ def test_four_backend_parity_with_loss_and_units(units, monkeypatch):
         torch.testing.assert_close(cir.photon_number_moments(wires, powers=powers, centered=True), ref_p_cen, **tol)
 
 
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('amplitude', [0.001, 0.01, 0.1])
+def test_weak_odd_cat_photon_moments(device, amplitude):
+    """An odd cat has Poisson counts conditioned on odd parity."""
+    r = torch.tensor(amplitude, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir.cat(0, r, theta=0.37, p=1)
+    cir.s(0, r=0)
+    cir.to(device)
+    cir()
+
+    x = amplitude**2
+    mean = x / math.tanh(x)
+    var = x**2 + mean * (1 - mean)
+    dmean = 2 * var / amplitude
+    dvar = 4 * amplitude**3 + (1 - 2 * mean) * dmean
+    number, variance = cir.photon_number_mean_var()
+    cov, first = cir.photon_number_moments()
+    for value, expected, grad in [(number, mean, dmean), (variance, var, dvar), (first, mean, dmean), (cov, var, dvar)]:
+        assert value.item() == pytest.approx(expected, abs=1e-6)
+        actual = torch.autograd.grad(value, r, retain_graph=True)[0]
+        assert actual.item() == pytest.approx(grad, abs=4 * torch.finfo(r.dtype).eps / amplitude)
+
+    second, third = cir.photon_number_moments(powers=[(2,), (3,)], centered=True)[0]
+    assert second.item() == pytest.approx(var, abs=1e-6)
+    assert third.item() == pytest.approx(amplitude * dvar / 2, abs=2e-6)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_squeezed_weak_odd_cat(device):
+    # At pi/4 the order-r² correction to the squeezed single-photon count moments vanishes.
+    cat = dq.CatState(0.0005, math.pi / 4, p=1)
+    cir = dq.QumodeCircuit(1, cat, backend='bosonic')
+    cir.s(0, 0.4, 0.0)
+    cir.to(device)
+    cir()
+
+    # The number of added photon pairs for a squeezed single photon is negative binomial.
+    n = math.sinh(0.4) ** 2
+    mean = 1 + 3 * n
+    var = 6 * n * (1 + n)
+    central = 2 * (1 + 2 * n) * var
+    raw = central + 3 * mean * var + mean**3
+    factorial = raw - 3 * (var + mean**2) + 2 * mean
+    number, variance = cir.photon_number_mean_var()
+    assert number.item() == pytest.approx(mean, rel=3e-6)
+    assert variance.item() == pytest.approx(var, rel=3e-6)
+    for options, expected in [({}, raw), ({'normal_ordered': True}, factorial), ({'centered': True}, central)]:
+        result = cir.photon_number_moments(powers=[(3,)], **options)
+        assert result.item() == pytest.approx(expected, rel=5e-6)
+
+
+def test_bosonic_weight_gradient_after_cat_input_override():
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir.cat(0, 0.01, theta=0.0)
+    cir()
+    # Replace the cat with a mixture of vacuum and a coherent state of mean one.
+    weight = torch.tensor([0.25, 0.75], requires_grad=True)
+    mean = torch.tensor([[0.0, 0.0], [2.0, 0.0]])
+    cir(state=[torch.eye(2), mean, weight])
+    cov, first = cir.photon_number_moments()
+    assert first.item() == pytest.approx(0.75)
+    assert cov.item() == pytest.approx(0.9375)
+    torch.testing.assert_close(torch.autograd.grad(first, weight)[0], torch.tensor([-0.75, 0.25]))
+
+
+def test_cat_zero_amplitude():
+    with pytest.raises(ValueError, match='nonzero displacement'):
+        dq.CatState(0.0, 0.0, p=1)
+    even = dq.CatState(0.0, 0.0, p=0)
+    assert even.weight.sum().item() == 1
+    assert torch.count_nonzero(even.mean) == 0
+
+
 def test_bosonic_cat_state_interfered_matches_fock():
     # Bosonic CatState has complex-mean off-diagonal Gaussian components: strong test of holomorphic formulas.
     cat = dq.CatState(r=0.8, theta=0.2, p=0, cutoff=16).double()

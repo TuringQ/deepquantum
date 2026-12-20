@@ -339,6 +339,7 @@ class QumodeCircuit(Operation):
         self._state_detector = None
         self._state_units = None
         self._state_gaussian_ket = False
+        self._prepared_bosonic_weight = None
         self._pnr_input_cov = None
         self._count_input_displaced = None
         self.state_measured = None
@@ -757,6 +758,9 @@ class QumodeCircuit(Operation):
             # PNR needs the preparation before gate roundoff or later edits to the caller's covariance.
             self._pnr_input_cov = cov.clone()
         weight = state.weight if self.backend == 'bosonic' else None
+        # Gaussian evolution preserves the trace and common covariance of built-in sources.
+        if weight is not None and state._normalized_source and weight.shape[-1] > 1 and cov.shape[1] == 1:
+            self._prepared_bosonic_weight = weight
         if self._with_delay:
             cov, mean = self._unroll_init_state([cov, mean])
         if data is None or data.ndim == 1:
@@ -2967,7 +2971,11 @@ class QumodeCircuit(Operation):
                     covs = covs.expand(-1, ncomb, -1, -1)
                 if means.shape[1] == 1:
                     means = means.expand(-1, ncomb, -1, -1)
-            exp, var = photon_number_mean_var_cv(covs, means, weights)
+            if self.backend == 'bosonic' and weight is self._prepared_bosonic_weight:
+                # Each selected wire is now a one-mode state in the batch.
+                var, exp = photon_number_moments_bosonic(covs, means, weights, [0], prepared=True)
+            else:
+                exp, var = photon_number_mean_var_cv(covs, means, weights)
             exp = exp.reshape(batch, nwire)
             var = var.reshape(batch, nwire)
         return exp, var
@@ -3112,6 +3120,7 @@ class QumodeCircuit(Operation):
                 state[1],
                 state[2],
                 selected,
+                prepared=state[2] is self._prepared_bosonic_weight,
                 powers=terms,
                 normal_ordered=normal_ordered,
                 centered=resolved_centered,
