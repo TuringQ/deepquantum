@@ -8,7 +8,7 @@ import torch
 
 import deepquantum.photonic as dqp
 from deepquantum.photonic.bargmann import fock_to_bargmann
-from deepquantum.photonic.qec import GKPProduct, GKPResource, gkp_bell, gkp_quality
+from deepquantum.photonic.qec import GKPProduct, GKPResource, QECBargmannState, QECBosonicState, gkp_bell, gkp_quality
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 
@@ -126,7 +126,7 @@ def test_restore_padded_fock_checkpoint(device, assign, density):
     data = torch.outer(x, x.conj()) if density else x
     old = fock_to_bargmann(data[None], data.ndim)
     saved = _snapshot(GKPResource(dqp.BargmannState(old, nmode=1, den_mat=density, cutoff=3)))
-    target = GKPResource(dqp.BargmannState(data, nmode=1, den_mat=density, cutoff=3))
+    target = GKPResource(QECBargmannState(data, nmode=1, den_mat=density, cutoff=3))
     assert target.state.coeff_c.shape[-1] == 2
     target.load_state_dict(saved, assign=assign)
     torch.testing.assert_close(target.state.to_fock(8), data[None])
@@ -193,7 +193,7 @@ def test_bosonic_checkpoint_preserves_interference_or_rejects_before_copy(device
     mean = torch.zeros_like(state.mean.real if field == 'mean' else state.mean)
     weights = state.weight.real if field == 'weight' else state.weight
     weight = torch.full_like(weights, 1 / weights.shape[1])
-    receiver = GKPResource(dqp.BosonicState([cov.expand_as(state.cov).clone(), mean, weight]), backend='bosonic')
+    receiver = GKPResource(QECBosonicState([cov.expand_as(state.cov).clone(), mean, weight]), backend='bosonic')
     with pytest.raises(ValueError, match=rf'{field}.*imaginary'):
         receiver.state.load_state_dict(_snapshot(state))
     assert mean.count_nonzero() == 0
@@ -251,7 +251,7 @@ def test_bosonic_weight_underflow_keeps_higher_harmonics_and_other_factors(devic
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('circuit', [False, True])
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
-def test_native_gkp_checkpoint_preflights_precision(device, circuit, backend):
+def test_qec_state_checkpoint_preflights_precision(device, circuit, backend):
     def owner(state):
         return dqp.QumodeCircuit(1, state) if circuit else state
 
@@ -260,11 +260,11 @@ def test_native_gkp_checkpoint_preflights_precision(device, circuit, backend):
         state = GKPResource(ket.state, backend='bosonic').state
         mean = torch.zeros_like(state.mean, dtype=torch.cfloat)
         weights = torch.full_like(state.weight, 1 / state.weight.shape[1], dtype=torch.cfloat)
-        receiver = dqp.BosonicState([state.cov.float().clone(), mean, weights])
+        receiver = QECBosonicState([state.cov.float().clone(), mean, weights])
     else:
         state = GKPResource('+i', squeezing_db=15).to(device).state
         a = torch.zeros_like(state.mat_a, dtype=torch.cfloat)
-        receiver = dqp.BargmannState(dqp.BargmannPolyExp(a, a[..., 0].clone(), a[..., 0, 0] + 1 / a.shape[1]))
+        receiver = QECBargmannState(dqp.BargmannPolyExp(a, a[..., 0].clone(), a[..., 0, 0] + 1 / a.shape[1]))
     k = [0.0, 6 * math.sqrt(math.pi)]
     expected = GKPProduct(state).characteristic(k)
     if backend == 'bosonic':

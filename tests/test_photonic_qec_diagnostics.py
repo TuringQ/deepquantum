@@ -8,7 +8,14 @@ from scipy.special import eval_genlaguerre, eval_laguerre
 
 import deepquantum.photonic as dqp
 from deepquantum.photonic import bargmann
-from deepquantum.photonic.qec import GKPProduct, GKPResource, _diagnostics, gkp_quality
+from deepquantum.photonic.qec import (
+    GKPProduct,
+    GKPResource,
+    QECBargmannState,
+    _diagnostics,
+    circuit_output,
+    gkp_quality,
+)
 from deepquantum.photonic.qec._diagnostics import _fixed_displacements, bosonic_moments, fock_moments
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
@@ -33,7 +40,7 @@ def test_complete_loss_readout_gradients(device, backend):
     power = torch.tensor([[0.0], [0.52]], device=device, dtype=torch.double, requires_grad=True)
     out = circuit.to(device=device, dtype=torch.double)(power)
     if backend == 'bosonic':
-        out = dqp.BosonicState(list(out))
+        out = circuit_output(circuit)
     product = GKPProduct(out)
     data = gkp_quality(state=out)
 
@@ -82,10 +89,11 @@ def test_loss_slope_survives_conversion_and_composition(backend, angle):
     (circuit.loss if angle else circuit.loss_t)(0, inputs=0.5, encode=True)
     out = circuit.double()(control)
     if backend == 'bosonic':
-        # Reassemble stored buffers, then pass through an identity circuit.
-        stage = dqp.QumodeCircuit(1, dqp.BosonicState(circuit.state))
+        # Hand off the loss fields through the QEC interface before a second circuit.
+        stage = dqp.QumodeCircuit(1, circuit_output(circuit))
         stage.ps(0, 0.0)
-        state = dqp.BosonicState(stage.double()())
+        stage.double()()
+        state = circuit_output(stage)
         # The loss field belongs to the second factor of the joint kernel.
         product = GKPProduct(dqp.BargmannState('vac').double(), state)
         chi = GKPProduct(product.to_bargmann()).characteristic([0.0, k, 0.0, 0.0])
@@ -431,7 +439,7 @@ def test_fock_diagnostics_transform_does_not_cache_wrapped_operators():
 def test_fock_number_readout_uses_actual_support_without_projector(device, dtype, monkeypatch):
     data = torch.zeros(2, 97, dtype=dtype, device=device)
     data[0, 95], data[0, 96], data[1, 96] = 3, 4j, 2
-    state = dqp.BargmannState(data, nmode=1, cutoff=5)
+    state = QECBargmannState(data, nmode=1, cutoff=5)
     expected = data.real.new_tensor([[95.64], [96]])
     variance = data.real.new_tensor([[0.2304], [0]])
 
@@ -453,7 +461,7 @@ def test_fock_number_readout_uses_actual_support_without_projector(device, dtype
         limited.to_dm()
     zero = torch.zeros(2, dtype=dtype, device=device, requires_grad=True)
     with pytest.raises(ValueError, match='positive'):
-        dqp.BargmannState(zero, nmode=1).photon_number_mean_var()
+        QECBargmannState(zero, nmode=1).photon_number_mean_var()
 
 
 def test_fock_number_gradients_at_zero_amplitude_and_zero_displacement():

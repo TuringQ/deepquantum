@@ -59,11 +59,14 @@ def prepare_grid(
     if not 0 < amp_cutoff < 1:
         raise ValueError('amp_cutoff must be strictly between zero and one')
     if backend == 'auto':
-        # Native Gaussian propagation is cheap for a sequence of Gaussian gates and losses.
-        # Keep the compact ket for optical amplitudes and direct structured readout.
-        paths = ['bosonic', 'bargmann'] if task == 'gaussian' else ['bargmann', 'bosonic']
+        # Gaussian propagation and batched displacements operate directly on a
+        # Wigner sum. Keep the compact ket for amplitudes or a tight memory limit.
         if task == 'fock':
             paths = ['bargmann']
+        elif task in ('gaussian', 'characteristic'):
+            paths = ['bosonic', 'bargmann']
+        else:
+            paths = ['bargmann', 'bosonic']
     else:
         paths = [backend]
     reference = None

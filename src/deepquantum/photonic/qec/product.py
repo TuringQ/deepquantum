@@ -10,19 +10,19 @@ import deepquantum.photonic as dqp
 
 from ..gradient import _loss_readout
 from ..moments import moment_wires, project_quadrature_moments
-from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
+from ..state import BargmannState, BosonicState
 from ._bell_moments import bell_characteristic
 from ._checkpoint import check_buffers, isolate_buffer_views, prepare_buffers, same_record
 from ._diagnostics import (
+    _BOSONIC_BLOCK_BYTES,
     _xxpp_frequencies,
-    bargmann_norm,
-    bargmann_number,
     bosonic_characteristic,
     bosonic_moments,
     displaced_trace,
     fock_characteristic,
 )
 from ._grid import grid_characteristic
+from ._state import QECBargmannState, _memory_bytes, _min_memory, as_qec
 from .bridge import _check_units, bosonic_to_bargmann
 from .factorized import FactorizedBell
 from .resource import GKPResource, _SQUARE
@@ -46,31 +46,59 @@ def _local_pair(state, quadratures: bool):
     if quadratures:
         return state.quadrature_moments()
     if state.nmode == 1:
-        mean, var = bargmann_number(state)
+        mean, var = state.photon_number_mean_var()
         return var.diag_embed(), mean
     return state.photon_number_moments()
 
 
-def _characteristic(state, k):
-    """Evaluate one normalized local factor of a joint displacement."""
-    if isinstance(state, BosonicState):
-        _check_units(state)
-        k = k * (math.sqrt(2 / dqp.hbar) * dqp.kappa)
+def _bosonic_characteristic(state: BosonicState, k: torch.Tensor, budget: int | None) -> torch.Tensor:
+    """Read independent copies of one Gaussian sum in bounded frequency blocks."""
+    _check_units(state)
+    k = k * (math.sqrt(2 / dqp.hbar) * dqp.kappa)
+    # The trace is real. An imaginary residual could introduce a spurious
+    # odd field derivative at complete loss.
+    trace = state.weight.sum(-1, dtype=torch.cdouble if k.ndim == 2 else None).real
+    if k.ndim == 1:
         center = state.mean.squeeze(-1) @ k.to(state.mean.dtype)
         var = ((state.cov @ k.to(state.cov.dtype)) * k).sum(-1)
-        # The trace is real. A residual imaginary part can reintroduce an
-        # odd field derivative into the real characteristic at full loss.
-        return bosonic_characteristic(state.weight, center, var) / state.weight.sum(-1).real
+        return bosonic_characteristic(state.weight, center, var) / trace
+
+    batch, terms = torch.broadcast_shapes(state.cov.shape[:2], state.mean.shape[:2], state.weight.shape)
+    limit = min(budget or _BOSONIC_BLOCK_BYTES, _BOSONIC_BLOCK_BYTES)
+    block = max(1, limit // (12 * torch.cdouble.itemsize * batch * terms))
+    result = 1
+    for chunk in k.split(block):
+        vectors = chunk.T.contiguous()
+        center = state.mean.squeeze(-1) @ vectors.to(state.mean.dtype)
+        var = ((state.cov @ vectors.to(state.cov.dtype)) * vectors).sum(-2)
+        values = bosonic_characteristic(state.weight[..., None], center, var)
+        result = result * (values / trace[:, None]).prod(-1, dtype=torch.cdouble)
+    return result
+
+
+def _characteristic(state, k, budget):
+    """Evaluate local displacements, combining repeated references by identity."""
+    if isinstance(state, FactorizedBell):
+        values = state.characteristic(k)
+        return values if values.ndim == 0 else values.prod()
+    budget = _min_memory(budget, getattr(state, '_max_memory', None))
+    if isinstance(state, BosonicState):
+        return _bosonic_characteristic(state, k, budget)
+    if state._is_gkp_grid():
+        # A one-ulp normalization error per copy can make |chi(0)| exceed one.
+        if k.ndim > 1 and state.mat_a.dtype == torch.cfloat:
+            state = state._reindexed(state.polyexp.to(dtype=torch.cdouble))
+        return grid_characteristic(state, k.to(state.vec_b.real.dtype), budget)
     if state.polyexp.naux:
         direct = fock_characteristic(state, k)
         if direct is not None:
             return direct
-    k = k.to(state.vec_b.real.dtype)
     if state._has_bell_source():
-        return bell_characteristic(state, k)
-
-    dm = state.to_dm()
-    return displaced_trace(dm, k, normalize=True)
+        if k.ndim == 1:
+            return bell_characteristic(state, k)
+        return torch.stack([bell_characteristic(state, v) for v in k]).prod(0)
+    values = displaced_trace(state, k, normalize=True)
+    return values if k.ndim == 1 else values.prod(-1, dtype=torch.cdouble)
 
 
 class GKPProduct(nn.Module):
@@ -130,6 +158,8 @@ class GKPProduct(nn.Module):
             if isinstance(factor, GKPResource):
                 factor._check_probability_cast(fn)
             state = factor.state if isinstance(factor, GKPResource) else factor
+            if not isinstance(state, FactorizedBell):
+                state = as_qec(state)
             if isinstance(state, (FactorizedBell, BosonicState)):
                 state._check_cast(fn)
             elif isinstance(state, BargmannState) and state._gkp_finite:
@@ -138,7 +168,15 @@ class GKPProduct(nn.Module):
         return super()._apply(fn)
 
     def _states(self, *, readout: bool = False):
-        states = [f.for_circuit() if isinstance(f, GKPResource) else f for f in self.factors]
+        # Use a view per native object for this call only. Never attach QEC
+        # methods to a caller's state, or reuse a view across a buffer update.
+        views = {}
+        states = []
+        for factor in self.factors:
+            state = factor.for_circuit() if isinstance(factor, GKPResource) else factor
+            if state not in views:
+                views[state] = as_qec(state) if isinstance(state, BargmannState) else state
+            states.append(views[state])
         if readout and any(next(s.buffers()).real.dtype == torch.double for s in states):
             # Match the precision of the joint kernel before computing local variances.
             promoted = {}
@@ -154,6 +192,7 @@ class GKPProduct(nn.Module):
         native = {}
         for i, state in enumerate(self.factors):
             if isinstance(state, BargmannState):
+                state = as_qec(state)
                 native[i] = dict(
                     den_mat=state.den_mat,
                     cutoff=state.cutoff,
@@ -171,7 +210,7 @@ class GKPProduct(nn.Module):
         for i, options in record.get('native', {}).items():
             state = self.factors[i]
             state.cutoff = options['cutoff']
-            state._max_memory = _min_memory(state._max_memory, options['max_memory'])
+            state._max_memory = _min_memory(getattr(state, '_max_memory', None), options['max_memory'])
             state._gkp_finite = options['finite']
             state._gkp_grid = options['grid']
             state._gkp_bell = options['bell']
@@ -215,7 +254,9 @@ class GKPProduct(nn.Module):
                 record = native[i] if native is not None else {}
                 if record.get('den_mat', state.den_mat) != state.den_mat:
                     raise ValueError('GKP checkpoint ket/density mismatch')
-                check_buffers(state, state_dict, path, assign, record.get('finite', state._gkp_finite))
+                check_buffers(
+                    state, state_dict, path, assign, record.get('finite', getattr(state, '_gkp_finite', False))
+                )
                 frequencies = record.get('frequencies') or _SQUARE
             else:
                 factor._check_checkpoint(state_dict, path, assign)
@@ -249,8 +290,6 @@ class GKPProduct(nn.Module):
             if state not in local:
                 if isinstance(state, BosonicState):
                     local[state] = state.weight.sum(-1).real
-                elif isinstance(state, BargmannState):
-                    local[state] = bargmann_norm(state)
                 else:
                     local[state] = state.norm()
             mass = mass * local[state]
@@ -261,8 +300,8 @@ class GKPProduct(nn.Module):
         r"""Evaluate one joint exp(i k^T r) expectation per batch in canonical xxpp order.
 
         The real frequency vector has length twice the total mode count.
-        Repeated references to a factorized Bell source or a prepared Bargmann
-        grid share a batched evaluation with independent frequencies. An
+        Repeated references to a factorized Bell source, a Gaussian sum, a
+        Fock lift or a prepared grid can share a batched evaluation. An
         unstructured factor may require its own density kernel.
         """
         states = self._states(readout=True)
@@ -277,28 +316,11 @@ class GKPProduct(nn.Module):
         for state in states:
             stop = start + state.nmode
             local = xp[:, start:stop]
-            if (
-                state in shared
-                or isinstance(state, FactorizedBell)
-                or (isinstance(state, BargmannState) and state._is_gkp_grid())
-            ):
-                shared.setdefault(state, []).append(local)
-            else:
-                result = result * _characteristic(state, local.flatten())
+            shared.setdefault(state, []).append(local)
             start = stop
-        # Evaluate each shared source once, keeping distinct frequencies and their derivatives.
         for state, vectors in shared.items():
-            # Stack views only once, avoiding a separate allocation per copy.
             probes = vectors[0].flatten() if len(vectors) == 1 else torch.stack(vectors).flatten(1)
-            if isinstance(state, FactorizedBell):
-                values = state.characteristic(probes)
-                result = result * (values if values.ndim == 0 else values.prod())
-            else:
-                # A one-ulp normalization error per copy can make |chi(0)| exceed one.
-                if len(vectors) > 1 and state.mat_a.dtype == torch.cfloat:
-                    state = state._reindexed(state.polyexp.to(dtype=torch.cdouble))
-                budget = _min_memory(self.max_memory, state._max_memory)
-                result = result * grid_characteristic(state, probes.to(state.vec_b.real.dtype), budget)
+            result = result * _characteristic(state, probes, self.max_memory)
         # A normalized expectation of a unitary has magnitude at most one.
         # Mixed products can include factors evaluated in single precision.
         if not (result.abs() <= 1 + 100 * torch.finfo(torch.float32).eps).all():
@@ -318,11 +340,7 @@ class GKPProduct(nn.Module):
             if not selected.isdisjoint(modes):
                 if state not in local:
                     if diagonal and not isinstance(state, BosonicState):
-                        mean, var = (
-                            bargmann_number(state)
-                            if isinstance(state, BargmannState)
-                            else state.photon_number_mean_var()
-                        )
+                        mean, var = state.photon_number_mean_var()
                         local[state] = (var, mean)
                     else:
                         cov, mean = _local_pair(state, quadratures)
@@ -421,7 +439,7 @@ class GKPProduct(nn.Module):
         # Preflight all factors before intermediate products. A pair of pure kets
         # is already checked by tensor_product before its only allocation.
         if len(native) > 2 or (den_mat and len(native) > 1):
-            BargmannState._check_comb_product(native, den_mat=den_mat)
+            QECBargmannState._check_comb_product(native, den_mat=den_mat)
         if den_mat:
             native = [state.to_dm(max_memory=budget) for state in native]
         joint = native[0]

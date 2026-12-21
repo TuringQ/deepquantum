@@ -7,10 +7,11 @@ import torch
 
 import deepquantum.photonic as dqp
 
-from ..bargmann import BargmannPolyExp, _check_work, _gaussian_contract_terms
-from ..gradient import _can_specialize
+from ..bargmann import BargmannPolyExp, _check_work
 from ..moments import check_moment_weight, photon_number_mean_var_cv
 from ..state import BargmannState, BosonicState
+from ._kernel import _can_specialize, _gaussian_contract_terms, _weighted_exp, scaled_contract
+from ._state import QECBargmannState, _native_readout, as_qec
 
 _BOSONIC_BLOCK_BYTES = 64 << 20
 
@@ -136,7 +137,15 @@ def _pair_traces(
     return (block * dm.coeff_c).sum((-3, -2, -1)).to(dm.coeff_c.dtype)
 
 
-def displaced_trace(dm: BargmannState, k: torch.Tensor, *, normalize: bool = False) -> torch.Tensor:
+def precision_state(state: BargmannState) -> QECBargmannState:
+    """Widen the kernel before an outer product, without converting the source module in place."""
+    state = as_qec(state)
+    if state.mat_a.dtype == torch.cdouble:
+        return state
+    return state._reindexed(state.polyexp.to(dtype=torch.cdouble))
+
+
+def displaced_trace(state: BargmannState, k: torch.Tensor, *, normalize: bool = False) -> torch.Tensor:
     r"""Compute Tr[rho D(alpha)] by shifting the linear term of the trace integral.
 
     With alpha = (-p + i q) / sqrt(2), the antinormal form of D is
@@ -144,18 +153,19 @@ def displaced_trace(dm: BargmannState, k: torch.Tensor, *, normalize: bool = Fal
     exponent with the integral before exponentiating. No gate kernel or
     separately vanishing displacement coefficient is needed.
     """
+    dtype, real_dtype = state.mat_a.dtype, state.mat_a.real.dtype
+    state = precision_state(state)
+    dm = state.to_dm()
     naux = dm.polyexp.naux
-    probes = k.reshape(-1, 2 * dm.nmode)
+    probes = k.reshape(-1, 2 * dm.nmode).double()
     # Enforce chi(-k) = conj(chi(k)) before reducing field gradients. Roundoff
     # in a vanishing linear term can mimic a singular slope at complete loss.
     symmetrize = torch.is_grad_enabled() and (dm.vec_b.requires_grad or dm.mat_a.requires_grad)
     if symmetrize:
         probes = torch.cat((probes, -probes))
-    if naux == 2:
-        probes = probes.double()
-        if normalize:
-            # The zero-frequency trace must use the same precision as the numerator.
-            probes = torch.nn.functional.pad(probes, (0, 0, 0, 1))
+    if normalize:
+        # The zero-frequency trace must use the same precision as the numerator.
+        probes = torch.nn.functional.pad(probes, (0, 0, 0, 1))
     q, p = probes.chunk(2, -1)
     alpha = torch.complex(-p, q) / math.sqrt(2)
     delta = torch.cat((alpha, -alpha.conj()), -1)
@@ -165,20 +175,24 @@ def displaced_trace(dm: BargmannState, k: torch.Tensor, *, normalize: bool = Fal
     log_scale = probes.square().sum(-1) / 4
     if naux == 2:
         values = _pair_traces(dm, delta, log_scale, pairs)
-        if normalize:
-            values = values[:-1] / dm._real_norm(values[-1])
     else:
+        ket_coeff = state.coeff_c if not state.den_mat and not naux else None
         traces = []
         for shift, exponent in zip(delta, log_scale, strict=True):
             kernel = BargmannPolyExp._from_tensors(dm.mat_a, dm.vec_b + shift, dm.coeff_c)
-            traces.append(kernel.contract(pairs, log_scale=exponent).evaluate())
+            integral = scaled_contract(kernel, pairs, exponent, ket_coeff)
+            traces.append(_native_readout(integral.evaluate) if naux else integral.coeff_c.sum(1))
         values = torch.stack(traces)
-        if normalize:
-            values = values / dm.norm()
+    if normalize:
+        mass = dm._real_norm(values[-1], input_dtype=real_dtype)
+        check_moment_weight(mass, normalize=True)
+        values = values[:-1] / mass
     if symmetrize:
         forward, reverse = values.chunk(2)
         values = (forward + reverse.conj()) / 2
-    return values[0] if k.ndim == 1 else values.mT
+    values = values[0] if k.ndim == 1 else values.mT
+    # Products accumulate in complex128, including many independent copies.
+    return values if normalize else values.to(dtype)
 
 
 def bosonic_characteristic(weight: torch.Tensor, phase: torch.Tensor, variance: torch.Tensor) -> torch.Tensor:
@@ -272,6 +286,12 @@ def _fixed_displacements(
 def _fock_trace(coeff: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
     """Contract a batch of kets or densities with one or more displacement operators."""
     size = coeff.shape[-1]
+    # Bound each cached block by the original two 256-level stabilizer matrices.
+    # A long shared register should not keep a full set of operators on the GPU.
+    if size <= 256:
+        block = 2 * 256**2 // size**2
+        if len(vectors) > block:
+            return torch.cat([_fock_trace(coeff, chunk) for chunk in vectors.split(block)], -1)
     if _split_probes((size, size), len(vectors)):
         return torch.cat([_fock_trace(coeff, v[None]) for v in vectors], -1)
     # Do not cache tensors constructed inside torch.func or call tolist on their wrappers.
@@ -292,7 +312,7 @@ def _fock_population(coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         prob = coeff.real.square() + coeff.imag.square()
         return prob, prob.sum(-1)
     diagonal = coeff.diagonal(dim1=-2, dim2=-1)
-    return diagonal.real, BargmannState._real_norm(diagonal.sum(-1))
+    return diagonal.real, QECBargmannState._real_norm(diagonal.sum(-1))
 
 
 def _fock_number(coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -305,33 +325,73 @@ def _fock_number(coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return mean, (prob * (n - mean).square()).sum(-1, keepdim=True)
 
 
-def bargmann_norm(state: BargmannState) -> torch.Tensor:
-    """Use only the diagonal of an unchanged one-mode Fock density."""
-    if state.den_mat and (coeff := state._fock_input()) is not None:
-        return _fock_population(coeff)[1]
-    return state.norm()
+def _gaussian_number(state: QECBargmannState, input_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read centered one-mode number moments of a Gaussian sum without raw fourth moments."""
+    dm = state.to_dm()
+    # The inverse of exchange - A gives the covariance of the trace integral.
+    # The off-diagonal entry includes one vacuum contraction in antinormal order.
+    a, b = dm.mat_a, dm.vec_b
+    cross = 1 - a[..., 0, 1]
+    det = cross.square() - a[..., 0, 0] * a[..., 1, 1]
+    u, v, w = a[..., 1, 1] / det, cross / det, a[..., 0, 0] / det
+    x, y = b.unbind(-1)
+    left, right = u * x + v * y, v * x + w * y
+    exponent = (left * x + right * y) / 2
+    coeff = None if state.den_mat else state.coeff_c
+    weight = _weighted_exp(dm.coeff_c, exponent, det.sqrt().reciprocal(), coeff)
+    mass = dm._real_norm(weight.sum(-1, keepdim=True), input_dtype=input_dtype)
+    check_moment_weight(mass, normalize=True)
+    weight = weight / mass
+    # Wick's rule within a component, then center the component means across the sum.
+    local = (v - 1) + left * right
+    spread = (v - 1) * v + u * w + left * right * (2 * v - 1) + u * right.square() + w * left.square()
+    mean = (weight * local).sum(-1, keepdim=True).real
+    variance = (weight * (spread + (local - mean).square())).sum(-1, keepdim=True).real
+    return mean, variance
 
 
-def bargmann_number(state: BargmannState) -> tuple[torch.Tensor, torch.Tensor]:
-    """Keep the native ket path and fall back to integration after optical evolution."""
-    if state.den_mat and (coeff := state._fock_input()) is not None:
-        return _fock_number(coeff)
-    return state.photon_number_mean_var()
+def evolved_number(state: QECBargmannState) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read a single evolved mode in double precision before subtracting large raw moments."""
+    dtype = state.mat_a.real.dtype
+    work = precision_state(state)
+    if not work.polyexp.naux:
+        mean, var = _gaussian_number(work, dtype)
+    else:
+        mean, var = _native_readout(work._photon_number_groups, [[0]])
+    # Correct only cancellation noise near a number state. Keep the derivative
+    # at the boundary, for example the loss slope at unit transmission.
+    tolerance = 64 * torch.finfo(var.dtype).eps * (1 + mean.square())
+    correction = torch.where((var < 0) & (var >= -tolerance), -var, 0)
+    return mean.to(dtype), (var + correction.detach()).to(dtype)
 
 
 def fock_characteristic(state: BargmannState, k: torch.Tensor) -> torch.Tensor | None:
     """Read a normalized displacement without forming the outer product of a Fock ket."""
-    coeff = state._fock_input()
+    coeff = as_qec(state)._fock_input()
     if coeff is None:
         return None
-    _, mass = _fock_population(coeff)
-    check_moment_weight(mass, normalize=True)
+    # Roundoff in each normalized overlap compounds across a long register.
+    # Accumulate both the numerator and the mass at the product precision.
+    input_dtype = coeff.real.dtype
+    if k.ndim == 2:
+        coeff = coeff.cdouble()
+    if coeff.ndim == 3:
+        # A CUDA complex64 outer product can have a small imaginary trace.
+        # Validate it at the input precision, then divide by the same trace
+        # as the zero-frequency operator so its phase cannot accumulate.
+        mass = coeff.diagonal(dim1=-2, dim2=-1).sum(-1)
+        QECBargmannState._real_norm(mass, input_dtype=input_dtype)
+    else:
+        _, mass = _fock_population(coeff)
+    check_moment_weight(mass.real, normalize=True)
+    if k.ndim == 2:
+        return (_fock_trace(coeff, k) / mass[:, None]).prod(-1, dtype=torch.cdouble)
     return _fock_trace(coeff, k[None]).squeeze(-1) / mass
 
 
 def fock_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Read a normalized Fock ket or density. Return None for any other kernel."""
-    coeff = state._fock_input()
+    coeff = as_qec(state)._fock_input()
     if coeff is None:
         return None
     stabilizers = _fock_trace(coeff, freq.diag())

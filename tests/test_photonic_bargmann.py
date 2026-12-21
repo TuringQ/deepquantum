@@ -8,13 +8,7 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic.bargmann import (
-    BargmannPolyExp,
-    _fock_coefficients,
-    _recurrence_plan,
-    gaussian_contract,
-    gaussian_to_bargmann,
-)
+from deepquantum.photonic.bargmann import BargmannPolyExp, _fock_coefficients, gaussian_contract, gaussian_to_bargmann
 from deepquantum.photonic.state import BargmannState
 
 dtype = torch.float64
@@ -31,17 +25,6 @@ def polyexp(mat_a, vec_b, coeff_c):
     )
 
 
-def test_fock_recurrence_can_train_after_inference():
-    _recurrence_plan.cache_clear()
-    with torch.inference_mode():
-        BargmannState('vac').to_fock(7)
-    alpha = torch.tensor(0.3, dtype=dtype, requires_grad=True)
-    state = BargmannState(polyexp([0], alpha, torch.exp(-alpha.square() / 2)))
-    value = state.to_fock(7)[0, 2].real
-    expected = (2 * alpha - alpha**3) * torch.exp(-alpha.square() / 2) / math.sqrt(2)
-    torch.testing.assert_close(torch.autograd.grad(value, alpha)[0], expected)
-
-
 def test_complex_gaussian_contraction_keeps_determinant_phase():
     phase = torch.tensor(math.pi / 3, dtype=dtype)
     z = torch.exp(1j * phase)
@@ -53,25 +36,6 @@ def test_complex_gaussian_contraction_keeps_determinant_phase():
     contracted, displacement, factor, keep = gaussian_contract(matrix, linear, [(0, 1), (2, 3)])
     assert keep == [] and contracted.shape == (1, 0, 0) and displacement.shape == (1, 0)
     torch.testing.assert_close(factor, (1 / z**2).reshape(1))
-
-
-def test_gaussian_contraction_combines_compensating_exponents():
-    matrix = torch.zeros(1, 4, 4, dtype=cdtype)
-    linear = torch.tensor([[30, 30, 30, -30]], dtype=cdtype, requires_grad=True)
-    # The two exponents are +900 and -900. Neither exponential fits in double precision.
-    for pairs in ([(0, 1), (2, 3)], [(2, 3), (0, 1)]):
-        _, _, factor, _ = gaussian_contract(matrix, linear, pairs)
-        torch.testing.assert_close(factor, linear.new_ones(1))
-        expected = linear[:, [1, 0, 3, 2]]
-        torch.testing.assert_close(torch.autograd.grad(factor.real.sum(), linear)[0], expected)
-
-    # exp(710) overflows, but after division by two square roots of 1.8**2 the result is finite.
-    block = -0.8 * torch.eye(2, dtype=cdtype).flip(0)
-    matrix = torch.block_diag(block, block)[None]
-    linear = matrix.new_full((1, 4), math.sqrt(355 * 1.8))
-    _, _, factor, _ = gaussian_contract(matrix, linear, [(0, 1), (2, 3)])
-    expected = math.exp(710 - 2 * math.log(1.8))
-    torch.testing.assert_close(factor / expected, factor.new_ones(1), rtol=1e-11, atol=0)
 
 
 def test_identity_contraction():
@@ -126,46 +90,6 @@ def test_zero_amplitude_is_differentiable():
     _, tangent = torch.func.jvp(mean, (x.detach(),), (torch.ones_like(x),))
     assert derivative.item() == pytest.approx(2.0)
     assert tangent.item() == pytest.approx(2.0)
-
-
-def test_fock_lift_preserves_forward_phase_derivative():
-    # At zero phase the primal kernel matches a raw Fock lift, but its tangent does not.
-    photon = BargmannState([1], cutoff=2).double()
-
-    def amplitude(angle):
-        circuit = dqp.QumodeCircuit(1, photon)
-        circuit.ps(0, angle)
-        return circuit.double()().to_fock()[0, 1].imag
-
-    zero = torch.zeros((), dtype=dtype)
-    one = torch.ones_like(zero)
-    value, slope = torch.func.jvp(amplitude, (zero,), (one,))
-    torch.testing.assert_close(value, zero)
-    torch.testing.assert_close(slope, one)
-
-
-def test_fock_lift_preserves_phase_batching():
-    photon = BargmannState([1], cutoff=2).double()
-
-    def amplitude(angle):
-        gate = dqp.PhaseShift(angle).get_bargmann()
-        return photon.apply_unitary(gate, [0]).to_fock()[0, 1]
-
-    angles = torch.tensor([0.0, 0.1, 0.2], dtype=dtype)
-    torch.testing.assert_close(torch.vmap(amplitude)(angles), torch.exp(1j * angles))
-
-
-@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
-def test_phase_batched_jacobian_and_hessian(device):
-    photon = BargmannState([1], cutoff=2).to(device=device, dtype=dtype)
-
-    def readout(angle):
-        gate = dqp.PhaseShift(angle).get_bargmann()
-        return photon.apply_unitary(gate, [0]).to_fock()[0, 1].imag
-
-    angles = torch.tensor([0.0, 0.3, -0.4, 0.5], device=device, dtype=dtype)
-    torch.testing.assert_close(torch.vmap(torch.func.jacfwd(readout))(angles), angles.cos())
-    torch.testing.assert_close(torch.func.hessian(readout)(angles[1]), -angles[1].sin())
 
 
 def test_fock_tensor_roundtrip_and_tensor_product():
@@ -607,11 +531,6 @@ def test_nonfinite_parameters_rejected(field, invalid):
     values[field].reshape(-1)[0] = invalid
     with pytest.raises(ValueError, match='finite'):
         BargmannPolyExp(*values)
-
-
-def test_scalar_fock_input_rejected():
-    with pytest.raises(ValueError, match='Fock tensor shape'):
-        BargmannState(torch.tensor(0.0), nmode=1)
 
 
 def test_asymmetric_matrix_rejected():

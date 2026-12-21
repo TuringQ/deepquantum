@@ -1,27 +1,31 @@
 # GKP 资源态与表示转换
 
-`dqp.GKPResource` 保存单模资源、制备概率和来源信息。
+`GKPResource` 保存单模资源、制备概率和来源信息。
 理想态使用解析跟踪器，有限能量态可直接作为 `BargmannState` 或 `BosonicState` 交给 `QumodeCircuit`。
 
 ## 选择输入态
 
 以下示例使用真空方差为 1/2 的正交量单位。
-导入模块不会修改全局单位。
+从 `deepquantum.photonic.qec` 导入资源类。父包不再直接导出 `GKPResource`。
+导入 QEC 不会替换 DeepQuantum 原生方法或修改全局单位。
+QEC 生成的有限能量态是 `qec.QECBargmannState` 或 `qec.QECBosonicState`，分别继承对应的原生态，支持直接输入原生光路。
 
 ```python
 import math
 import torch
 import deepquantum.photonic as dqp
+from deepquantum.photonic import qec
+from deepquantum.photonic.qec import GKPResource
 
 dqp.set_hbar(1)
 dqp.set_kappa(2**-0.5)
 
-ideal = dqp.GKPResource('+i')
+ideal = GKPResource('+i')
 ideal.state.displace(0.12, -0.04)
 ideal.state.update_frame(1, 0)
 print(ideal.state.sample_modular('q', shots=4))
 
-resource = dqp.GKPResource('+i', squeezing_db=10, orthonormalize=True)
+resource = GKPResource('+i', squeezing_db=10, orthonormalize=True)
 print(resource.state.norm(), resource.quality())
 circuit = dqp.QumodeCircuit(1, resource.state)
 circuit.ps(0, 0.1)
@@ -36,12 +40,12 @@ print(out.to_fock(32).shape)  # (1, 32)
 
 省略压缩度和阻尼时，理想态支持格点变换、已知 Pauli 帧和位移跟踪。
 模格点读出给出居中的余量、实测奇偶和应用 Pauli 帧后的奇偶。绝对峰编号为 `None`，qunaught 的逻辑奇偶也为 `None`。
-需要模拟纯损耗等物理过程时，在制备阶段显式指定正则化，例如 `dqp.GKPResource('0', epsilon_reg=0.1)`。
+需要模拟纯损耗等物理过程时，在制备阶段显式指定正则化，例如 `GKPResource('0', epsilon_reg=0.1)`。
 正则化参数保存在 `metadata['epsilon']`，已经跟踪过的位移和帧不会自动复制到新资源。
 
 有限能量态满足 $\tanh\epsilon=10^{-S/10}$，其中 $S$ 为名义压缩度（dB）。
 `amp_cutoff` 控制梳齿包络截断，`cutoff` 控制默认的 Fock 读出维数。
-制备使用双精度。原生 Bargmann 态和引用该态的光路都会在危险的降精度操作前报错。
+制备使用双精度。QEC 生成的有限能量 Bargmann 态和引用该态的光路都会在危险的降精度操作前报错。
 超过双精度可表示范围时会告警，单模资源的 `metadata` 提供 `precision_limited` 与 `components`。
 改变截断条件后应复核能量、稳定子和读出收敛。
 
@@ -55,10 +59,11 @@ print(out.to_fock(32).shape)  # (1, 32)
 |---|---|
 | `task='state'` | 新制备的态优先使用紧凑的 Bargmann Ket。外部输入保持原表示 |
 | `task='gaussian'` | 新制备的态优先使用高斯和，便于执行连续高斯门和损耗。已有 Bargmann 核保留原表示 |
+| `task='characteristic'` | 以联合特征函数为主要任务时，优先尝试可批量读出的 Bosonic 高斯和。若超出预算则尝试紧凑的 Bargmann 表示 |
 | `task='fock'` | 使用 Bargmann，外部高斯和在入口转换一次。混态保留密度核 |
 
 ```python
-native = dqp.GKPResource(
+native = GKPResource(
     '+i', squeezing_db=10, backend='auto', task='gaussian',
     target_accuracy=1e-7, max_memory='8GiB',
 )
@@ -73,7 +78,10 @@ print(lossy.photon_number_mean_var())
 `for_circuit(loss=True)` 仅在传入有损光路前把 Bargmann Ket 提升为密度核，不改变原态。
 给光路设置 `den_mat=True` 无法替代这一步，光路会根据原生输入确定表示。
 单个 `loss_t(0, encode=True)` 的透射率为零时，`gkp_quality` 和 `GKPProduct` 会保留计算单边导数所需的场信息。
-对 Bosonic 线路，直接用 `dqp.BosonicState(output)` 包装线路返回的三个张量。先分离张量或转成数组会断开梯度。
+对两种后端，建议在每段光路执行后、再次运行该光路之前调用 `qec.circuit_output(circuit)`。
+它读取本次执行的原始计算图并合并前序损耗信息，同时保留参考频率、单位、截断和内存预算。
+如果调用时使用了 `circuit(state=other)`，请传入 `qec.circuit_output(circuit, source=other)`。
+单独使用 `dqp.BosonicState(output)` 重建三个张量无法恢复这些信息，尤其可能丢失零透射率处的梯度。
 对含有线性场响应的观测量，功率导数可能发散。例如，完全损耗时相干态特征函数的虚部可有无穷大的斜率。
 Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。
 
@@ -83,29 +91,31 @@ Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单
 
 ```python
 def attenuated_grid(angle):
-    source = dqp.GKPResource('0', squeezing_db=8, backend='bargmann')
+    source = GKPResource('0', squeezing_db=8, backend='bargmann')
     circuit = dqp.QumodeCircuit(1, source.for_circuit(loss=True))
     circuit.d(0, 0.5, 0.0)
     circuit.loss(0, encode=True)
-    return circuit.double()(angle)
+    circuit.double()(angle)
+    return qec.circuit_output(circuit)
 
 
 angle = torch.tensor([math.pi], dtype=torch.double, requires_grad=True)
-grids = dqp.qec.GKPProduct(attenuated_grid(angle), attenuated_grid(angle))
+grids = qec.GKPProduct(attenuated_grid(angle), attenuated_grid(angle))
 signal = grids.characteristic([1.0, 1.0, 0.0, 0.0]).real.sum()
 print(dqp.transmittance_grad(signal, angle).item())  # 约 -1.95988
 ```
 
 经过光路后，输出态可能已失去原来的晶格标定。`gkp_quality` 对没有标定的输入默认使用方格量子比特的频率。
-例如，若要沿原坐标比较 qunaught 在相移前后的对比度，请显式沿用输入频率。
+例如，沿原坐标比较 qunaught 在相移前后的对比度时，可用下列接口保留输入频率，或对裸输出显式指定 `frequencies=source.metadata['frequencies']`。
 若光路包含旋转或压缩，沿原坐标的对比度和沿变换后晶格的对比度可以不同。
 
 ```python
-source = dqp.GKPResource('qunaught', squeezing_db=10)
+source = GKPResource('qunaught', squeezing_db=10)
 optics = dqp.QumodeCircuit(1, source.for_circuit())
 optics.ps(0, 0.0)
-output = optics.double()()
-measured = dqp.qec.gkp_quality(output, frequencies=source.metadata['frequencies'])
+optics.double()()
+output = qec.circuit_output(optics)
+measured = qec.gkp_quality(output)
 torch.testing.assert_close(measured['stabilizers'], source.quality()['stabilizers'])
 ```
 
@@ -121,16 +131,16 @@ Bosonic 路径按波函数幅度阈值的平方截断 Wigner 包络。
 ## 批量制备与保存
 
 ```python
-probes = dqp.GKPResource.batch(
+probes = GKPResource.batch(
     ['0', '1', '+', '-', '+i', '-i'],
     squeezing_db=10, orthonormalize=True, backend='auto',
 )
 print(probes.quality()['stabilizers'].shape)  # (6, 2)
 print(probes.estimate_dm_bytes())  # 直接估算，不展开密度核
 
-grid = dqp.GKPResource('qunaught', squeezing_db=10)
+grid = GKPResource('qunaught', squeezing_db=10)
 saved = grid.state_dict()
-restored = dqp.GKPResource('qunaught', squeezing_db=10)
+restored = GKPResource('qunaught', squeezing_db=10)
 restored.load_state_dict(saved)
 torch.testing.assert_close(grid.quality(), restored.quality())
 ```
@@ -141,7 +151,7 @@ torch.testing.assert_close(grid.quality(), restored.quality())
 
 ```python
 angles = torch.tensor([[0.3, -0.4], [1.2, 0.7]], dtype=torch.double, requires_grad=True)
-scan = dqp.GKPResource.batch(angles, squeezing_db=10, backend='auto', orthonormalize=True)
+scan = GKPResource.batch(angles, squeezing_db=10, backend='auto', orthonormalize=True)
 energy = scan.quality()['photon_mean']
 grad, = torch.autograd.grad(energy.mean(), angles)
 print(energy.shape, grad.shape)  # (2, 1), (2, 2)
@@ -153,7 +163,8 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 保存资源包装器的 `state_dict()` 可保留晶格频率、标称参数、制备概率、事件和转换记录。
 恢复时使用形状与表示一致的资源。旧检查点缺少这些信息，加载时会告警并使用接收对象的元数据。
 重新包装同一个 qunaught 原生对象时会保留诊断频率。仅保存 `resource.state.state_dict()` 会丢失制备记录，跨晶格恢复时需要显式指定 `frequencies`。
-有限能量 GKP 原生核和引用它的 `QumodeCircuit` 会在 PyTorch 的检查点元数据中记录精度保护标记。
+QEC 子类会在 PyTorch 的检查点元数据中保留精度保护、参考频率和内存预算。
+请使用对应的 QEC 子类或资源包装器接收检查点。普通原生态的加载与精度转换沿用上游行为。
 用 `torch.save(module.state_dict(), path)` 保存完整对象。旧版裸态检查点或转换成普通 `dict` 的副本可能缺少标记，建议按源精度恢复。
 恢复有限能量 Bargmann 资源时，如果接收对象的精度会使梳齿系数下溢，加载会报错。可先将接收对象转为 `torch.double`。
 恢复 Bosonic 资源时，若均值或权重含非零虚部，请使用复数接收缓冲区。若制备概率极小，请使用足以保留该概率的精度。
@@ -167,22 +178,22 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 
 对单模 Fock 张量构造的 `BargmannState`，`gkp_quality` 和 `GKPProduct.characteristic` 按输入张量的实际维数计算位移期望。
 原始 Ket 可以直接收缩，无需构造密度矩阵。改变默认读出参数 `cutoff` 不会截短已输入的系数。
-对未演化的单模 Fock 纯态，`norm()` 和 `photon_number_mean_var()` 直接从占据概率计算，后者会先归一化。
+对 `qec.QECBargmannState` 构造的未演化单模 Fock 纯态，`norm()` 和 `photon_number_mean_var()` 直接从占据概率计算，后者会先归一化。
 构造状态时可能会裁掉输入末尾的零，因此相同的 `cutoff` 不保证检查点形状相同。
 `GKPResource` 和 `GKPProduct` 可恢复完整的单模 Fock 检查点，包括旧版补零输入。接收端请使用同类型、同批次且原始维度足够的 Fock 张量。
-例如要恢复旧版补零至 8 维的单光子态，请传入长度为 8 的张量，即使默认读出截断小于 8。
+例如要恢复旧版补零至 8 维的单光子态，请用 `qec.QECBargmannState(data, nmode=1)` 接收长度为 8 的张量。普通原生态在裁剪尾零后无法推断原始维度。
 比较同一个态的两种读出时，请先归一化输入，并让 `characteristic` 的方向和频率与稳定子一致。
 
 ```python
-bell_bs = dqp.qec.gkp_bell(10)
-bell_sum = dqp.qec.gkp_bell((10, 12), method='controlled')
+bell_bs = qec.gkp_bell(10)
+bell_sum = qec.gkp_bell((10, 12), method='controlled')
 print(bell_bs.norm(), bell_sum.norm())
 mean, variance = bell_bs.photon_number_mean_var()
 print(mean.shape, variance.shape)  # (1, 2), (1, 2)
 
 source = dqp.GKPState(theta=0.7, phi=0.2, epsilon=0.1).to(torch.double)
-density = dqp.qec.bosonic_to_bargmann(source)
-restored = dqp.qec.bargmann_to_bosonic(density)
+density = qec.bosonic_to_bargmann(source)
+restored = qec.bargmann_to_bosonic(density)
 print(density.norm(), restored.weight.sum(-1))
 ```
 
@@ -197,7 +208,7 @@ print(density.norm(), restored.weight.sum(-1))
 无显式内存限制时，CUDA 上的范数和单臂光子数仍使用实测更快的分块积分。改变系数、替换内核或继续施加光学门后会重新选择适用路径。
 
 ```python
-data_state = dqp.GKPResource('+i', squeezing_db=10, max_memory='1GiB').state
+data_state = GKPResource('+i', squeezing_db=10, max_memory='1GiB').state
 joint = data_state.tensor_product(bell_bs)
 print(joint.estimate_dm_bytes())  # 2266426800，超过 1 GiB
 ```
@@ -206,10 +217,11 @@ print(joint.estimate_dm_bytes())  # 2266426800，超过 1 GiB
 即使联合 Ket 能用双精度表示，构造密度核时仍可能出现系数下溢。例如两份 15 dB 的逻辑零态相乘后，`to_dm()` 会拒绝这样的展开。
 只需读取独立源的观测量时，可直接使用下文的 `GKPProduct`。
 `max_memory` 可使用字节数或带单位的字符串，例如 `'8GB'` 与 `'8GiB'`。
-Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用中最小的显式预算。
+在 QEC 入口组合、拼接或转换时，沿用各输入和本次调用中最小的显式预算。
+与普通原生态组合时可使用 `qec.GKPProduct(...).to_bargmann()`。若左操作数为普通原生态，直接使用其 `tensor_product` 不会执行 QEC 预算检查。
 从资源检查点恢复时，保留检查点与接收资源中更严格的预算。
 已有的 Bargmann 密度核转为 Bosonic 时，新分配的实协方差矩阵、复均值和复权重也计入输出预算。
-可用 `dqp.qec.bargmann_to_bosonic(rho, max_memory='1GiB')` 为本次转换设置额外上限。
+可用 `qec.bargmann_to_bosonic(rho, max_memory='1GiB')` 为本次转换设置额外上限。
 估算针对稠密结果张量，不包含临时工作区、缓存或自动微分保存的中间量。
 未指定预算时，带精度保护的 CUDA 梳齿仍会拒绝超过设备总显存的密度展开。
 
@@ -228,7 +240,7 @@ Bargmann 组合态、批次拼接和表示转换沿用各输入和本次调用�
 
 ```python
 level = torch.tensor(30.0, dtype=torch.double, requires_grad=True)
-pair = dqp.qec.gkp_bell(level, factorized=True, target_accuracy=1e-7)
+pair = qec.gkp_bell(level, factorized=True, target_accuracy=1e-7)
 cov_n, mean_n = pair.photon_number_moments()
 print(pair.input_components, pair.amp_cutoff, pair.estimated_error)
 print(mean_n)  # 双 qunaught，每臂约 499.5 个光子
@@ -247,9 +259,9 @@ Bell 的 `target_accuracy` 对照更细的输入梳齿，检查规范单位下�
 ### 多模独立资源
 
 ```python
-data = dqp.GKPResource('+i', squeezing_db=30, backend='auto', target_accuracy=1e-7)
-pair = dqp.qec.gkp_bell(30, factorized=True, target_accuracy=1e-7)
-register = dqp.qec.GKPProduct(data, pair, max_memory='1GiB')
+data = GKPResource('+i', squeezing_db=30, backend='auto', target_accuracy=1e-7)
+pair = qec.gkp_bell(30, factorized=True, target_accuracy=1e-7)
+register = qec.GKPProduct(data, pair, max_memory='1GiB')
 print(register.estimate_dm_bytes())  # 只估算等价密度核，不分配
 print(register.photon_number_mean_var()[0].shape)  # (1, 3)
 print(register.quadrature_moments([2, 0])[0].shape)  # (1, 4, 4)
@@ -259,7 +271,7 @@ print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p �
 ```
 
 因子之间的协方差为零。每个因子内部的关联保留，批次大小为 1 的因子可以广播。
-同一个 `FactorizedBell` 对象可表示多份共享参数、相互独立的制备。读出时将这些副本的频率合并成批次计算，每份频率的梯度独立保留。
+同一个因子化 Bell 态、Bargmann 网格、原始 Fock 输入或 Bosonic 资源对象可表示多份共享参数、相互独立的制备。读出时将这些副本的频率合并成批次计算，每份频率的梯度独立保留。
 保存 `GKPProduct.state_dict()` 时，组合会额外记录原生 Bargmann 因子的晶格频率、截断、精度保护和内存限制。
 恢复时保持因子的顺序和表示一致。若将两份不同的制备载入同一个共享对象，加载会在复制前报错。独立制备应分别构造接收对象。
 若不同因子的接收张量是重叠视图，默认加载会先为它们分配独立缓冲区，避免后写入的因子覆盖先前的结果。
@@ -277,7 +289,7 @@ print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p �
 ### 检查对称 Bell 态的 Schmidt 秩
 
 ```python
-tight = dqp.qec.gkp_bell(30, factorized=True, amp_cutoff=1e-9)
+tight = qec.gkp_bell(30, factorized=True, amp_cutoff=1e-9)
 spec = tight.schmidt(tail_tolerance=1e-9, max_rank=2)
 print(spec['rank'], spec['tail_weight'])  # 2，丢弃权重约 1.24e-19
 ```
@@ -295,7 +307,7 @@ source.s2([0, 1], 0.3)
 source.to(torch.double)
 source()
 conditional, p = source.post_select(0, 1, detector='pnrd')
-heralded = dqp.GKPResource(conditional, probability=p, event=(1,))
+heralded = GKPResource(conditional, probability=p, event=(1,))
 print(heralded.probability, heralded.quality()['photon_mean'])
 ```
 
@@ -318,13 +330,13 @@ import numpy as np
 
 data = np.load('analysis_results.npy', allow_pickle=False)
 event = (3, 3, 3)
-record = dqp.qec.import_tomography(
+record = qec.import_tomography(
     data[event], events=[event], source='Xanadu 5a49ea8',
     reference_plane='homodyne', lattice='rectangular',
 )
 alpha = 1.86
 frequencies = (2 * math.pi / alpha, alpha)
-quality = dqp.qec.gkp_quality(record.state, frequencies=frequencies)
+quality = qec.gkp_quality(record.state, frequencies=frequencies)
 print(quality['stabilizers'].abs())  # [[0.2409, 0.2728]]
 print(quality['squeezing_db'])       # [[0.4283, 0.8250]]
 print(quality['photon_mean'])        # [[5.2299]]

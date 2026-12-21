@@ -285,3 +285,17 @@ def test_checkpoint_rejects_unsafe_cast_before_changing_target():
     target.load_state_dict(source.state_dict(), assign=True)
     assert target.state.mat_a.dtype == torch.cdouble
     torch.testing.assert_close(target.state.norm(), source.state.norm())
+
+
+def test_characteristic_backend_respects_budget_and_explicit_choice(monkeypatch):
+    from deepquantum.photonic.qec import GKPProduct, _lattice
+
+    kwargs = dict(squeezing_db=10, task='characteristic', amp_cutoff=1e-6)
+    direct = GKPResource('+i', **kwargs)
+    assert direct.backend == 'bosonic'
+    monkeypatch.setattr(_lattice, '_sites', lambda *args: pytest.fail('unexpected lattice allocation'))
+    compact = GKPResource('+i', max_memory='1KiB', **kwargs)
+    assert compact.backend == 'bargmann' and compact.metadata['fallback']
+    assert GKPResource('+i', backend='bargmann', **kwargs).backend == 'bargmann'
+    k = [0.3, -0.1]
+    torch.testing.assert_close(GKPProduct(compact).characteristic(k), GKPProduct(direct).characteristic(k))

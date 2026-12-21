@@ -8,11 +8,13 @@ from torch import nn
 
 from ..bargmann import BargmannPolyExp
 from ..state import BargmannState, BosonicState
+from ._kernel import _is_fock_lift
+from ._state import as_qec
 
 
 def _fits_fock_input(module: nn.Module, state_dict: dict, prefix: str) -> bool:
     """Allow only complete one-mode Fock lifts within the original untrimmed input size."""
-    if not isinstance(module, BargmannState) or module._fock_input_size is None:
+    if not isinstance(module, BargmannState) or getattr(module, '_fock_input_size', None) is None:
         return False
     parts = [state_dict.get(prefix + name) for name in ('mat_a', 'vec_b', 'coeff_c')]
     if not all(isinstance(t, torch.Tensor) for t in parts):
@@ -30,7 +32,7 @@ def _fits_fock_input(module: nn.Module, state_dict: dict, prefix: str) -> bool:
         return False
     if not poly.naux:
         return not (a.any() or b.any())  # A trimmed vacuum has no auxiliary axes.
-    return poly._is_fock_lift(poly.aux_shape)
+    return _is_fock_lift(poly, poly.aux_shape)
 
 
 def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool, finite: bool = False) -> None:
@@ -49,9 +51,9 @@ def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool
         if value.is_complex() and not target.is_complex() and value.imag.any():
             raise ValueError(f'Cannot restore {prefix}{name} into a real buffer without losing its imaginary part')
         if finite and isinstance(module, BargmannState) and name == 'coeff_c':
-            module._check_comb_precision(value, target.real.dtype)
+            as_qec(module)._check_comb_precision(value, target.real.dtype)
         if isinstance(module, BosonicState) and name == 'weight':
-            module._check_weight_precision(value, target.real.dtype)
+            as_qec(module)._check_weight_precision(value, target.real.dtype)
 
 
 def _mark_overlaps(group: list, overlap: set) -> None:
@@ -126,7 +128,7 @@ def isolate_buffer_views(module: nn.Module, state_dict: dict, prefix: str) -> No
 
 def prepare_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool) -> None:
     """Restore a physical snapshot without retaining the receiving preparation graph."""
-    if isinstance(module, BargmannState) and module._fock_input_size is not None:
+    if isinstance(module, BargmannState) and getattr(module, '_fock_input_size', None) is not None:
         # check_buffers validated the entire lift before any views or factors were modified.
         for name, tensor in module.named_buffers(recurse=False):
             value = state_dict.get(prefix + name)

@@ -8,9 +8,10 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
-from ..gradient import _can_specialize
 from ..moments import quadrature_moments_from_raw, quadrature_weight
 from ..state import BargmannState
+from ._kernel import _can_specialize
+from ._state import QECBargmannState
 
 _LABELS = {'0': (1, 0), '1': (0, 1), '+': (1, 1), '-': (1, -1), '+i': (1, 1j), '-i': (1, -1j)}
 
@@ -178,7 +179,7 @@ def damped_comb(
     # Use writable buffers for state_dict restores, including the shared widths.
     a = (-decay.square()).to(weights.dtype).expand(*coeff.shape, 1, 1).contiguous()
     b = (math.sqrt(2) * decay * x).to(weights.dtype).expand_as(coeff).unsqueeze(-1).contiguous()
-    state = BargmannState(BargmannPolyExp._from_tensors(a, b, coeff), cutoff=cutoff)
+    state = QECBargmannState(BargmannPolyExp._from_tensors(a, b, coeff), cutoff=cutoff)
     state._gkp_finite = True
     state._gkp_grid = True
     state._max_memory = max_memory

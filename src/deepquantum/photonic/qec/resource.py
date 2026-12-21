@@ -10,12 +10,13 @@ from torch import nn
 import deepquantum.photonic as dqp
 
 from ..gradient import _loss_readout
-from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
+from ..state import BargmannState, BosonicState
 from ._bell import gkp_bell as gkp_bell
 from ._checkpoint import check_buffers, prepare_buffers
-from ._diagnostics import bargmann_norm, bosonic_moments, displaced_trace, fock_moments
+from ._diagnostics import bosonic_moments, displaced_trace, fock_moments
 from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
+from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
 from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
 from .ideal import IdealGKPState
 from .tomography import TomographyRecord
@@ -48,9 +49,8 @@ def _kernel_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Ten
         direct = fock_moments(state, freq)
         if direct is not None:
             return direct
-    dm = state.to_dm()
     # Cartesian axes keep the orthogonal field exactly zero at complete loss.
-    return displaced_trace(dm, freq.diag()), *dm.photon_number_mean_var()
+    return displaced_trace(state, freq.diag()), *state.photon_number_mean_var()
 
 
 def gkp_quality(
@@ -75,7 +75,7 @@ def gkp_quality(
         raise ValueError('Grid diagnostics require one mode')
     if frequencies is None:
         frequencies = getattr(state, '_gkp_frequencies', _SQUARE)
-    return _quality(state, frequencies)
+    return _quality(as_qec(state), frequencies)
 
 
 @_loss_readout
@@ -141,7 +141,8 @@ class GKPResource(nn.Module):
         backend: 'auto', 'bargmann' or 'bosonic'. Omitting this option preserves M1's
             Bargmann output, unless a task or accuracy target requests automatic selection.
         task: 'state' for native state access, 'gaussian' for Gaussian gates and loss,
-            or 'fock' for subsequent Fock readout. Used for automatic selection.
+            'characteristic' for direct displacement readouts, or 'fock' for subsequent
+            Fock readout. Used for automatic selection.
         target_accuracy: Optional absolute tolerance on changes to both complex stabilizers,
             photon mean and variance against a finer position comb. A numerical convergence
             check for generated grids, not a bound on future circuit outputs.
@@ -180,7 +181,12 @@ class GKPResource(nn.Module):
         strict_precision: bool = False,
     ) -> None:
         super().__init__()
-        if backend not in (None, 'auto', 'bargmann', 'bosonic') or task not in ('state', 'gaussian', 'fock'):
+        if backend not in (None, 'auto', 'bargmann', 'bosonic') or task not in (
+            'state',
+            'gaussian',
+            'characteristic',
+            'fock',
+        ):
             raise ValueError('Invalid GKP backend or task')
         if backend == 'bosonic' and (force_bargmann or task == 'fock'):
             raise ValueError('The requested Fock or Bargmann output conflicts with the Bosonic backend')
@@ -334,13 +340,14 @@ class GKPResource(nn.Module):
             _check_units(state)
             norm = _check_bosonic(state)
         else:
+            native = as_qec(state)
             if (
                 self.max_memory is not None
                 and not state.den_mat
-                and (backend == 'bosonic' or (not state._is_gkp_grid() and state._fock_input() is None))
+                and (backend == 'bosonic' or (not native._is_gkp_grid() and native._fock_input() is None))
             ):
-                state._check_product(True, self.max_memory)
-            norm = bargmann_norm(state)
+                native._check_product(True, self.max_memory)
+            norm = native.norm()
         tol = max(1e-6 if bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
         if not torch.allclose(norm, torch.ones_like(norm), atol=tol, rtol=0):
             raise ValueError('External resources must be normalized')
@@ -360,12 +367,12 @@ class GKPResource(nn.Module):
         ):
             # Attach per-resource options to a wrapper, never to another caller's state.
             if bosonic:
-                self.state = BosonicState([state.cov, state.mean, state.weight], cutoff=state.cutoff)
+                self.state = QECBosonicState([state.cov, state.mean, state.weight], cutoff=state.cutoff)
                 self.state._gkp_finite = getattr(state, '_gkp_finite', False)
                 if fields := getattr(state, '_loss_fields', None):
                     self.state._loss_fields = fields
             else:
-                self.state = state._reindexed(state.polyexp)
+                self.state = native._reindexed(state.polyexp)
         if self.state is not state:
             self.state._gkp_frequencies = calibrated
             self.state._max_memory = self.max_memory
@@ -385,7 +392,7 @@ class GKPResource(nn.Module):
             raise ValueError('Prepare the ideal grid with epsilon_reg first')
         if isinstance(self.state, BosonicState):
             return _bosonic_dm_bytes(self.state)
-        return self.state.estimate_dm_bytes()
+        return as_qec(self.state).estimate_dm_bytes()
 
     def to_dm(self, reason: str = 'explicit', *, max_memory: int | str | None = None) -> BargmannState:
         """Get a Bargmann density kernel and log promotions without replacing the source."""
@@ -401,7 +408,7 @@ class GKPResource(nn.Module):
             dm._max_memory = budget
             self.conversions.append(('bosonic', 'dm', reason, state.weight.shape[-1], dm.polyexp.nlin))
         else:
-            dm = state.to_dm(max_memory=budget)
+            dm = state if state.den_mat else as_qec(state).to_dm(max_memory=budget)
             if not state.den_mat:
                 self.conversions.append(('ket', 'dm', reason, state.polyexp.nlin, dm.polyexp.nlin))
         return dm
@@ -463,7 +470,7 @@ class GKPResource(nn.Module):
             'conversions': list(self.conversions),
             'max_memory': self.max_memory,
             'cutoff': getattr(self.state, 'cutoff', None),
-            'grid': isinstance(self.state, BargmannState) and self.state._is_gkp_grid(),
+            'grid': isinstance(self.state, QECBargmannState) and self.state._is_gkp_grid(),
             'finite': getattr(self.state, '_gkp_finite', False),
             'den_mat': getattr(self.state, 'den_mat', None),
             'unit_scale': self._unit_scale,
@@ -509,9 +516,18 @@ class GKPResource(nn.Module):
 
     def _apply(self, fn):
         self._check_probability_cast(fn)
-        if isinstance(self.state, BosonicState) and not self.state._gkp_finite:
-            # Wrapping a general Gaussian sum opts into stricter checks only inside QEC.
-            self.state._check_cast(fn)
+        # A plain receiving module may have loaded a protected QEC checkpoint.
+        if isinstance(self.state, BosonicState) and not (
+            isinstance(self.state, QECBosonicState) and self.state._gkp_finite
+        ):
+            as_qec(self.state)._check_cast(fn)
+        elif (
+            isinstance(self.state, BargmannState)
+            and not isinstance(self.state, QECBargmannState)
+            and getattr(self.state, '_gkp_finite', False)
+        ):
+            c = self.state.coeff_c
+            as_qec(self.state)._check_comb_precision(c, fn(c.real.new_empty(0)).real.dtype)
         reduced = self.precision_status()['precision_reduced']
         result = super()._apply(fn)
         if reduced or self.precision_status()['precision_reduced']:

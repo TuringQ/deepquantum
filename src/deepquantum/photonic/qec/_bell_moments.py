@@ -18,7 +18,8 @@ def _gaussian_parameters(state: BargmannState):
     s = torch.eye(2, dtype=a.dtype, device=a.device) - a @ a.mH
     x, y = s.diagonal().real.unbind()
     z = s[0, 1]
-    det = x * y - z.abs().square()
+    # Keep the curvature at z=0 when the input squeezings vary independently.
+    det = x * y - (z.real.square() + z.imag.square())
     if not ((x > 0) & (det > 0)):
         raise ValueError('The Bell kernel must be normalizable')
     u = torch.stack([y, -z, -z.conj(), x]).reshape(2, 2) / det
@@ -146,7 +147,7 @@ def _bell_integrals(state: BargmannState, photons: bool) -> tuple[torch.Tensor, 
     if photons:
         normal = u.diagonal().real - 1
         anomalous = m.diagonal()
-        constant = 2 * normal.square() + anomalous.abs().square()
+        constant = 2 * normal.square() + anomalous.real.square() + anomalous.imag.square()
 
     # Bound the pairwise workspace, retaining at least one row. The estimate
     # excludes any intermediates saved for backward.

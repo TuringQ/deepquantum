@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
-from deepquantum.photonic.qec import GKPProduct, GKPResource, gkp_bell
+from deepquantum.photonic.qec import GKPProduct, GKPResource, QECBargmannState, gkp_bell
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 
@@ -190,7 +190,7 @@ def test_product_checkpoint_and_coefficient_budget():
         target.to_bargmann(den_mat=True)
     raw = dqp.BargmannState('vac')
     wrapped = GKPProduct(raw, max_memory=64).to_bargmann()
-    assert raw._max_memory is None and wrapped._max_memory == 64
+    assert not hasattr(raw, '_max_memory') and wrapped._max_memory == 64
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -381,9 +381,73 @@ def test_native_bell_inference_and_budget_wrapper(device):
         assert not cov.requires_grad
         wrapped = GKPProduct(bell, max_memory='48KiB').to_bargmann()
         assert wrapped._max_memory == 48 * 1024 and bell._max_memory == 64 * 1024
-        for state in (wrapped, dqp.BargmannState(bell)):
+        for state in (wrapped, QECBargmannState(bell)):
             torch.testing.assert_close(state.photon_number_moments(), (cov, mean))
         bell.coeff_c.mul_(0.9)
         assert not bell._has_bell_source()
         assert not wrapped._has_bell_source()
         torch.testing.assert_close(bell.norm(), mean.new_tensor([0.81]), rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('kind', ['ket', 'density', 'bosonic'])
+def test_shared_probes_match_independent_values_and_gradients(device, kind, monkeypatch):
+    from deepquantum.photonic.qec import product
+
+    angle = torch.tensor(0.37, dtype=torch.double, device=device, requires_grad=True)
+    if kind == 'bosonic':
+        source = GKPResource.batch(['0', (angle, 0.2)], squeezing_db=8, backend='bosonic')
+    else:
+        psi = torch.stack([angle.cos(), 1j * angle.sin(), angle * 0])
+        data = torch.stack([psi, psi.flip(0)])
+        if kind == 'density':
+            data = data[..., None] * data.conj()[:, None]
+        source = dqp.BargmannState(data, nmode=1, den_mat=kind == 'density')
+
+    count = 9
+    k = torch.linspace(-0.18, 0.22, 2 * count, dtype=torch.double, device=device, requires_grad=True)
+    local = GKPProduct(source)
+    expected = torch.stack([local.characteristic(v) for v in k.reshape(2, count).T]).prod(0)
+    shared = GKPProduct(*([source] * count))
+
+    def compare():
+        actual = shared.characteristic(k)
+        torch.testing.assert_close(actual, expected)
+
+        def grad(z):
+            return torch.autograd.grad((z.real - z.imag).sum(), (angle, k), retain_graph=True)
+
+        torch.testing.assert_close(grad(actual), grad(expected))
+
+    compare()
+    if kind == 'bosonic':
+        monkeypatch.setattr(product, '_BOSONIC_BLOCK_BYTES', 1)
+        compare()
+
+
+def test_shared_fock_probes_avoid_displacement_cache_thrashing():
+    from deepquantum.photonic.qec._diagnostics import _fixed_displacements
+
+    state = dqp.BargmannState([30]).double()
+    product = GKPProduct(*([state] * 9))
+    k = torch.linspace(-0.04, 0.02, 18, dtype=torch.double)
+    first = product.characteristic(k)
+    info = _fixed_displacements.cache_info()
+    torch.testing.assert_close(product.characteristic(k), first)
+    after = _fixed_displacements.cache_info()
+    assert after.hits == info.hits + 1 and after.misses == info.misses
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('kind', ['ket', 'density', 'bosonic'])
+def test_long_single_precision_register_zero_frequency(device, kind):
+    generator = torch.Generator().manual_seed(0)
+    v = torch.randn(16, generator=generator, dtype=torch.cfloat)
+    v = (v / v.norm()).to(device)
+    if kind == 'bosonic':
+        state = GKPResource('+i', squeezing_db=8, backend='bosonic').to(device=device, dtype=torch.float32)
+    else:
+        data = v if kind == 'ket' else torch.outer(v, v.conj())
+        state = dqp.BargmannState(data, nmode=1, den_mat=kind == 'density')
+    result = GKPProduct(*([state] * 128)).characteristic([0.0] * 256)
+    torch.testing.assert_close(result, torch.ones_like(result), atol=1e-11, rtol=0)

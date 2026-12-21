@@ -12,6 +12,7 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..state import BargmannState
+from ._state import QECBargmannState
 
 _Event = tuple[int, ...]
 
@@ -146,7 +147,7 @@ def import_tomography(
     if any(m.shape != matrices[0].shape or m.device != matrices[0].device for m in matrices):
         raise ValueError('Selected matrices must share a cutoff and device')
     rho = sum(w * m for w, m in zip(fractions, matrices, strict=True))
-    state = BargmannState(rho, nmode=1, cutoff=rho.shape[0], den_mat=True)
+    state = QECBargmannState(rho, nmode=1, cutoff=rho.shape[0], den_mat=True)
     info = {'phase': 0.0, 'offset': (0.0, 0.0), 'hbar': dqp.hbar, 'kappa': dqp.kappa, 'sample_count': None}
     info.update(metadata or {})
     if isinstance(info['sample_count'], Integral):

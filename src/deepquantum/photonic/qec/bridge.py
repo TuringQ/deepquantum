@@ -7,7 +7,8 @@ import torch
 import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
-from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
+from ..state import BargmannState, BosonicState
+from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
 
 
 def _copy_calibration(source, result):
@@ -124,7 +125,7 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     # BosonicState permits one shared covariance for all terms, e.g. for GKP states.
     shape = coeff_c.shape
     poly = BargmannPolyExp(mat_a.expand(*shape, -1, -1), vec_b.expand(*shape, -1), coeff_c)
-    return _copy_calibration(state, BargmannState(poly, den_mat=True, cutoff=state.cutoff))
+    return _copy_calibration(state, QECBargmannState(poly, den_mat=True, cutoff=state.cutoff))
 
 
 def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = None) -> BosonicState:
@@ -145,6 +146,7 @@ def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = 
     """
     if state.polyexp.naux:
         raise ValueError('Auxiliary derivatives cannot be represented by a plain BosonicState')
+    state = as_qec(state)
     budget = _min_memory(state._max_memory, _memory_bytes(max_memory))
     dm = state.to_dm(max_memory=budget)
     if budget is not None:
@@ -169,6 +171,6 @@ def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = 
     linear = basis.mH @ dm.vec_b.unsqueeze(-1)
     x = gamma.to(linear.dtype) @ linear
     weight = _weight(dm.coeff_c, (x * linear).sum((-2, -1)) / 2 - log_det)
-    result = _copy_calibration(state, BosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))
+    result = _copy_calibration(state, QECBosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))
     result._max_memory = budget
     return result

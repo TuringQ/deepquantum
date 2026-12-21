@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from ..moments import moment_wires, project_quadrature_moments
-from ..state import BargmannState, _memory_bytes, _min_memory
+from ..state import BargmannState
 from ._checkpoint import check_buffers, prepare_buffers
 from ._comb_sums import (
     _bell_quadratures,
@@ -20,6 +20,7 @@ from ._comb_sums import (
 )
 from ._diagnostics import _xxpp_frequencies
 from ._grid import damping
+from ._state import _memory_bytes, _min_memory
 
 
 def _bell_inputs(squeezing_db, method):

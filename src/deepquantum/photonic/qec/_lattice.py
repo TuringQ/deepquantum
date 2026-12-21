@@ -7,9 +7,10 @@ import torch
 
 import deepquantum.photonic as dqp
 
-from ..gradient import _can_specialize
 from ..state import BosonicState
 from ._grid import orthonormalize_basis
+from ._kernel import _can_specialize
+from ._state import QECBosonicState
 
 
 @lru_cache(maxsize=12)
@@ -69,8 +70,13 @@ def bosonic_comb(
         raise ValueError('amp_cutoff removes all noncentral lattice sites')
     # Generate only a bounded integer grid. Reject impossible requests before allocation.
     batch = 1 if ket is None else ket.reshape(-1, 2).shape[0]
-    if max_memory is not None and (n + 1) ** 2 * batch * 16 > max_memory:
-        raise MemoryError('Gaussian grid exceeds max_memory before normalization')
+    if max_memory is not None:
+        # All even-even sites carry the identity component. An inscribed
+        # square gives a lower bound before allocating a lattice on the GPU.
+        step = 1 if ket is None else 2
+        side = 2 * (math.isqrt(int(radius2) // 2) // step) + 1
+        if (side**2 * 3 * 16 + 4 * 8) * batch > max_memory:
+            raise MemoryError('Gaussian grid exceeds max_memory before normalization')
     k, j, r2 = _sites(int(radius2), t.device)
     envelope = (-t * pitch**2 * r2).exp()
     if ket is None:
@@ -92,4 +98,4 @@ def bosonic_comb(
     mean = centers.to(weights.dtype).reshape(1, -1, 2, 1).expand(batch, -1, -1, -1).contiguous()
     cov = torch.eye(2, device=t.device, dtype=t.dtype) * (unit**2 * t / 2)
     cov = cov.expand(batch, 1, 2, 2).contiguous()
-    return BosonicState([cov, mean, weights], cutoff=cutoff)
+    return QECBosonicState([cov, mean, weights], cutoff=cutoff)

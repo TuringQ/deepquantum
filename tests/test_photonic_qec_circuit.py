@@ -1,0 +1,101 @@
+"""Preserve QEC calibration and exact loss derivatives across native circuit calls."""
+
+import pytest
+import torch
+
+import deepquantum.photonic as dqp
+from deepquantum.photonic.qec import GKPResource, bosonic_to_bargmann, circuit_output, gkp_quality
+
+DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_circuit_output_batched_loss_gradients(device, backend):
+    # A coherent input remains coherent with <n> = |alpha|^2 T1 T2.
+    # Each stage has a different fully attenuated batch element.
+    first = dqp.QumodeCircuit(1, 'vac', backend=backend, den_mat=True)
+    first.d(0, 0.5, 0.0)
+    first.loss_t(0, inputs=0.5, encode=True)
+    t1 = torch.tensor([[0.0], [0.52], [0.5]], dtype=torch.double, device=device, requires_grad=True)
+    t2 = torch.tensor([[0.6], [0.0], [0.4]], dtype=torch.double, device=device, requires_grad=True)
+    first.to(device=device, dtype=torch.double)(t1)
+    intermediate = circuit_output(first)
+    second = dqp.QumodeCircuit(1, intermediate)
+    second.loss_t(0, inputs=0.5, encode=True)
+    second.to(device=device, dtype=torch.double)(t2)
+    out = circuit_output(second)
+    photons = gkp_quality(out)['photon_mean'].sum()
+    torch.testing.assert_close(photons, (0.25 * t1 * t2).sum(), atol=1e-12, rtol=0)
+    grads = torch.autograd.grad(photons, (t1, t2))
+    torch.testing.assert_close(grads, (0.25 * t2, 0.25 * t1), atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_circuit_output_reference_frequencies(device, backend):
+    source = GKPResource('qunaught', squeezing_db=8, backend=backend, cutoff=20, max_memory='1MiB').to(device)
+    circuit = dqp.QumodeCircuit(1, source.state)
+    circuit.ps(0, 0.0)
+    circuit.to(device=device, dtype=torch.double)()
+    out = circuit_output(circuit)
+    assert out is not source.state and out is not circuit.state
+    assert out.cutoff == 20 and out._max_memory == source.max_memory and out._gkp_finite
+    if backend == 'bargmann':
+        assert not out._is_gkp_grid()
+        assert source.state._is_gkp_grid()
+    torch.testing.assert_close(gkp_quality(out)['stabilizers'], source.quality()['stabilizers'])
+
+
+@pytest.mark.parametrize('use_resource', [True, False])
+def test_circuit_output_explicit_source_and_budget(use_resource):
+    original = GKPResource('qunaught', squeezing_db=8, backend='bosonic', cutoff=20)
+    source = GKPResource(original.state, backend='bosonic', max_memory=original.estimate_dm_bytes() - 1)
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    circuit.ps(0, 0.0)
+    circuit.double()(state=source.state)
+    out = circuit_output(circuit, source=source if use_resource else source.state)
+    assert out.cutoff == 20 and out._gkp_scale == source.state._gkp_scale
+    torch.testing.assert_close(gkp_quality(out)['stabilizers'], source.quality()['stabilizers'])
+    with pytest.raises(MemoryError, match='max_memory'):
+        bosonic_to_bargmann(out)
+
+
+def test_circuit_output_keeps_stricter_density_budget():
+    source = GKPResource('qunaught', squeezing_db=8, backend='bargmann', cutoff=20, max_memory='1MiB')
+    density = source.to_dm(max_memory='128KiB')
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=True)
+    circuit.ps(0, 0.0)
+    circuit.double()(state=density)
+    out = circuit_output(circuit, source=source)
+    assert out.den_mat and out.cutoff == 20 and out._max_memory == 128 * 1024
+    torch.testing.assert_close(gkp_quality(out)['stabilizers'], source.quality()['stabilizers'])
+
+
+def test_circuit_output_keeps_protected_weights():
+    ket = GKPResource('0', squeezing_db=9, amp_cutoff=0.15, backend='bargmann')
+    initial = GKPResource(ket.state, backend='bosonic')
+    circuit = dqp.QumodeCircuit(1, initial.state)
+    circuit.ps(0, 0.0)
+    circuit.double()()
+    with pytest.raises(ValueError, match='weights would underflow'):
+        circuit_output(circuit).float()
+    assert initial.state.weight.dtype == torch.cdouble
+
+
+def test_circuit_output_rejects_missing_or_incompatible_results(monkeypatch):
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bosonic', cutoff=2)
+    circuit.ps(0, 0.0)
+    with pytest.raises(ValueError, match='state mode'):
+        circuit_output(circuit)
+    gaussian = dqp.QumodeCircuit(1, 'vac', backend='gaussian', cutoff=2)
+    gaussian.ps(0, 0.0)
+    gaussian()
+    with pytest.raises(ValueError, match='state mode'):
+        circuit_output(gaussian)
+    circuit()
+    with pytest.raises(TypeError, match='source'):
+        circuit_output(circuit, source='vac')
+    monkeypatch.setattr(dqp, 'hbar', 2 * dqp.hbar)
+    with pytest.raises(ValueError, match='units changed'):
+        circuit_output(circuit)

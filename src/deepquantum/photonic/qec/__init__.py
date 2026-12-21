@@ -1,5 +1,7 @@
 """Grid-state resources for photonic GKP quantum error correction."""
 
+from ._circuit import circuit_output
+from ._state import QECBargmannState, QECBosonicState
 from .bridge import bargmann_to_bosonic, bosonic_to_bargmann
 from .factorized import FactorizedBell
 from .ideal import IdealGKPState

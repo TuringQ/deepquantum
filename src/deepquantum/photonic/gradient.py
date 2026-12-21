@@ -18,22 +18,6 @@ _Fields = list[tuple[torch.Tensor, torch.Tensor]]
 _recording: ContextVar[_Fields | None] = ContextVar('loss_fields', default=None)
 
 
-def _can_specialize(value: torch.Tensor) -> bool:
-    """Allow value-dependent shortcuts only without derivatives or implicit batch levels."""
-    # A vmap level forbids scalar reads, and forward AD can carry a nonzero
-    # tangent even when the primal is zero and requires_grad is false.
-    if value.requires_grad or torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
-        return False
-    # jvp also wraps constant labels. They have no tangent and their known
-    # zeros still define the spacing of a logical-zero Bell input.
-    functorch = torch._C._functorch
-    while functorch.is_functorch_wrapped_tensor(value):
-        if functorch.is_batchedtensor(value):
-            return False
-        value = functorch.get_unwrapped(value)
-    return True
-
-
 def _coupling_fields(theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return cos(theta/2) and sin(theta/2), with the exact field zero and angle derivatives at pi."""
     full_loss = theta == torch.pi
@@ -209,18 +193,6 @@ def _attach(value: Any, fields: _Fields) -> Any:
     return value
 
 
-def _collect_loss_fields(states) -> _Fields:
-    """Collect each signed field once, including shared inputs and batch views."""
-    return list({id(pair[0]): pair for state in states for pair in getattr(state, '_loss_fields', ())}.values())
-
-
-def _inherit_loss_fields(state) -> None:
-    """Continue a differentiable loss calculation from a previous CV circuit."""
-    fields = _recording.get()
-    if fields is not None:
-        fields.extend(getattr(state, '_loss_fields', ()))
-
-
 def _record_loss_fields(forward: Callable) -> Callable:
     @wraps(forward)
     def run(circuit: Any, *args: Any, **kwargs: Any) -> Any:
@@ -242,18 +214,7 @@ def _record_loss_fields(forward: Callable) -> Callable:
         if parent is not None:
             parent.extend(fields)
             return value
-        result = _attach(value, fields)
-        if fields and circuit.backend == 'bosonic' and isinstance(value, list):
-            # A Bosonic circuit returns separate tensors. When they are reassembled
-            # into a state, differentiate the final observable once, not each input.
-            for i, (raw, output) in enumerate(zip(value, result, strict=True)):
-                if output is not raw:
-                    # circuit.state retains the unwrapped graph. Tag a view,
-                    # never a tensor that may still belong to the caller.
-                    value[i] = raw.view_as(raw)
-                    value[i]._loss_fields = output._loss_fields = fields
-                    output._loss_input = raw
-        return result
+        return _attach(value, fields)
 
     return run
 

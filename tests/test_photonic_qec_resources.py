@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
-from deepquantum.photonic.qec import GKPResource, IdealGKPState, gkp_bell
+from deepquantum.photonic.qec import GKPResource, IdealGKPState, QECBargmannState, gkp_bell
 
 
 @pytest.fixture(autouse=True)
@@ -236,7 +236,7 @@ def test_external_input_checks():
 def test_unmodified_fock_import_roundtrip_and_gradient():
     data = torch.arange(1, 32, dtype=torch.double, requires_grad=True)
     rho = torch.diag(data / data.sum())
-    state = dqp.BargmannState(rho, nmode=1, den_mat=True, cutoff=31)
+    state = QECBargmannState(rho, nmode=1, den_mat=True, cutoff=31)
     actual = state.to_fock()[0]
     torch.testing.assert_close(actual, rho.to(torch.cdouble))
     observed = torch.autograd.grad(actual[0, 0].real, data, retain_graph=True)[0]

@@ -49,7 +49,7 @@ from .gate import (
     Squeezing2,
     UAnyGate,
 )
-from .gradient import _inherit_loss_fields, _loss_readout, _physical_probability, _record_loss_fields
+from .gradient import _loss_readout, _physical_probability, _record_loss_fields
 from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
@@ -739,8 +739,6 @@ class QumodeCircuit(Operation):
                 state = GaussianState(state=state, nmode=nmode, cutoff=self.cutoff)
             elif self.backend == 'bosonic':
                 state = BosonicState(state=state, nmode=nmode, cutoff=self.cutoff)
-        if self.backend == 'bosonic':
-            _inherit_loss_fields(state)
         cov, mean = state.cov, state.mean
         if (
             self.backend == 'gaussian'
