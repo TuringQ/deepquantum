@@ -21,6 +21,7 @@ from ._comb_sums import (
 from ._diagnostics import _xxpp_frequencies
 from ._grid import damping
 from ._state import _memory_bytes, _min_memory
+from .capacity import check_memory, estimate_bargmann_bytes
 
 
 def _bell_inputs(squeezing_db, method):
@@ -323,16 +324,15 @@ class FactorizedBell(nn.Module):
 
     def estimate_dm_bytes(self) -> int:
         """Count a hypothetical dense double precision density before any range clipping."""
-        return math.prod(self.input_components) ** 2 * (4**2 + 4 + 1) * 16
+        return estimate_bargmann_bytes(2, math.prod(self.input_components), den_mat=True)
 
     def to_bargmann(self, *, max_memory: int | str | None = None) -> BargmannState:
         """Materialize a native ket, rejecting any further truncation by the kernel dtype."""
         from ._bell import gkp_bell
 
         budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
-        size = math.prod(self.input_components) * (2**2 + 2 + 1) * 16
-        if budget is not None and size > budget:
-            raise MemoryError(f'Bell ket requires {size} bytes, exceeding max_memory={budget}')
+        size = estimate_bargmann_bytes(2, math.prod(self.input_components))
+        check_memory('bell.to_bargmann', size, budget, 'Bell ket')
         radius2 = _input_pitch(self.method) ** 2 * sum((n // 2) ** 2 for n in self.input_components)
         if radius2 > -math.log(torch.finfo(self.width.dtype).tiny):
             raise ValueError('This Bell support exceeds double precision. Keep the factorized state')

@@ -18,8 +18,9 @@ from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
 from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
 from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
+from .capacity import QECMemoryError
 from .ideal import IdealGKPState
-from .tomography import TomographyRecord
+from .tomography import TomographyRecord, _aligned_square, _restore_tomography, _tomography_record
 
 _SQUARE = (2 * math.sqrt(math.pi),) * 2
 _QUNAUGHT = (math.sqrt(2 * math.pi),) * 2
@@ -62,7 +63,8 @@ def gkp_quality(
         state: Normalized single-mode resource, optionally batched.
         frequencies: Frequencies of q and p modular observables in canonical units
             (vacuum variance 1/2). Defaults to the prepared grid or the square
-            qubit value :math:`2\sqrt{\pi}` for unlabelled external inputs.
+            qubit value :math:`2\sqrt{\pi}` for unlabelled external inputs. Explicit
+            frequencies are required for unaligned tomography.
 
     Returns:
         Complex expectations of exp(i k q) and exp(i k p), equivalent Gaussian
@@ -74,6 +76,9 @@ def gkp_quality(
     if not isinstance(state, (BosonicState, BargmannState)) or state.nmode != 1:
         raise ValueError('Grid diagnostics require one mode')
     if frequencies is None:
+        saved = getattr(state, '_tomography', None)
+        if saved is not None and not _aligned_square(saved[1]):
+            raise ValueError('Specify calibrated frequencies for diagnostics of an unaligned reconstruction')
         frequencies = getattr(state, '_gkp_frequencies', _SQUARE)
     return _quality(as_qec(state), frequencies)
 
@@ -89,8 +94,15 @@ def _quality(state, frequencies) -> dict:
         freq = _frequencies(frequencies, state.vec_b)
         stabilizers, mean, var = _kernel_moments(state, freq)
     contrast = stabilizers.abs()
-    if not (torch.isfinite(contrast) & (contrast <= 1 + 100 * torch.finfo(freq.dtype).eps)).all():
-        raise ValueError('Invalid stabilizer magnitude. Check normalization and numerical precision')
+    # Only the final moments must be physical. Individual coherent cross terms
+    # may carry signed or complex weights. Keep a single device synchronization.
+    tol = 100 * torch.finfo(freq.dtype).eps
+    valid = (torch.isfinite(contrast) & (contrast <= 1 + tol)).all()
+    physical = torch.isfinite(mean) & torch.isfinite(var) & (mean >= -tol) & (var >= -tol * (1 + mean.square()))
+    if not (valid & physical.all()):
+        if not valid:
+            raise ValueError('Invalid stabilizer magnitude. Check normalization and numerical precision')
+        raise ValueError('Invalid photon number mean or variance. Check state positivity and numerical precision')
     log_width = -2 * contrast.clamp_max(1).log()
     return {
         'stabilizers': stabilizers,
@@ -114,6 +126,14 @@ def _check_bosonic(state: BosonicState) -> torch.Tensor:
         raise ValueError('Gaussian sum has incompatible component counts')
     batch = torch.broadcast_shapes(mean.shape[:1], weight.shape[:1])[0]
     return weight.to(torch.promote_types(weight.dtype, cov.dtype)).sum(-1).expand(batch)
+
+
+def _conversion_failure(error: Exception) -> dict:
+    """Keep diagnostics without retaining an exception traceback or its tensor graph."""
+    info = {'status': 'failed', 'error_type': type(error).__name__, 'error': str(error)}
+    if isinstance(error, QECMemoryError):
+        info.update(vars(error))
+    return info
 
 
 class GKPResource(nn.Module):
@@ -147,7 +167,7 @@ class GKPResource(nn.Module):
             photon mean and variance against a finer position comb. A numerical convergence
             check for generated grids, not a bound on future circuit outputs.
         max_memory: Optional dense state size limit in bytes or e.g. '8GiB'. Does not
-            include temporary tensors or autograd. Propagates through Bargmann products.
+            include temporary tensors or autograd. Propagates through QEC tensor products.
         frequencies: Optional pair of fixed, calibrated diagnostic frequencies for
             an external resource. Direct queries can override them.
         strict_precision: Reject precision-induced support truncation when preparing
@@ -193,6 +213,7 @@ class GKPResource(nn.Module):
         self.metadata: dict[str, Any] = {'hbar': dqp.hbar, 'kappa': dqp.kappa, 'task': task}
         self._unit_scale = None
         self.conversions = []
+        self.last_conversion: dict | None = None
         self.max_memory = _memory_bytes(max_memory)
         if force_bargmann:
             backend = 'bargmann'
@@ -228,12 +249,12 @@ class GKPResource(nn.Module):
                 or orthonormalize
             ):
                 raise ValueError('Cannot change damping, cutoff, accuracy or encoding of an external input')
-            if isinstance(state, TomographyRecord):
+            if (record := _tomography_record(state)) is not None:
                 if probability is not None or event is not None:
                     raise ValueError('Use the preparation record supplied by tomography')
-                self.metadata.update(state.metadata)
-                probability = state.probability
-                state = state.for_qec()
+                state = record.for_qec()
+                self.metadata.update(record.metadata)
+                probability = record.probability
             else:
                 self.metadata.update(event=event)
             probability = self._external(state, backend, probability, frequencies)
@@ -244,6 +265,8 @@ class GKPResource(nn.Module):
             if self.state is not state:
                 self.state._gkp_scale = self._unit_scale
         self.register_buffer('probability', probability)
+        if isinstance(self.state, BargmannState) and self.state.den_mat:
+            self.register_load_state_dict_post_hook(_restore_tomography)
 
     @classmethod
     def batch(cls, states: list[str | tuple] | tuple | torch.Tensor, **kwargs) -> 'GKPResource':
@@ -395,28 +418,45 @@ class GKPResource(nn.Module):
         return as_qec(self.state).estimate_dm_bytes()
 
     def to_dm(self, reason: str = 'explicit', *, max_memory: int | str | None = None) -> BargmannState:
-        """Get a Bargmann density kernel and log promotions without replacing the source."""
+        """Get a Bargmann density without replacing the source.
+
+        Successful promotions append to ``conversions``. The transient
+        ``last_conversion`` also reports failed attempts and unchanged inputs.
+        """
         state = self.state
+        bosonic = isinstance(state, BosonicState)
         if isinstance(state, IdealGKPState):
-            raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
-        budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
-        if isinstance(state, BosonicState):
-            _check_units(state, self._unit_scale)
-            if budget is not None and self.estimate_dm_bytes() > budget:
-                raise MemoryError(f'Bargmann density requires {self.estimate_dm_bytes()} bytes, exceeding max_memory')
-            dm = bosonic_to_bargmann(state)
-            dm._max_memory = budget
-            self.conversions.append(('bosonic', 'dm', reason, state.weight.shape[-1], dm.polyexp.nlin))
+            source, terms = 'ideal', None
+        elif bosonic:
+            source, terms = 'bosonic', state.weight.shape[-1]
         else:
-            dm = state if state.den_mat else as_qec(state).to_dm(max_memory=budget)
-            if not state.den_mat:
-                self.conversions.append(('ket', 'dm', reason, state.polyexp.nlin, dm.polyexp.nlin))
+            source, terms = 'dm' if state.den_mat else 'ket', state.polyexp.nlin
+        report = dict(stage='resource.to_dm', source=source, target='dm', reason=reason, input_components=terms)
+        self.last_conversion = report
+        try:
+            if source == 'ideal':
+                raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
+            budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
+            if bosonic:
+                _check_units(state, self._unit_scale)
+                dm = bosonic_to_bargmann(state, max_memory=budget)
+            else:
+                dm = state if state.den_mat else as_qec(state).to_dm(max_memory=budget)
+        except (MemoryError, ValueError, RuntimeError) as exc:
+            report.update(_conversion_failure(exc))
+            raise
+        report.update(status='unchanged' if dm is state else 'success', output_components=dm.polyexp.nlin)
+        if dm is not state:
+            self.conversions.append((source, 'dm', reason, terms, dm.polyexp.nlin))
         return dm
 
     def for_circuit(self, *, loss: bool = False) -> BargmannState | BosonicState:
         """Return a native circuit input, promoting only a Bargmann ket for a lossy circuit."""
         if isinstance(self.state, IdealGKPState):
             raise ValueError('A native circuit requires explicit epsilon_reg for an ideal grid')
+        saved = getattr(self.state, '_tomography', None)
+        if saved is not None and not _aligned_square(saved[1]):
+            raise ValueError('QEC requires an aligned square lattice')
         if loss and isinstance(self.state, BargmannState):
             return self.to_dm('loss')
         if isinstance(self.state, BosonicState):
@@ -487,6 +527,7 @@ class GKPResource(nn.Module):
         self._check_record(record)
         self.metadata = record['metadata'].copy()
         self.conversions = list(record['conversions'])
+        self.last_conversion = None
         self.max_memory = _min_memory(self.max_memory, record['max_memory'])
         if not isinstance(self.state, IdealGKPState):
             self.state.cutoff = record['cutoff']
@@ -495,6 +536,8 @@ class GKPResource(nn.Module):
             self.state._max_memory = self.max_memory
         if isinstance(self.state, BargmannState):
             self.state._gkp_grid = record['grid']
+            # The incoming record supersedes the receiving kernel's provenance.
+            self.state.__dict__.pop('_tomography', None)
         if isinstance(self.state, BosonicState):
             self._unit_scale = record['unit_scale']
             if hasattr(self.state, '_gkp_scale'):

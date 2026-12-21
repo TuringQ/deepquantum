@@ -12,6 +12,7 @@ from ..moments import quadrature_moments_from_raw, quadrature_weight
 from ..state import BargmannState
 from ._kernel import _can_specialize
 from ._state import QECBargmannState
+from .capacity import check_memory, estimate_bargmann_bytes
 
 _LABELS = {'0': (1, 0), '1': (0, 1), '+': (1, 1), '-': (1, -1), '+i': (1, 1j), '-i': (1, -1j)}
 
@@ -167,9 +168,8 @@ def damped_comb(
     # The dense single-mode ket has one A, b and c per peak and probe.
     # Check the exact support before expanding the coefficient table.
     if max_memory is not None:
-        size = 3 * x.numel() * mass.numel() * weights.element_size()
-        if size > max_memory:
-            raise MemoryError(f'bargmann grid requires {size} bytes, exceeding max_memory={max_memory}')
+        size = estimate_bargmann_bytes(1, x.numel(), batch=mass.numel(), dtype=weights.dtype)
+        check_memory('bargmann.prepare', size, max_memory, 'Bargmann grid')
     if not ((mass > 0) & torch.isfinite(mass)).all():
         raise ValueError('GKP comb has zero or nonfinite norm at this precision')
     if ket is not None:

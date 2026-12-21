@@ -92,8 +92,17 @@ class IdealGKPState(nn.Module):
         shift = self.displacement[axis]
         rho = self.logical_dm
         spacing = sqrt(2 * torch.pi if rho is None else torch.pi)
-        cells = (shift / spacing + 0.5).floor()
-        remainder = (shift - cells * spacing).expand(shots)
+        # Compare in physical units. Adding 0.5 to the quotient can round
+        # the left neighbor of a half cell onto the boundary.
+        left = (shift / spacing).floor()
+        middle = left + 0.5
+        offset = shift - middle * spacing
+        cells = left + (offset >= 0)
+        # Use the nearer origin to retain tiny displacements at a cell center
+        # and return exactly -spacing/2 at a tie, even several cells from zero.
+        centered = shift - cells * spacing
+        remainder = torch.where(offset.abs() < centered.abs(), offset + (middle - cells) * spacing, centered)
+        remainder = remainder.expand(shots)
         parity = corrected = None
         if rho is not None:
             prob = rho[1, 1].real if axis == 0 else 0.5 - rho[0, 1].real

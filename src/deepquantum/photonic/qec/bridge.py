@@ -9,6 +9,7 @@ import deepquantum.photonic as dqp
 from ..bargmann import BargmannPolyExp
 from ..state import BargmannState, BosonicState
 from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
+from .capacity import check_memory, dense_kernel_bytes
 
 
 def _copy_calibration(source, result):
@@ -59,16 +60,22 @@ def _weight(coeff: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def _bosonic_kernel_dtype(state: BosonicState) -> torch.dtype:
+    """Include integer inputs using the same promotion as the analytic bridge."""
+    dtype = torch.promote_types(torch.promote_types(state.cov.dtype, state.mean.dtype), state.weight.dtype)
+    return torch.promote_types(dtype, torch.complex64)
+
+
 def _bosonic_dm_bytes(state: BosonicState) -> int:
     """Size of the broadcast Bargmann density, without building its buffers."""
     cov, mean, weight = state.cov, state.mean, state.weight
     batch, terms = torch.broadcast_shapes(cov.shape[:2], mean.shape[:2], weight.shape)
-    width = max(t.real.element_size() for t in (cov, mean, weight))
+    width = _bosonic_kernel_dtype(state).itemsize
     n = 2 * state.nmode
-    return batch * terms * (n * n + n + 1) * 2 * width
+    return dense_kernel_bytes(batch, terms, n, 1, width)
 
 
-def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
+def bosonic_to_bargmann(state: BosonicState, *, max_memory: int | str | None = None) -> BargmannState:
     r"""Convert a BosonicState (including GKPState) to a Bargmann density kernel.
 
     Each term retains its complex weight and mean. With the unitary basis change
@@ -87,6 +94,7 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
 
     Args:
         state: Gaussian sum in xxpp order, using the current photonic units.
+        max_memory: Limit on the dense output, combined with the input budget.
 
     Raises:
         ValueError: Covariances are not real symmetric positive definite, or
@@ -94,13 +102,12 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     """
     _check_units(state)
     cov, mean, weight = state.cov, state.mean, state.weight
-    dtype = torch.promote_types(torch.promote_types(cov.dtype, mean.dtype), weight.dtype)
-    if (budget := getattr(state, '_max_memory', None)) is not None:
-        size = _bosonic_dm_bytes(state)
-        if size > budget:
-            raise MemoryError(f'Bargmann density requires {size} bytes, exceeding max_memory={budget}')
+    dtype = _bosonic_kernel_dtype(state)
+    budget = _min_memory(getattr(state, '_max_memory', None), _memory_bytes(max_memory))
+    if budget is not None:
+        check_memory('bosonic.to_bargmann', _bosonic_dm_bytes(state), budget, 'Bargmann density')
     scale = 2 * dqp.kappa**2 / dqp.hbar
-    x = mean.to(dtype) * math.sqrt(scale) + 0j
+    x = mean.to(dtype) * math.sqrt(scale)
     tol = 100 * torch.finfo(x.real.dtype).eps
     if cov.is_complex() or not torch.allclose(cov, cov.mT, atol=tol, rtol=tol):
         raise ValueError('Bosonic components require real symmetric covariance matrices')
@@ -125,7 +132,9 @@ def bosonic_to_bargmann(state: BosonicState) -> BargmannState:
     # BosonicState permits one shared covariance for all terms, e.g. for GKP states.
     shape = coeff_c.shape
     poly = BargmannPolyExp(mat_a.expand(*shape, -1, -1), vec_b.expand(*shape, -1), coeff_c)
-    return _copy_calibration(state, QECBargmannState(poly, den_mat=True, cutoff=state.cutoff))
+    result = _copy_calibration(state, QECBargmannState(poly, den_mat=True, cutoff=state.cutoff))
+    result._max_memory = budget
+    return result
 
 
 def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = None) -> BosonicState:
@@ -153,8 +162,7 @@ def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = 
         # Each term has a real covariance, a complex mean and a complex weight.
         n = 2 * dm.nmode
         size = dm.coeff_c.numel() * (n * n + 2 * n + 2) * dm.mat_a.real.element_size()
-        if size > budget:
-            raise MemoryError(f'Bosonic state requires {size} bytes, exceeding max_memory={budget}')
+        check_memory('bargmann.to_bosonic', size, budget, 'Bosonic state')
     if not state.den_mat and bool((dm.coeff_c.count_nonzero(1) != state.coeff_c.count_nonzero(1).square()).any()):
         raise ValueError('Ket outer product underflow; use higher precision or keep the original ket')
     scale = 2 * dqp.kappa**2 / dqp.hbar

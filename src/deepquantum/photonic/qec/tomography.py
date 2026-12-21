@@ -2,9 +2,10 @@
 
 import math
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any
 
 import torch
@@ -15,6 +16,22 @@ from ..state import BargmannState
 from ._state import QECBargmannState
 
 _Event = tuple[int, ...]
+_PROVENANCE = {
+    'source',
+    'reference_plane',
+    'lattice',
+    'phase',
+    'offset',
+    'basis',
+    'cutoff',
+    'mode_order',
+    'events',
+    'fractions',
+    'validation',
+    'sample_count',
+    'hbar',
+    'kappa',
+}
 
 
 @dataclass(frozen=True)
@@ -31,10 +48,85 @@ class TomographyRecord:
 
     def for_qec(self) -> BargmannState:
         """Return the reconstructed state only for an explicitly aligned square lattice."""
-        info = self.metadata
-        if info['lattice'] != 'square' or info['phase'] != 0 or tuple(info['offset']) != (0, 0):
+        # Changing the public metadata does not physically adapt the measured kernel.
+        saved = getattr(self.state, '_tomography', None)
+        info = self.metadata if saved is None else saved[1]
+        if not _aligned_square(info):
             raise ValueError('QEC requires an aligned square lattice. Model any adaptation and its loss explicitly.')
         return self.state
+
+
+def _aligned_square(info: dict) -> bool:
+    return info['lattice'] == 'square' and info['phase'] == 0 and tuple(info['offset']) == (0, 0)
+
+
+def _tomography_record(value) -> TomographyRecord | None:
+    """Recover the measured calibration without overwriting live GKPResource options."""
+    record = value if isinstance(value, TomographyRecord) else None
+    state = record.state if record is not None else value
+    saved = getattr(state, '_tomography', None)
+    if saved is None:
+        if record is None:
+            return None
+        saved = record.probability, record.metadata
+    probability, source = saved
+    info = deepcopy({key: source[key] for key in source.keys() & _PROVENANCE})
+    for key in ('hbar', 'kappa'):
+        if key in info:
+            info['source_' + key] = info.pop(key)
+    if record is not None:
+        extra = {key: value for key, value in record.metadata.items() if key not in _PROVENANCE}
+        if extra:
+            info['source_metadata'] = extra
+    return TomographyRecord(state, probability, info)
+
+
+def _restore_tomography(resource, incompatible_keys) -> None:
+    """Recover provenance after a native receiver or a legacy kernel has loaded its buffers."""
+    info = resource.metadata
+    if info.get('basis') != 'fock' or 'validation' not in info:
+        return
+    for key in ('hbar', 'kappa'):
+        if 'source_' + key not in info:
+            # Older resource records combined source and simulation units.
+            info['source_' + key] = info[key]
+            info[key] = getattr(dqp, key)
+    if not hasattr(resource.state, '_tomography'):
+        source = deepcopy({key: info[key] for key in _PROVENANCE})
+        source.update(hbar=info['source_hbar'], kappa=info['source_kappa'])
+        probability = resource.probability
+        resource.state._tomography = (None if probability is None else probability.item(), source)
+
+
+def _calibration(metadata: Mapping[str, Any] | None) -> dict:
+    """Normalize source scalars and coordinates to checkpoint-safe Python values."""
+    info = dict(metadata or {})
+    for key, default in (('hbar', dqp.hbar), ('kappa', dqp.kappa), ('phase', 0.0)):
+        value = info.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+            raise ValueError(f'{key} must be a finite real number')
+        if key != 'phase' and value <= 0:
+            raise ValueError(f'{key} must be positive')
+        info[key] = float(value)
+    try:
+        offset = tuple(info.get('offset', (0.0, 0.0)))
+        mode_order = tuple(info.get('mode_order', (0,)))
+    except TypeError as exc:
+        raise ValueError('Expected sequences for offset and mode_order') from exc
+    if len(offset) != 2 or any(isinstance(x, bool) or not isinstance(x, Real) or not math.isfinite(x) for x in offset):
+        raise ValueError('offset must contain two finite real coordinates')
+    if len(mode_order) != 1:
+        raise ValueError('mode_order must identify exactly one source mode')
+    count = info.get('sample_count')
+    for key, value in (('mode_order', mode_order[0]), ('sample_count', count)):
+        if key == 'sample_count' and value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+            raise ValueError(f'{key} requires a nonnegative integer')
+    info['offset'] = tuple(map(float, offset))
+    info['mode_order'] = (int(mode_order[0]),)
+    info['sample_count'] = None if count is None else int(count)
+    return info
 
 
 def _validate_density(rho: torch.Tensor, atol: float | None) -> tuple[torch.Tensor, dict]:
@@ -67,7 +159,7 @@ def _validate_density(rho: torch.Tensor, atol: float | None) -> tuple[torch.Tens
         'hermitian_error': hermitian_error,
         'min_eigenvalue': minimum,
         'max_correction': (matrix - rho).abs().max().item(),
-        'atol': atol,
+        'atol': float(atol),
     }
 
 
@@ -97,8 +189,11 @@ def import_tomography(
             an unlabelled input when a single density matrix is supplied.
         probabilities: Absolute probabilities for the selected disjoint events, when known.
         weights: Relative mixture weights if the absolute preparation rate is unknown.
-        metadata: Additional provenance such as version, sample counts, detector order, source
-            units, phase in radians and the (q, p) offset. Phase and offset default to zero.
+        metadata: Source hbar and kappa (positive), phase in radians and (q, p) offset
+            (default zero), single source mode index in mode_order and optional sample_count.
+            GKPResource records the units as source_hbar and source_kappa. Other annotations
+            such as the dataset version are available under source_metadata when passing
+            the full record. The bare state retains only the validated preparation fields.
         atol: Absolute tolerance for trace, Hermiticity and positivity. Accepted matrices are
             symmetrized, projected onto the positive cone and normalized.
 
@@ -115,8 +210,9 @@ def import_tomography(
         >>> record.state.to_fock().shape
         torch.Size([1, 2, 2])
     """
-    if not source or not reference_plane or not lattice:
+    if any(not isinstance(key, str) or not key.strip() for key in (source, reference_plane, lattice)):
         raise ValueError('Specify source, reference_plane and lattice')
+    info = _calibration(metadata)
     events = tuple(events)
     if any(not isinstance(e, tuple) or any(not isinstance(n, Integral) or n < 0 for n in e) for e in events):
         raise ValueError('Each detector event must be a tuple of nonnegative counts')
@@ -148,21 +244,19 @@ def import_tomography(
         raise ValueError('Selected matrices must share a cutoff and device')
     rho = sum(w * m for w, m in zip(fractions, matrices, strict=True))
     state = QECBargmannState(rho, nmode=1, cutoff=rho.shape[0], den_mat=True)
-    info = {'phase': 0.0, 'offset': (0.0, 0.0), 'hbar': dqp.hbar, 'kappa': dqp.kappa, 'sample_count': None}
-    info.update(metadata or {})
-    if isinstance(info['sample_count'], Integral):
-        info['sample_count'] = int(info['sample_count'])
     if info.get('basis', 'fock') != 'fock' or info.get('cutoff', state.cutoff) != state.cutoff:
         raise ValueError('Metadata must agree with the Fock basis and matrix cutoff')
-    info.setdefault('mode_order', (0,))
     info.update(
-        source=source,
-        reference_plane=reference_plane,
-        lattice=lattice,
+        source=str(source),
+        reference_plane=str(reference_plane),
+        lattice=str(lattice),
         basis='fock',
         cutoff=state.cutoff,
         events=events,
         fractions=tuple(fractions),
         validation=checks,
     )
-    return TomographyRecord(state, total if probabilities is not None else None, info)
+    probability = total if probabilities is not None else None
+    # Keep a small independent snapshot, never a reference cycle back to the state.
+    state._tomography = probability, deepcopy({key: info[key] for key in _PROVENANCE})
+    return TomographyRecord(state, probability, info)

@@ -22,6 +22,7 @@ from ..moments import (
 )
 from ..state import BargmannState, BosonicState, FockState
 from ._kernel import _can_specialize, _is_fock_lift, scaled_contract
+from .capacity import check_memory, dense_kernel_bytes
 
 
 def _memory_bytes(max_memory: int | str | None) -> int | None:
@@ -67,7 +68,7 @@ class _KernelState:
     _max_memory: int | None = None
 
     def _inherit_metadata(self, state):
-        for key in ('_gkp_finite', '_max_memory', '_gkp_frequencies', '_gkp_scale', '_loss_fields'):
+        for key in ('_gkp_finite', '_max_memory', '_gkp_frequencies', '_gkp_scale', '_loss_fields', '_tomography'):
             if hasattr(state, key):
                 setattr(self, key, getattr(state, key))
 
@@ -84,6 +85,8 @@ class _KernelState:
                 record['gkp_frequencies'] = self._gkp_frequencies
             if hasattr(self, '_gkp_scale'):
                 record['gkp_scale'] = self._gkp_scale
+            if hasattr(self, '_tomography'):
+                record['tomography'] = self._tomography
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
         from ._checkpoint import check_buffers, prepare_buffers
@@ -100,6 +103,10 @@ class _KernelState:
             self._gkp_frequencies = local_metadata['gkp_frequencies']
         if 'gkp_scale' in local_metadata:
             self._gkp_scale = local_metadata['gkp_scale']
+        if 'tomography' in local_metadata:
+            self._tomography = local_metadata['tomography']
+        elif all(prefix + key in state_dict for key in self._buffers):
+            self.__dict__.pop('_tomography', None)
 
 
 class QECBargmannState(_KernelState, BargmannState):
@@ -185,6 +192,8 @@ class QECBargmannState(_KernelState, BargmannState):
         """Reindexing, unlike optical evolution, leaves the prepared lattice intact."""
         result = self._new(polyexp)
         result._fock_input_size = self._fock_input_size
+        if hasattr(self, '_tomography'):
+            result._tomography = self._tomography
         if hasattr(self, '_gkp_frequencies'):
             result._gkp_frequencies = self._gkp_frequencies
         result._gkp_grid = self._gkp_grid
@@ -199,10 +208,25 @@ class QECBargmannState(_KernelState, BargmannState):
     def _cat_batch(states: list[BargmannState]) -> 'QECBargmannState':
         """Preserve the strictest guard and any shared calibration across a batch."""
         states = [as_qec(state) for state in states]
+        provenance = getattr(states[0], '_tomography', None)
+        if any(getattr(s, '_tomography', None) != provenance for s in states[1:]):
+            raise ValueError('Cannot combine different tomography records into a single calibration')
+        budget = _min_memory(*(s._max_memory for s in states))
+        if budget is not None:
+            # Native concatenation pads terms and each polynomial axis independently.
+            naux = max(s.polyexp.naux for s in states)
+            shapes = [(*s.coeff_c.shape[1:], *((1,) * (naux - s.polyexp.naux))) for s in states]
+            terms, *aux = map(max, zip(*shapes, strict=True))
+            batch = sum(s.mat_a.shape[0] for s in states)
+            width = max(s.mat_a.element_size() for s in states)
+            size = dense_kernel_bytes(batch, terms, states[0].polyexp.nfree + naux, math.prod(aux), width)
+            check_memory('bargmann.cat_batch', size, budget, 'Bargmann batch')
         result = BargmannState._cat_batch(states)
+        if provenance is not None:
+            result._tomography = provenance
         if fields := _collect_loss_fields(states):
             result._loss_fields = fields
-        result._max_memory = _min_memory(*(s._max_memory for s in states))
+        result._max_memory = budget
         result._gkp_finite = any(s._gkp_finite for s in states)
         freq = getattr(states[0], '_gkp_frequencies', None)
         if freq is not None and all(getattr(s, '_gkp_frequencies', None) == freq for s in states):
@@ -218,7 +242,7 @@ class QECBargmannState(_KernelState, BargmannState):
             terms *= state.mat_a.shape[1] ** copies
             nvar += copies * state.mat_a.shape[-1]
             orders *= math.prod(state.coeff_c.shape[2:]) ** copies
-        return batch * terms * (nvar**2 + nvar + orders) * self.mat_a.element_size()
+        return dense_kernel_bytes(batch, terms, nvar, orders, self.mat_a.element_size())
 
     def estimate_dm_bytes(self) -> int:
         """Return the dense density kernel size in bytes, including auxiliary coefficients.
@@ -267,12 +291,10 @@ class QECBargmannState(_KernelState, BargmannState):
         if self.mat_a.is_cuda and (self._gkp_finite or getattr(other, '_gkp_finite', False)):
             capacity = torch.cuda.get_device_properties(self.mat_a.device).total_memory
             limit = capacity if limit is None else min(capacity, limit)
-        if limit is not None and (size := self._kernel_bytes(den_mat, other)) > limit:
+        if limit is not None:
+            stage = 'bargmann.to_dm' if other is None else 'bargmann.tensor_product'
             kind = 'density' if den_mat else 'ket'
-            raise MemoryError(
-                f'Bargmann {kind} kernel requires {size} bytes before temporaries, exceeding the {limit} byte limit. '
-                'Reduce the batch size or keep independent states factored.'
-            )
+            check_memory(stage, self._kernel_bytes(den_mat, other), limit, f'Bargmann {kind} kernel')
         self._check_comb_product((self,) if other is None else (self, other), den_mat=den_mat)
         return budget
 
@@ -599,14 +621,36 @@ class QECBosonicState(_KernelState, BosonicState):
             self._check_cast(fn)
         return super()._apply(fn)
 
-    def tensor_product(self, state: BosonicState) -> 'QECBosonicState':
+    def estimate_product_bytes(self, state: BosonicState) -> int:
+        """Count output bytes for the native Bosonic product, excluding temporary storage.
+
+        Covariances, means and weights have independent component axes. The native
+        direct sums use the left operand's dtype, while the weight product promotes it.
+        """
+        if self.cov.shape[0] != state.cov.shape[0] or self.weight.shape[0] != state.weight.shape[0]:
+            raise ValueError('Bosonic tensor products require matching batch sizes for each buffer')
+        n = 2 * (self.nmode + state.nmode)
+        covs = self.cov.shape[0] * self.cov.shape[1] * state.cov.shape[1]
+        means = self.mean.shape[0] * self.mean.shape[1] * state.mean.shape[1]
+        weights = self.weight.numel() * state.weight.shape[1]
+        return (
+            covs * n**2 * self.cov.element_size()
+            + means * n * self.mean.element_size()
+            + weights * torch.promote_types(self.weight.dtype, state.weight.dtype).itemsize
+        )
+
+    def tensor_product(self, state: BosonicState, *, max_memory: int | str | None = None) -> 'QECBosonicState':
+        """Append independent modes within the smallest output budget from both inputs and this call."""
         from .bridge import _check_units
 
         _check_units(self)
         _check_units(state)
+        budget = _min_memory(self._max_memory, getattr(state, '_max_memory', None), _memory_bytes(max_memory))
+        if budget is not None:
+            check_memory('bosonic.tensor_product', self.estimate_product_bytes(state), budget, 'Bosonic tensor product')
         result = as_qec(super().tensor_product(state))
         result._gkp_finite = self._gkp_finite or getattr(state, '_gkp_finite', False)
-        result._max_memory = _min_memory(self._max_memory, getattr(state, '_max_memory', None))
+        result._max_memory = budget
         if fields := _collect_loss_fields((self, state)):
             result._loss_fields = fields
         return result

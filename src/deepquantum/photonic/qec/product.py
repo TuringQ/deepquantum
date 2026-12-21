@@ -23,9 +23,10 @@ from ._diagnostics import (
 )
 from ._grid import grid_characteristic
 from ._state import QECBargmannState, _memory_bytes, _min_memory, as_qec
-from .bridge import _check_units, bosonic_to_bargmann
+from .bridge import _bosonic_kernel_dtype, _check_units, bosonic_to_bargmann
+from .capacity import check_memory, dense_kernel_bytes
 from .factorized import FactorizedBell
-from .resource import GKPResource, _SQUARE
+from .resource import GKPResource, _SQUARE, _conversion_failure
 
 
 def _local_pair(state, quadratures: bool):
@@ -121,6 +122,7 @@ class GKPProduct(nn.Module):
         if not factors:
             raise ValueError('Provide at least one finite optical resource')
         self.factors = nn.ModuleList()
+        self.last_conversion: dict | None = None
         self.max_memory = _memory_bytes(max_memory)
         self.nmode = 0
         self.batch = 1
@@ -206,6 +208,7 @@ class GKPProduct(nn.Module):
 
     def set_extra_state(self, record: dict) -> None:
         """Keep the stricter budget when restoring a compatible product."""
+        self.last_conversion = None
         self.max_memory = _min_memory(self.max_memory, record['max_memory'])
         for i, options in record.get('native', {}).items():
             state = self.factors[i]
@@ -386,14 +389,16 @@ class GKPProduct(nn.Module):
 
     def estimate_bytes(self, *, den_mat: bool = False) -> int:
         """Return joint Bargmann buffer bytes, including promotions and polynomial axes."""
-        states = self._states()
+        return self._output_spec(self._states(), den_mat)[0]
+
+    def _output_spec(self, states, den_mat):
         den_mat = den_mat or any(isinstance(s, BosonicState) or getattr(s, 'den_mat', False) for s in states)
         terms, orders, nvar, width = 1, 1, 0, 0
         for state in states:
             if isinstance(state, BosonicState):
                 terms *= state.weight.shape[-1]
                 nvar += 2
-                width = max(width, *(2 * t.real.element_size() for t in state.buffers()))
+                width = max(width, _bosonic_kernel_dtype(state).itemsize)
                 continue
             copies = 2 if den_mat and not getattr(state, 'den_mat', False) else 1
             if isinstance(state, FactorizedBell):
@@ -405,7 +410,7 @@ class GKPProduct(nn.Module):
                 orders *= math.prod(state.polyexp.aux_shape) ** copies
                 nvar += state.mat_a.shape[-1] * copies
                 width = max(width, state.mat_a.element_size())
-        return self.batch * terms * (nvar**2 + nvar + orders) * width
+        return dense_kernel_bytes(self.batch, terms, nvar, orders, width), den_mat
 
     def estimate_dm_bytes(self) -> int:
         """Return the dense density estimate without materializing any factor."""
@@ -416,17 +421,35 @@ class GKPProduct(nn.Module):
 
         The precision check applies to the requested representation. A later density expansion
         can still underflow. Read independent moments directly from this product in that case.
+        The transient ``last_conversion`` records the most recent attempt without changing
+        the conversion history of the individual resources.
         """
-        states = self._states()
-        limits = [s.max_memory if isinstance(s, FactorizedBell) else getattr(s, '_max_memory', None) for s in states]
-        budget = _min_memory(self.max_memory, _memory_bytes(max_memory), *limits)
-        device = next(states[0].buffers()).device
-        limit = _min_memory(
-            budget, torch.cuda.get_device_properties(device).total_memory if device.type == 'cuda' else None
-        )
-        size = self.estimate_bytes(den_mat=den_mat)
-        if limit is not None and size > limit:
-            raise MemoryError(f'Joint Bargmann kernel requires {size} bytes, exceeding the {limit} byte limit')
+        report = dict(stage='product.to_bargmann', source='product', reason='explicit')
+        self.last_conversion = report
+        try:
+            states = self._states()
+            limits = [
+                s.max_memory if isinstance(s, FactorizedBell) else getattr(s, '_max_memory', None) for s in states
+            ]
+            budget = _min_memory(self.max_memory, _memory_bytes(max_memory), *limits)
+            device = next(states[0].buffers()).device
+            limit = _min_memory(
+                budget, torch.cuda.get_device_properties(device).total_memory if device.type == 'cuda' else None
+            )
+            size, density = self._output_spec(states, den_mat)
+            report.update(target='dm' if density else 'ket', required_bytes=size, budget_bytes=limit)
+            if density and not den_mat:
+                report['reason'] = 'mixed_input'
+            check_memory(report['stage'], size, limit, 'Joint Bargmann kernel')
+            joint = self._materialize(states, density, budget)
+        except (MemoryError, ValueError, RuntimeError) as exc:
+            report.update(_conversion_failure(exc))
+            raise
+        report.update(status='success', output_components=joint.polyexp.nlin)
+        return joint
+
+    @staticmethod
+    def _materialize(states, den_mat, budget):
         native = []
         for state in states:
             if isinstance(state, FactorizedBell):
@@ -435,7 +458,6 @@ class GKPProduct(nn.Module):
                 state = bosonic_to_bargmann(state)
             native.append(state)
         native = BargmannState._common_dtype(native)
-        den_mat = den_mat or any(state.den_mat for state in native)
         # Preflight all factors before intermediate products. A pair of pure kets
         # is already checked by tensor_product before its only allocation.
         if len(native) > 2 or (den_mat and len(native) > 1):

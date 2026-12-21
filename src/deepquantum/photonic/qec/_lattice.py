@@ -11,6 +11,7 @@ from ..state import BosonicState
 from ._grid import orthonormalize_basis
 from ._kernel import _can_specialize
 from ._state import QECBosonicState
+from .capacity import check_memory
 
 
 @lru_cache(maxsize=12)
@@ -90,8 +91,7 @@ def bosonic_comb(
     if not (total > torch.finfo(weights.dtype).eps).all():
         raise ValueError('Invalid Gaussian grid normalization. Tighten amp_cutoff')
     size = (weights.numel() * 3 * 16) + (batch * 4 * 8)
-    if max_memory is not None and size > max_memory:
-        raise MemoryError(f'Bosonic grid requires {size} bytes, exceeding max_memory={max_memory}')
+    check_memory('bosonic.prepare', size, max_memory, 'Bosonic grid')
     weights = (weights / total).to(torch.complex128)
     unit = math.sqrt(dqp.hbar / 2) / dqp.kappa
     centers = torch.stack([k, j], -1) * (unit * pitch / epsilon.cosh())
