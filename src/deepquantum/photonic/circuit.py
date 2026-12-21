@@ -129,6 +129,12 @@ _ZERO_MEAN_PRESERVING_OPS = {
 }
 
 
+def _snapshot_tensor(tensor: torch.Tensor, memo: dict[int, Any], *, keep_grad: bool = False) -> None:
+    """Let deepcopy reuse one independent leaf for every alias of a non-leaf tensor."""
+    if not tensor.is_leaf and id(tensor) not in memo:
+        memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad and tensor.requires_grad)
+
+
 class QumodeCircuit(Operation):
     r"""Photonic quantum circuit.
 
@@ -377,14 +383,9 @@ class QumodeCircuit(Operation):
         memo[id(self)] = other
         state = self.__getstate__()
 
-        def snapshot(tensor: torch.Tensor, *, keep_grad: bool = False) -> None:
-            # Tensor deepcopy only accepts leaves. Reuse one independent value for every alias.
-            if not tensor.is_leaf and id(tensor) not in memo:
-                memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad)
-
         # Encoded controls can be views of input data. Preserve differentiable buffers as independent leaves.
         for buffer in self.buffers():
-            snapshot(buffer, keep_grad=buffer.requires_grad)
+            _snapshot_tensor(buffer, memo, keep_grad=True)
         for module in self.modules():
             # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
             if fields := getattr(module, '_loss_fields', None):
@@ -392,15 +393,15 @@ class QumodeCircuit(Operation):
             # Measurements and TDM circuits save samples outside their registered buffers.
             for value in vars(module).values():
                 if isinstance(value, torch.Tensor):
-                    snapshot(value)
+                    _snapshot_tensor(value, memo)
         # Only unpack the nested execution results. Other attributes may contain circular references.
         outputs = state.get('state'), state.get('_state_raw'), state.get('state_measured')
         for value in tree_leaves(outputs):
             if isinstance(value, torch.Tensor):
-                snapshot(value)
+                _snapshot_tensor(value, memo)
             elif isinstance(value, BargmannState):
                 for buffer in value.buffers():
-                    snapshot(buffer)
+                    _snapshot_tensor(buffer, memo)
         other.__setstate__(deepcopy(state, memo))
         return other
 
@@ -1637,6 +1638,8 @@ class QumodeCircuit(Operation):
 
         Note:
             The initial state of the global circuit is always the vacuum state.
+            Homodyne angles are shared by default. With ``use_deepcopy=True``, each step has
+            an independent angle and starts without previous measurement samples.
             Hardware plugins are copied once with ``use_deepcopy`` and remain shared across time steps.
         """
         if self.hardware_model is not None:
@@ -1678,7 +1681,15 @@ class QumodeCircuit(Operation):
                 cir.add(op_tdm, encode=encode)
                 operation_map[op_location].append(op_tdm)
             for j, op_m in enumerate(self.measurements):
-                op_m_tdm = deepcopy(op_m) if use_deepcopy else copy(op_m)
+                if use_deepcopy:
+                    memo = {}
+                    for buffer in op_m.buffers():
+                        _snapshot_tensor(buffer, memo, keep_grad=True)
+                    if op_m.samples is not None:
+                        memo[id(op_m.samples)] = None
+                    op_m_tdm = deepcopy(op_m, memo)
+                else:
+                    op_m_tdm = copy(op_m)
                 op_m_tdm.nmode = nmode
                 op_m_tdm.wires = [spatial_wires[wire] for wire in op_m.wires]
                 cir.add(op_m_tdm)
