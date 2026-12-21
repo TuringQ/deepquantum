@@ -54,31 +54,33 @@ from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
 from .measurement import Generaldyne, Homodyne
-from .operation import Channel, Delay, Gate, Operation
-from .qmath import (
-    _first_order_indices,
-    _gaussian_marginal,
-    _moment_powers,
-    _moment_weight,
-    _moment_wires,
-    _project_quadrature_mean,
-    _project_quadrature_moments,
-    _quadrature_angles,
-    _quadrature_moments_from_raw,
-    _resolve_photon_moment_options,
-    _wick_moments,
-    align_shape,
-    fock_combinations,
-    measure_fock_tensor,
-    permanent,
+from .moments import (
+    first_order_indices,
+    gaussian_marginal,
+    moment_powers,
+    moment_wires,
     photon_number_mean_var_cv,
     photon_number_mean_var_fock,
     photon_number_moments_bosonic,
     photon_number_moments_fock,
     photon_number_moments_gaussian,
-    product_factorial,
+    project_quadrature_mean,
+    project_quadrature_moments,
+    quadrature_angles,
     quadrature_mean_fock,
     quadrature_moments_fock,
+    quadrature_moments_from_raw,
+    quadrature_weight,
+    resolve_photon_centering,
+    wick_moments,
+)
+from .operation import Channel, Delay, Gate, Operation
+from .qmath import (
+    align_shape,
+    fock_combinations,
+    measure_fock_tensor,
+    permanent,
+    product_factorial,
     quadrature_to_ladder,
     sample_homodyne_fock,
     sample_reject_bosonic,
@@ -254,6 +256,8 @@ class QumodeCircuit(Operation):
                 self.backend in ('gaussian', 'bosonic')
                 and isinstance(op, Gate)
                 and not isinstance(op, Barrier)
+                # Gates such as UAnyGate build matrix_xp lazily in their own transform.
+                and type(op).update_transform_xp is Gate.update_transform_xp
                 and not hasattr(op, 'matrix_xp')
             ):
                 raise NotImplementedError(f'{op.name} has no Gaussian transformation.')
@@ -335,6 +339,7 @@ class QumodeCircuit(Operation):
         self._state_detector = None
         self._state_units = None
         self._state_gaussian_ket = False
+        self._prepared_bosonic_weight = None
         self._pnr_input_cov = None
         self._count_input_displaced = None
         self.state_measured = None
@@ -755,6 +760,9 @@ class QumodeCircuit(Operation):
             # PNR needs the preparation before gate roundoff or later edits to the caller's covariance.
             self._pnr_input_cov = cov.clone()
         weight = state.weight if self.backend == 'bosonic' else None
+        # Gaussian evolution preserves the trace and common covariance of built-in sources.
+        if weight is not None and state._normalized_source and weight.shape[-1] > 1 and cov.shape[1] == 1:
+            self._prepared_bosonic_weight = weight
         if self._with_delay:
             cov, mean = self._unroll_init_state([cov, mean])
         if data is None or data.ndim == 1:
@@ -980,7 +988,7 @@ class QumodeCircuit(Operation):
         moments = self._tdm_gaussian_moments(
             state, self._nmode_tdm, f'Pass the full Gaussian state of all {self._nmode_tdm} concurrent modes.'
         )
-        return _gaussian_marginal(moments, list(self._tdm_loop_map()))
+        return gaussian_marginal(moments, list(self._tdm_loop_map()))
 
     @staticmethod
     def _tdm_gaussian_moments(
@@ -1466,7 +1474,7 @@ class QumodeCircuit(Operation):
         """Trace out the complement of ``keep`` and restore the requested mode order."""
         if isinstance(state, BargmannState):
             return state if keep == list(range(state.nmode)) else state._marginal(keep)
-        return _gaussian_marginal(state, keep)
+        return gaussian_marginal(state, keep)
 
     def _prepare_tdm_readout(
         self,
@@ -2368,10 +2376,10 @@ class QumodeCircuit(Operation):
     def _sample_count_records(
         self, shots: int, wires: int | list[int] | None, detector: str, with_state: bool, with_prob: bool
     ) -> tuple | dict | list[dict]:
-        """Draw photon-count records for a histogram or for per-shot conditional states."""
+        """Sample photon counts for a histogram or per-shot conditional states."""
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < int(with_state):
             raise ValueError('shots must be a nonnegative integer and with_state=True requires at least one shot.')
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         source = self._state_for_photon_counting(detector)
         nsubmode = 1
         if isinstance(source, dqp.SubmodeResult):
@@ -2400,14 +2408,14 @@ class QumodeCircuit(Operation):
         probability = weights.new_empty(batch, shots) if with_prob else None
         indices = records.new_empty(batch, shots) if with_state and remaining else None
         saved = []
-        draws = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
+        uniform_values = torch.rand(records.shape, dtype=weights.dtype, device=weights.device)
         for b in range(batch):
             branches = [(source._select_batch(b), weights[b], torch.arange(shots, device=weights.device))]
             for j, group in enumerate(positions):
                 children = []
                 last = j + 1 == len(positions)
                 for state, weight, rows in branches:
-                    counts = self._draw_port_counts(state, group, detector, draws[b, rows, j], weight)
+                    counts = self._sample_port_counts(state, group, detector, uniform_values[b, rows, j], weight)
                     records[b, rows, j] = counts
                     if last and probability is None and indices is None:
                         continue
@@ -2444,7 +2452,7 @@ class QumodeCircuit(Operation):
     def _sample_fock_count_records(
         self, source: torch.Tensor, shots: int, wires: list[int], nsubmode: int, detector: str, with_prob: bool
     ) -> tuple:
-        """Draw from the finite Fock diagonal and condition only on the reported spatial counts."""
+        """Sample from the finite Fock diagonal and condition only on the reported spatial counts."""
         from .qmath import _condition_fock_on_counts
 
         nmode = self.nmode * nsubmode
@@ -2483,10 +2491,24 @@ class QumodeCircuit(Operation):
         return (records, state, probability) if with_prob else (records, state)
 
     @torch.no_grad()
-    def _draw_port_counts(
+    def _sample_port_counts(
         self, state: BargmannState, group: list[int], detector: str, uniform: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        """Draw a spatial count without truncating the PNR tail or resolving the retained basis modes."""
+        """Sample counts at one spatial port without truncating the PNR tail or resolving individual submodes."""
+        device = uniform.device
+        # Near 1, rounding can prevent the float32 CDF from exceeding the largest uniform random number.
+        # Recompute both the probabilities and their normalizer at the same precision.
+        # Only sampling uses this temporary kernel. Conditioning uses the original state.
+        if (
+            detector == 'pnrd'
+            and uniform.dtype == torch.float32
+            and bool((uniform >= 1 - 100 * torch.finfo(uniform.dtype).eps).any())
+        ):
+            work_device = torch.device('cpu') if device.type == 'mps' else device
+            # Move off MPS before casting. MPS does not implement complex128.
+            state = state._new(state.polyexp.to(device=work_device).to(dtype=torch.complex128))
+            weight = state._norm(input_dtype=uniform.dtype)[0]
+            uniform = uniform.to(work_device).double()
         marginal = state._marginal(group)
         if detector == 'threshold':
             resolved = [[i] for i in range(len(group))]
@@ -2495,10 +2517,20 @@ class QumodeCircuit(Operation):
             click = self._event_weight(1 - vacuum)
             return (uniform < click).long()
         # P(N < k) is fully contained in a local Fock box of width k. Extend the box
-        # until the highest uniform draw is covered, without renormalizing a truncated distribution.
+        # until the CDF exceeds every uniform random number, without renormalizing the truncated distribution.
         width = 2
+        cdf = None
         while True:
-            tensor = marginal.to_fock(width)
+            try:
+                tensor = marginal.to_fock(width)
+            except MemoryError as exc:
+                # A gap in the distribution can span many widths. Only stop at the
+                # recurrence's pre-allocation guard, never assign missing mass to a bin.
+                if cdf is not None and cdf[-1] >= 1 - 100 * torch.finfo(cdf.dtype).eps:
+                    raise ValueError(
+                        'PNR tail unresolved within the working-set limit. Check the state precision.'
+                    ) from exc
+                raise
             dim = width ** len(group)
             diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
             diagonal = self._event_weight(diagonal / weight)
@@ -2507,7 +2539,7 @@ class QumodeCircuit(Operation):
             mass = diagonal.new_zeros(len(group) * (width - 1) + 1).scatter_add_(0, total, diagonal)
             cdf = mass[:width].cumsum(0)
             if bool((uniform < cdf[-1]).all()):
-                return torch.searchsorted(cdf, uniform, right=True)
+                return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
 
     def _prob_dict_to_measure_result(self, prob_dict: dict, shots: int, with_prob: bool) -> dict:
@@ -2712,7 +2744,7 @@ class QumodeCircuit(Operation):
         )
 
     def _proposal_sampler_fock(self) -> tuple[int, ...]:
-        """Draw a uniform proposal from the output Fock basis."""
+        """Sample a proposal uniformly from the output Fock basis."""
         assert self.basis, 'Currently NOT supported.'
         sample = self._out_fock_basis[torch.randint(0, len(self._out_fock_basis), (1,))[0]]
         return tuple(sample.tolist())
@@ -2728,7 +2760,7 @@ class QumodeCircuit(Operation):
             return self._measure_dict(shots, with_prob, wires)
         cov, mean = self._get_output_state()
         if mcmc or with_prob:
-            cov, mean = _gaussian_marginal([cov, mean], wires)
+            cov, mean = gaussian_marginal([cov, mean], wires)
         batch = cov.shape[0]
         if shots == 0:
             return [{} for _ in range(batch)]
@@ -2771,11 +2803,11 @@ class QumodeCircuit(Operation):
         @cache
         def threshold_weights(prefix: tuple[int, ...]) -> torch.Tensor:
             wires = list(range(len(prefix) + 1))
-            state = _gaussian_marginal([cov, mean], wires)
+            state = gaussian_marginal([cov, mean], wires)
             return self._get_prob_gaussian([(*prefix, 0), (*prefix, 1)], state, 'threshold')
 
         def initial_threshold_pattern() -> tuple[int, ...]:
-            # The initial pattern counts as a shot, so draw its bits from successive conditional probabilities.
+            # The initial pattern counts as a shot, so sample its bits from successive conditional probabilities.
             prefix = ()
             for _ in range(nmode):
                 bit = torch.multinomial(threshold_weights(prefix), 1).item()
@@ -2872,7 +2904,7 @@ class QumodeCircuit(Operation):
         purity = bool(GaussianState._purity_mask(cov).all())
         nmode = cov.shape[-1] // 2
         if not purity and wires != list(range(nmode)):
-            cov, mean = _gaussian_marginal([cov, mean], wires)
+            cov, mean = gaussian_marginal([cov, mean], wires)
             nmode = len(wires)
             wires = list(range(nmode))
         batch = cov.shape[0]
@@ -2895,6 +2927,8 @@ class QumodeCircuit(Operation):
         Returns:
             Two tensors with shape ``(batch, len(wires))`` for the mean and variance.
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_mean_var does not support distributed circuits')
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             return submode_circuit.spatial_photon_number_mean_var(wires)
 
@@ -2939,7 +2973,11 @@ class QumodeCircuit(Operation):
                     covs = covs.expand(-1, ncomb, -1, -1)
                 if means.shape[1] == 1:
                     means = means.expand(-1, ncomb, -1, -1)
-            exp, var = photon_number_mean_var_cv(covs, means, weights)
+            if self.backend == 'bosonic' and weight is self._prepared_bosonic_weight:
+                # Each selected wire is now a one-mode state in the batch.
+                var, exp = photon_number_moments_bosonic(covs, means, weights, [0], prepared=True)
+            else:
+                exp, var = photon_number_mean_var_cv(covs, means, weights)
             exp = exp.reshape(batch, nwire)
             var = var.reshape(batch, nwire)
         return exp, var
@@ -2976,130 +3014,62 @@ class QumodeCircuit(Operation):
         centered: bool | None = None,
         normalize: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        r"""Get 2nd-order photon-number correlations or arbitrary higher-order photon-number moments.
+        r"""Compute photon-number moments of the latest output state.
 
-        Dispatches by backend to compute exact photon-number moments (PNR operator semantics, not
-        threshold/click counts) from the latest forward state:
+        For :math:`K` selected modes, the default call returns the photon-number covariance and mean.
+        Use ``centered=False`` for the raw second moment :math:`\langle n_i n_j\rangle`.
+        With ``normal_ordered=True``, the matrix contains the numerator of :math:`g^{(2)}_{ij}`,
+        :math:`\langle n_i n_j\rangle - \delta_{ij}\langle n_i\rangle`.
 
-        - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
-          non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
-          cumulant recurrence for raw and central ``powers``. For sums of Gaussian terms, central
-          moments use a common mean as in ``bosonic``. For high orders, gradients with respect
-          to intermediate kernel coefficients can overflow complex64 even when the final gradient
-          is finite. On CPU, call ``cir.to(torch.float64)`` before running the circuit. On MPS,
-          scaling down the loss before differentiation and rescaling the resulting gradient can
-          help if the intermediate gradients remain representable.
-        - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations. For arbitrary
-          higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
-          normally ordered moments use the ladder Wick recurrence, both without Fock truncation.
-        - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
-          full state. For positive total weight, central moments use each component's cumulants
-          shifted to the common mean. Strong cancellation between signed or complex weights can
-          still limit accuracy, especially when the total weight is near zero.
-        - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
-          For example, the factor :math:`35^{26}\approx1.4\times10^{40}` in the raw 26th moment
-          exceeds float32. Scaling the loss by :math:`10^{-10}` gives a representable gradient
-          of :math:`10^{-10}\cdot35^{26}` even at zero probability. In reverse mode, a zero
-          probability's gradient is set to zero only when the accumulated gradient exceeds the
-          range of the probability dtype. Forward-mode directional derivatives are unaffected.
-
-        Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
-        the selected ``wires`` in output order):
-
-        - **Default 2nd-order mode** (``powers=None``): returns ``(second, mean)`` of shapes
-          ``(batch, K, K)`` and ``(batch, K)``, where ``mean`` is :math:`\langle\hat n_{w_i}\rangle`
-          and ``second`` contains all pairwise 2nd-order moments:
-
-          - ``normal_ordered=False, centered=True`` (default): covariance
-            :math:`\operatorname{Cov}(\hat n_{w_i},\hat n_{w_j}) = \langle\hat n_{w_i}\hat n_{w_j}\rangle -
-            \langle\hat n_{w_i}\rangle\langle\hat n_{w_j}\rangle`.
-          - ``normal_ordered=False, centered=False``: raw 2nd moment
-            :math:`\langle\hat n_{w_i}\hat n_{w_j}\rangle`.
-          - ``normal_ordered=True``: normally ordered 2nd-order correlation
-            :math:`G^{(2)}_{ij} = \langle\hat a_{w_i}^\dagger\hat a_{w_j}^\dagger\hat a_{w_i}\hat a_{w_j}\rangle
-            = \langle\hat n_{w_i}\hat n_{w_j}\rangle - \delta_{ij}\langle\hat n_{w_i}\rangle`
-            (the numerator of :math:`g^{(2)}_{ij}`).
-
-        - **Arbitrary-order sparse mode** (``powers`` provided): specifies individual multi-mode
-          monomials instead of forming a dense :math:`K^d` tensor. Each row
-          :math:`(k_0,\dots,k_{K-1})` of nonnegative integers gives the exponent on each selected
-          wire (in ``wires`` order; total order :math:`\sum_i k_i`), returning a real tensor of
-          shape ``(batch, len(powers))`` whose column :math:`m` evaluates:
-
-          - ``normal_ordered=False, centered=False`` (default): raw moment
-            :math:`\langle\prod_i \hat n_{w_i}^{k_i}\rangle`, e.g. ``(2, 1, 0)`` computes
-            :math:`\langle\hat n_{w_0}^2 \hat n_{w_1}\rangle` and ``(1, 1, 1)`` computes
-            :math:`\langle\hat n_{w_0}\hat n_{w_1}\hat n_{w_2}\rangle`.
-          - ``normal_ordered=True``: normally ordered factorial moment
-            :math:`\langle\prod_i (\hat a_{w_i}^\dagger)^{k_i}\hat a_{w_i}^{k_i}\rangle =
-            \langle\prod_i \hat n_{w_i}(\hat n_{w_i}-1)\cdots(\hat n_{w_i}-k_i+1)\rangle`, e.g.
-            ``(2, 1)`` computes :math:`\langle\hat n_{w_0}(\hat n_{w_0}-1)\hat n_{w_1}\rangle`
-            (for :math:`G^{(k)}`, :math:`g^{(k)}`, and multi-photon coincidence rates).
-          - ``normal_ordered=False, centered=True``: central moment
-            :math:`\langle\prod_i (\hat n_{w_i}-\bar n_{w_i})^{k_i}\rangle` around the normalized
-            mode means :math:`\bar n_{w_i}=\langle\hat n_{w_i}\rangle`, e.g. ``(3, 0)`` computes
-            the 3rd central moment (skewness numerator) of mode :math:`w_0`.
-
-          An all-zero row ``(0, ..., 0)`` evaluates to ``1`` when ``normalize=True``, or to the
-          unnormalized state weight :math:`\operatorname{Tr}\rho` when ``normalize=False``.
+        Pass ``powers`` to request individual moments. For example, ``powers=[(2, 1)]`` on modes 0 and 1 gives
+        :math:`\langle n_0^2 n_1\rangle` by default, :math:`\langle n_0(n_0-1)n_1\rangle` with
+        ``normal_ordered=True`` or :math:`\langle(n_0-\bar n_0)^2(n_1-\bar n_1)\rangle` with ``centered=True``.
 
         Args:
-            wires: Distinct spatial modes in output order. Columns of ``powers`` align positionally
-                with ``wires``. Default: ``None`` (all modes in wire order)
-            powers: Optional 2D sequence or integer tensor of shape ``(n_terms, len(wires))`` with
-                nonnegative integer exponents in ``wires`` order. Each row requests one moment term
-                of total order :math:`\sum_i k_i`. When ``None``, returns the full 2nd-order
-                matrix and 1st-order mean pair. Default: ``None``
-            normal_ordered: If ``True``, compute normally ordered factorial moments
-                :math:`\langle\prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\rangle` (i.e.
-                :math:`G^{(2)}_{ij}` when ``powers=None``, or higher-order :math:`G^{(k)}`
-                numerators when ``powers`` is provided) instead of ordinary :math:`\hat n_i`
-                powers. Mutually exclusive with ``centered=True``. Default: ``False``
-            centered: If ``True``, subtract the normalized mode mean
-                :math:`\bar n_i = \langle\hat n_i\rangle` from each factor (giving covariance when
-                ``powers=None`` or central moments :math:`\langle\prod_i(\hat n_i-\bar n_i)^{k_i}\rangle`
-                when ``powers`` is provided). When ``None``, defaults to ``True`` for the default
-                2nd-order pair (``powers is None`` and ``normal_ordered=False``) and ``False``
-                when ``powers`` is provided or ``normal_ordered=True``. Mutually exclusive with
-                ``normal_ordered=True``. Default: ``None``
-            normalize: Divide by the state weight :math:`\operatorname{Tr}\rho`, which must then
-                be positive for every batch entry. With ``normalize=False``, raw unnormalized
-                moments add over mutually exclusive post-selected branches. Unnormalized centered
-                moments of order :math:`\ge 2` have a conical singularity at zero state weight:
-                forward evaluation returns ``0`` and forward-mode JVP yields the directional right
-                derivative. In general the right derivative depends on the direction in which the
-                state leaves zero, so no linear gradient holds for every perturbation, and
-                reverse-mode gradients are ``nan`` on zero-weight entries (use ``centered=False`` or
-                ``normal_ordered=True`` for reverse-mode differentiation through zero-weight
-                branches). A single Gaussian component (one ``bosonic`` component or one
-                ``bargmann`` Gaussian term) is the exception: its weighted central moments are the
-                weight times those of the component, linear in the weight, so reverse mode is
-                defined there as well. Default: ``True``
+            wires: Distinct spatial modes in output order. Default: ``None`` (all modes)
+            powers: Nonempty 2D sequence or tensor of nonnegative integers, one exponent per wire in
+                ``wires`` order. An all-zero row gives one, or the state weight if ``normalize=False``.
+                Default: ``None`` (all second moments and means)
+            normal_ordered: Use falling factorials in place of ordinary powers. Incompatible with
+                ``centered=True``. Default: ``False``
+            centered: Subtract the normalized mean of each mode before taking powers.
+                Default: ``None`` (center only when ``powers=None`` and ``normal_ordered=False``)
+            normalize: Divide by the state weight :math:`W=\operatorname{Tr}\rho`, which must then be
+                positive in each batch entry. Set to ``False`` to retain the weight. Default: ``True``
 
         Returns:
-            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
-            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
-            provided.
+            With ``powers=None``, a pair ``(second, mean)`` of shape ``(batch, K, K)`` and ``(batch, K)``.
+            Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
+
+        Note:
+            Counts resolve photon number regardless of the detector setting. Fock states require
+            ``basis=False`` and use the circuit cutoff. Gaussian, Bosonic and Bargmann states need no
+            cutoff. Only Bargmann supports delay loops, on the current spatial outputs. Distributed
+            circuits, matrix product states and orthogonal submodes are unsupported.
+
+            With ``normalize=False``, raw and factorial moments add over exclusive branches. At zero
+            weight, central moments of order two and above vanish. Forward mode gives the right
+            derivative along a physical direction. Reverse mode returns ``nan`` for active entries
+            because this derivative is generally nonlinear in the direction. For a single Gaussian
+            component the moment is linear in its weight and the reverse derivative exists.
+
+            At high orders, intermediate gradients can overflow even for finite results. Signed or
+            complex components can also lose precision through cancellation. Use ``cir.to(torch.float64)``
+            before the forward pass where supported. At zero Fock probability, reverse gradients outside
+            the probability dtype's range are set to zero. Forward tangents are preserved.
 
         Examples:
-            >>> cov, mean = cir.photon_number_moments(wires=[0, 1, 2])
-            >>> g2_num, mean = cir.photon_number_moments(wires=[0, 1, 2], normal_ordered=True)
-            >>> # Request specific 3rd- and 4th-order terms in wires order:
-            >>> #   (1, 1, 1) -> <n0 n1 n2>
-            >>> #   (2, 1, 0) -> <n0 (n0 - 1) n1>  (when normal_ordered=True)
-            >>> #   (2, 2, 0) -> <n0 (n0 - 1) n1 (n1 - 1)>
-            >>> g_high = cir.photon_number_moments(
-            ...     wires=[0, 1, 2],
-            ...     powers=[(1, 1, 1), (2, 1, 0), (2, 2, 0)],
-            ...     normal_ordered=True,
-            ... )
-            >>> # 3rd central moment of mode 0 and 2nd-order mixed central moment:
-            >>> central = cir.photon_number_moments(
-            ...     wires=[0, 1],
-            ...     powers=[(3, 0), (1, 1)],
-            ...     centered=True,
-            ... )
+            >>> import deepquantum as dq
+            >>> cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+            >>> cir.d(0, 2.0, 0.0)
+            >>> cir.d(1, 1.0, 0.0)
+            >>> _ = cir()
+            >>> cov, mean = cir.photon_number_moments()
+            >>> cir.photon_number_moments(powers=[(3, 0), (2, 1)]).tolist()
+            [[116.0, 20.0]]
         """
+        if isinstance(self, DistributedQumodeCircuit):
+            raise NotImplementedError('photon_number_moments does not support distributed circuits')
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
             raise NotImplementedError(
                 'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
@@ -3107,14 +3077,14 @@ class QumodeCircuit(Operation):
             )
         if self.backend == 'fock' and self.basis:
             raise NotImplementedError('Fock photon-number moments require basis=False')
-        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
         wires = self.wires if wires is None else wires
         state = self._get_output_state()
         if self.backend in ('gaussian', 'bosonic') and self._state_units != (dqp.hbar, dqp.kappa):
             raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
         if self.backend == 'bargmann':
             if self._with_delay:
-                wires = [self._unroll_dict[w][-1] for w in _moment_wires(wires, self.nmode)]
+                wires = [self._unroll_dict[w][-1] for w in moment_wires(wires, self.nmode)]
             return state.photon_number_moments(
                 wires,
                 powers=powers,
@@ -3122,8 +3092,8 @@ class QumodeCircuit(Operation):
                 centered=resolved_centered,
                 normalize=normalize,
             )
-        selected = _moment_wires(wires, self.nmode)
-        terms = None if powers is None else _moment_powers(powers, len(selected))
+        selected = moment_wires(wires, self.nmode)
+        terms = None if powers is None else moment_powers(powers, len(selected))
         if self.backend == 'fock':
             return photon_number_moments_fock(
                 state,
@@ -3152,6 +3122,7 @@ class QumodeCircuit(Operation):
                 state[1],
                 state[2],
                 selected,
+                prepared=state[2] is self._prepared_bosonic_weight,
                 powers=terms,
                 normal_ordered=normal_ordered,
                 centered=resolved_centered,
@@ -3164,7 +3135,7 @@ class QumodeCircuit(Operation):
         if wires is None and phi is None and self.measurements:
             wires = [measurement.wires[0] for measurement in self.measurements]
             phi = torch.cat([measurement.phi for measurement in self.measurements])
-        selected = _moment_wires(self.wires if wires is None else wires, self.nmode)
+        selected = moment_wires(self.wires if wires is None else wires, self.nmode)
         if self._with_delay and self.backend == 'bargmann' and self._submode_circuit is None:
             selected = [self._unroll_dict[w][-1] for w in selected]
         return selected, phi
@@ -3237,7 +3208,7 @@ class QumodeCircuit(Operation):
         if self.backend == 'bargmann':
             if normalize is None:
                 # Preserve the two-argument call and tensor angles for existing state subclasses.
-                return state.quadrature_mean(wires, _quadrature_angles(phi, len(wires), state.vec_b, flatten=True))
+                return state.quadrature_mean(wires, quadrature_angles(phi, len(wires), state.vec_b, flatten=True))
             return state.quadrature_mean(wires, phi, normalize=normalize)
         if self.backend == 'fock':
             assert not self.basis
@@ -3250,8 +3221,8 @@ class QumodeCircuit(Operation):
             weight = state[2]
             first = (first * weight[..., None, None]).sum(1)
             if normalize:
-                first = first / _moment_weight(weight.sum(-1), normalize=True)
-        return _project_quadrature_mean(first, _quadrature_angles(phi, len(wires), first, flatten=True))
+                first = first / quadrature_weight(weight.sum(-1), normalize=True)
+        return project_quadrature_mean(first, quadrature_angles(phi, len(wires), first, flatten=True))
 
     @overload
     def quadrature_moments(
@@ -3355,28 +3326,28 @@ class QumodeCircuit(Operation):
             indices = wires + [wire + self.nmode for wire in wires]
             mean = state[1][..., indices, :]
             if powers is not None:
-                terms = _moment_powers(powers, len(wires))
-                columns = _first_order_indices(terms)
+                terms = moment_powers(powers, len(wires))
+                columns = first_order_indices(terms)
                 if columns is not None:
-                    angles = _quadrature_angles(phi, len(wires), mean)
-                    first = _project_quadrature_mean(mean, angles)[:, columns, 0]
+                    angles = quadrature_angles(phi, len(wires), mean)
+                    first = project_quadrature_mean(mean, angles)[:, columns, 0]
                     return first * 0 if centered else first
             cov = state[0][..., indices, :][..., indices]
             if self.backend == 'bosonic':
                 weight = state[2][..., None, None]
                 raw = ((cov + mean @ mean.mT) * weight).sum(1)
                 first = (mean * weight).sum(1)
-                second, first = _quadrature_moments_from_raw(
+                second, first = quadrature_moments_from_raw(
                     raw.real, first.real, state[2].sum(-1), centered=centered, normalize=normalize
                 )
             elif powers is not None:
-                cov, mean = _project_quadrature_moments(cov, mean, phi)
+                cov, mean = project_quadrature_moments(cov, mean, phi)
                 mean = mean.squeeze(-1)
                 # Centering cancels the displacement, including its gradient.
-                return _wick_moments(cov, mean * 0 if centered else mean, terms)
+                return wick_moments(cov, mean * 0 if centered else mean, terms)
             else:
                 second, first = (cov if centered else cov + mean @ mean.mT), mean
-        return (second, first) if phi is None else _project_quadrature_moments(second, first, phi)
+        return (second, first) if phi is None else project_quadrature_moments(second, first, phi)
 
     def _get_local_covs_means(
         self, cov: torch.Tensor, mean: torch.Tensor, wires: list[int]
@@ -3689,7 +3660,7 @@ class QumodeCircuit(Operation):
         if keep is None:
             keep = [w for w in range(nmode) if w not in wires]
         else:
-            keep = _moment_wires(keep, nmode) if self._with_delay else self._convert_indices(keep)
+            keep = moment_wires(keep, nmode) if self._with_delay else self._convert_indices(keep)
         if not keep or len(set(keep)) != len(keep) or set(keep) & set(wires):
             raise ValueError('Retain at least one unmeasured spatial wire.')
         submode_circuit = self._submode_circuit
@@ -4061,11 +4032,13 @@ class QumodeCircuit(Operation):
         return source
 
     def cat(self, wires: int, r: Any = None, theta: Any = None, p: int = 1) -> None:
-        """Prepare a cat state.
+        """Prepare a cat state on the Bosonic backend.
 
         ``r`` and ``theta`` are the displacement magnitude and angle respectively.
         ``p`` is the parity, corresponding to an even or odd cat state when ``p=0`` or ``p=1`` respectively.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('Cat states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
@@ -4076,12 +4049,14 @@ class QumodeCircuit(Operation):
     def gkp(
         self, wires: int, theta: Any = None, phi: Any = None, amp_cutoff: float = 0.1, epsilon: float = 0.05
     ) -> None:
-        """Prepare a GKP state.
+        """Prepare a GKP state on the Bosonic backend.
 
         ``theta`` and ``phi`` are angles in Bloch sphere.
         ``amp_cutoff`` is the amplitude threshold for keeping the terms.
         ``epsilon`` is the finite energy damping parameter.
         """
+        if self.backend != 'bosonic':
+            raise NotImplementedError('GKP states require the Bosonic backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
@@ -4329,10 +4304,15 @@ class QumodeCircuit(Operation):
         self.add(uany)
 
     def clements(self, unitary: Any, wires: int | list[int] | None = None, minmax: list[int] | None = None) -> None:
-        """Add the Clements architecture of the unitary matrix.
+        """Implement a unitary with the ``'cssr'`` Clements decomposition.
 
-        This is equivalent to ``any``, using `'cssr'`-type Clements decomposition.
-        When ``basis`` is ``False``, this implementation is much faster.
+        The MZIs precede the single-mode phases. Angles follow the precision and device of the
+        initial state or, for an integer Fock basis state, the existing optical gates when available.
+
+        Args:
+            unitary: Square matrix in the selected wire order.
+            wires: Consecutive wires in ascending order. Default: ``None`` (use ``minmax``)
+            minmax: Inclusive wire range when ``wires`` is omitted. Default: ``None`` (all wires)
         """
         if wires is None:
             if minmax is None:
@@ -4816,6 +4796,8 @@ class QumodeCircuit(Operation):
 
 class DistributedQumodeCircuit(QumodeCircuit):
     """Photonic quantum circuit for a distributed Fock state.
+
+    Distributed states do not support ``photon_number_mean_var`` or ``photon_number_moments``.
 
     Args:
         nmode: The number of modes in the circuit.

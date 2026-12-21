@@ -6,7 +6,7 @@ import warnings
 import torch
 from torch import nn
 
-from ..qmath import _moment_wires, _project_quadrature_moments
+from ..moments import moment_wires, project_quadrature_moments
 from ..state import BargmannState, _memory_bytes, _min_memory
 from ._checkpoint import check_buffers, prepare_buffers
 from ._comb_sums import (
@@ -228,17 +228,17 @@ class FactorizedBell(nn.Module):
         """Return covariance and mean in xxpp order or along selected quadrature angles."""
         cov, mean = _bell_quadratures(self._moments(), self.method == 'controlled')
         if wires is not None:
-            wires = _moment_wires(wires, self.nmode)
+            wires = moment_wires(wires, self.nmode)
             select = wires + [w + 2 for w in wires]
             cov, mean = cov[:, select][:, :, select], mean[:, select]
-        return (cov, mean) if phi is None else _project_quadrature_moments(cov, mean, phi)
+        return (cov, mean) if phi is None else project_quadrature_moments(cov, mean, phi)
 
     def photon_number_moments(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return photon-number covariance and mean in requested output mode order."""
         cov, mean = _bell_statistics(self._moments(), self.method == 'controlled')
         if wires is None:
             return cov, mean
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         return cov[:, wires][:, :, wires], mean[:, wires]
 
     def photon_number_mean_var(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:

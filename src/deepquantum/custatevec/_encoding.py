@@ -103,10 +103,16 @@ class EncodingPlan:
         self._native_slots: dict[int, int] = {}
         self.matrices: list[_MatrixBinding] = []
 
-    def validate_data(self) -> None:
-        """Check whether DeepQuantum accepts a supplied flat feature row."""
+    def validate_data(self, data: torch.Tensor) -> None:
+        """Check that the encoders accept the supplied feature vector or batch."""
         if self._data_error:
             raise ValueError(self._data_error)
+        if not isinstance(data, torch.Tensor) or data.ndim not in (1, 2):
+            raise ValueError('data must be a 1D sample or a 2D batch of samples')
+        if data.numel() == 0:
+            raise ValueError('encoder data cannot be empty')
+        if data.shape[-1] < self.ndata and not self.reupload:
+            raise ValueError(f'the circuit needs at least {self.ndata} input values per sample')
 
     def _source(self, gate: Gate, name: str) -> slice | None:
         offset = self._offsets.get((id(gate._buffers), name))
@@ -156,7 +162,7 @@ class EncodingPlan:
         return True
 
     def bind(self, data_row: torch.Tensor, parameters: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Bind one normalized data row and packed trainable scalars without changing the circuit."""
+        """Map one feature row and packed parameters to native angles and matrices without mutating the circuit."""
         if data_row.shape != (self.ndata,) or parameters.shape != (self.n_parameters,):
             raise ValueError('GPU encoder binding needs one normalized data row and one packed parameter vector')
         values = torch.cat((data_row.to(parameters.device), parameters))

@@ -8,7 +8,7 @@ from types import ModuleType
 
 
 def resolve_backend(backend: str = 'auto') -> str:
-    """Select a backend once from the installed PyTorch build, without SDK fallback."""
+    """Select the backend from the PyTorch build without falling back to a different SDK."""
     import torch
 
     if backend not in ('auto', 'cuquantum', 'ixquantum'):
@@ -23,11 +23,10 @@ def resolve_backend(backend: str = 'auto') -> str:
 
 
 def resolve_sdk(backend: str) -> tuple[Path, Path]:
-    """Find the cuStateVec header and shared library for the selected backend.
+    """Return the cuStateVec include directory and shared library path.
 
-    cuQuantum uses ``CUQUANTUM_ROOT`` or the installed cuStateVec wheel.
-    ixquantum uses ``IXQUANTUM_ROOT`` (default ``/usr/local/corex``), accepting
-    either a flat SDK or conventional ``include`` and ``lib``/``lib64`` directories.
+    cuQuantum uses ``CUQUANTUM_ROOT`` or the installed cuStateVec wheel. ixquantum uses
+    ``IXQUANTUM_ROOT`` (default ``/usr/local/corex``) with a flat or standard SDK layout.
     """
     if backend == 'cuquantum':
         roots = (
@@ -71,12 +70,7 @@ def resolve_sdk(backend: str) -> tuple[Path, Path]:
 
 
 def load_gpu_executor(backend: str = 'auto') -> ModuleType:
-    """Build on first use and reuse PyTorch's extension cache thereafter.
-
-    PyTorch's extension builder configures the compilers, architecture, and ABI.
-    The cuquantum backend also uses the builder's default C++ standard.
-    CoreX-specific device compiler flags are applied only for ixquantum.
-    """
+    """Build the native executor on first use and cache it by backend and resolved SDK paths."""
     backend = resolve_backend(backend)
     return _load_gpu_executor(backend, *resolve_sdk(backend))
 
@@ -109,5 +103,5 @@ def _load_gpu_executor(backend: str, include: Path, library: Path) -> ModuleType
 
 
 def load_ixquantum_executor() -> ModuleType:
-    """Preserve the original explicit ixquantum loader entry point."""
+    """Load the ixquantum executor explicitly."""
     return load_gpu_executor('ixquantum')

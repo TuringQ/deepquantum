@@ -90,6 +90,44 @@ def test_thermal_trace():
     torch.testing.assert_close(value, torch.ones(1, dtype=cdtype))
 
 
+@pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
+def test_bargmann_padding_preserves_density(dtype):
+    """Verify every density matrix entry for compact and zero-padded representations of the same ket."""
+    ket = torch.zeros(1, 5, 5, dtype=dtype)
+    ket[0, 0, 1], ket[0, 2, 0] = 1 / math.sqrt(3), 1j * math.sqrt(2 / 3)
+    expected = torch.outer(ket.flatten(), ket.flatten().conj())
+    for input_ket in (ket[:, :3, :2].contiguous(), ket):
+        state = BargmannState(input_ket, nmode=2, den_mat=True, cutoff=5)
+        torch.testing.assert_close(state.to_fock(5).reshape(25, 25), expected)
+    zero = BargmannState(torch.zeros_like(ket), nmode=2, den_mat=True, cutoff=5)
+    torch.testing.assert_close(zero.to_fock(5).reshape(25, 25), torch.zeros_like(expected))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'mps'])
+def test_bargmann_padding_across_batch(device):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    ket = torch.zeros(2, 4, 4, dtype=torch.cfloat, device=device)
+    ket[0, 2, 0], ket[1, 0, 1], ket[1, 0, 2] = 1, 1j, 1e-18
+    state = BargmannState(ket, nmode=2)
+    torch.testing.assert_close(state.to_fock(4), ket, atol=0, rtol=1e-6)
+
+
+def test_zero_amplitude_is_differentiable():
+    """Keep both derivative modes when the highest amplitude crosses zero."""
+
+    def mean(x):
+        ket = torch.stack([torch.ones_like(x), x]).cdouble()
+        state = BargmannState(ket, nmode=1, den_mat=True, cutoff=2)
+        return state.quadrature_mean().real.sum()
+
+    x = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+    derivative = torch.autograd.grad(mean(x), x)[0]
+    _, tangent = torch.func.jvp(mean, (x.detach(),), (torch.ones_like(x),))
+    assert derivative.item() == pytest.approx(2.0)
+    assert tangent.item() == pytest.approx(2.0)
+
+
 def test_fock_lift_preserves_forward_phase_derivative():
     # At zero phase the primal kernel matches a raw Fock lift, but its tangent does not.
     photon = BargmannState([1], cutoff=2).double()

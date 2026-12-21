@@ -127,6 +127,30 @@ def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
     torch.testing.assert_close(actual, expected.reshape_as(actual) if backend == 'fock' else expected)
 
 
+@pytest.mark.parametrize('state', ['cat', 'gkp'])
+@pytest.mark.parametrize('backend', ['gaussian', 'fock', 'bargmann', 'bosonic'])
+def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend, basis=False, cutoff=5)
+    prepare = getattr(cir, state)
+    inputs = dict(r=1.0, theta=0.0, p=1) if state == 'cat' else dict(theta=0.0, phi=0.0, amp_cutoff=0.1, epsilon=0.2)
+    if backend == 'bosonic':
+        prepare(0, **inputs)
+        cir()
+        # The GKP value is a reference for this finite approximation.
+        expected = 1 / math.tanh(1) if state == 'cat' else 0.3180502
+        assert cir.photon_number_mean_var()[0].item() == pytest.approx(expected, abs=2e-5)
+        return
+
+    if backend != 'gaussian':
+        cir.single_photon(0)
+    cir()
+    before = cir.photon_number_mean_var()[0]
+    with pytest.raises(NotImplementedError, match='Bosonic'):
+        prepare(0, **inputs)
+    cir()
+    torch.testing.assert_close(cir.photon_number_mean_var()[0], before)
+
+
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
 def test_complex_input_covariance_and_bosonic_components(backend):
     source = dqp.QumodeCircuit(1, 'vac', backend=backend)

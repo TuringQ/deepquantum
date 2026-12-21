@@ -9,7 +9,7 @@ from torch import nn
 import deepquantum.photonic as dqp
 
 from ..gradient import _loss_readout
-from ..qmath import _moment_wires, _project_quadrature_moments
+from ..moments import moment_wires, project_quadrature_moments
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell_moments import bell_characteristic
 from ._checkpoint import check_buffers, isolate_buffer_views, prepare_buffers, same_record
@@ -277,7 +277,7 @@ class GKPProduct(nn.Module):
         return result
 
     def _moments(self, wires, quadratures, diagonal=False):
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         pairs, order = [], []
         start = 0
         selected = set(wires)
@@ -321,7 +321,7 @@ class GKPProduct(nn.Module):
     def quadrature_moments(self, wires: int | list[int] | None = None, phi=None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return covariance and mean in xxpp order or along selected quadrature angles."""
         cov, mean = self._moments(wires, True)
-        return (cov, mean) if phi is None else _project_quadrature_moments(cov, mean, phi)
+        return (cov, mean) if phi is None else project_quadrature_moments(cov, mean, phi)
 
     @_loss_readout
     def photon_number_moments(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:

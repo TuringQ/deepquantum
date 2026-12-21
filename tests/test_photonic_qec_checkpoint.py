@@ -7,9 +7,15 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
+from deepquantum.photonic.bargmann import fock_to_bargmann
 from deepquantum.photonic.qec import GKPProduct, GKPResource, gkp_bell, gkp_quality
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+def _fixed_fock(x):
+    # Storage-view tests need a fixed Fock axis even when the last amplitude is zero.
+    return dqp.BargmannState(fock_to_bargmann(x.unsqueeze(0), 1), nmode=1, cutoff=len(x))
 
 
 def _snapshot(module):
@@ -67,7 +73,7 @@ def test_shared_native_and_wrapped_input_roundtrip():
 @pytest.mark.parametrize('layout', ['same', 'partial', 'adjacent', 'interleaved'])
 def test_product_checkpoint_fock_views(device, wrapped, assign, layout):
     def factor(x):
-        state = dqp.BargmannState(x, nmode=1, cutoff=2)
+        state = _fixed_fock(x)
         return GKPResource(state) if wrapped else state
 
     zero = torch.tensor([1, 0], dtype=torch.cdouble, device=device)
@@ -99,7 +105,7 @@ def test_product_checkpoint_fock_views(device, wrapped, assign, layout):
 
 def test_partial_product_restore_keeps_omitted_neighbor():
     def factor(x):
-        return dqp.BargmannState(x, nmode=1, cutoff=2)
+        return _fixed_fock(x)
 
     zero = torch.tensor([1, 0], dtype=torch.cdouble)
     target = GKPProduct(factor(zero), factor(zero))
@@ -114,7 +120,7 @@ def test_interleaved_restore_keeps_the_longest_span_in_each_column():
     data = torch.zeros(6, 3, dtype=torch.cdouble)
     # The last slice still overlaps the first, even after the shorter slice has ended.
     views = [data[:, 0], data[:2, 0], data[:, 1], data[4:, 0]]
-    factors = [dqp.BargmannState(x, nmode=1, cutoff=len(x)) for x in views]
+    factors = [_fixed_fock(x) for x in views]
     source = GKPProduct(*(dqp.BargmannState([len(x) - 1]).double() for x in views))
     target = GKPProduct(*factors)
     target.load_state_dict(_snapshot(source))
@@ -152,9 +158,9 @@ def test_bosonic_checkpoint_preserves_interference_or_rejects_before_copy(device
     weight = torch.full_like(weights, 1 / weights.shape[1])
     receiver = GKPResource(dqp.BosonicState([cov.expand_as(state.cov).clone(), mean, weight]), backend='bosonic')
     zero = torch.tensor([1, 0], dtype=torch.cdouble, device=device)
-    first = dqp.BargmannState(zero.clone(), nmode=1)
+    first = _fixed_fock(zero.clone())
     target = GKPProduct(first, receiver)
-    saved = _snapshot(GKPProduct(dqp.BargmannState(zero.flip(0), nmode=1), source))
+    saved = _snapshot(GKPProduct(_fixed_fock(zero.flip(0)), source))
     with pytest.raises(ValueError, match=rf'factors\.1\.state\.{field}.*imaginary'):
         target.load_state_dict(saved)
     torch.testing.assert_close(first.coeff_c.flatten(), zero)
@@ -174,7 +180,7 @@ def test_bosonic_weight_underflow_keeps_higher_harmonics_and_other_factors(devic
     reference = GKPProduct(ket).characteristic(k)
     assert reference.abs().item() > 0.01
     zero = torch.tensor([1, 0], device=device, dtype=torch.cdouble)
-    first = dqp.BargmannState(zero, nmode=1)
+    first = _fixed_fock(zero)
     product = GKPProduct(first, source)
     before = _snapshot(product)
     for module in (state, source, product):
@@ -189,7 +195,7 @@ def test_bosonic_weight_underflow_keeps_higher_harmonics_and_other_factors(devic
     mean = torch.zeros_like(state.mean, dtype=torch.cfloat)
     weights = torch.full_like(state.weight, 1 / state.weight.shape[-1], dtype=torch.cfloat)
     receiver = GKPResource(dqp.BosonicState([cov, mean, weights]), backend='bosonic')
-    target = GKPProduct(dqp.BargmannState(zero.flip(0), nmode=1), receiver)
+    target = GKPProduct(_fixed_fock(zero.flip(0)), receiver)
     saved = _snapshot(target)
     with pytest.raises(ValueError, match='weights would underflow'):
         target.load_state_dict(before)

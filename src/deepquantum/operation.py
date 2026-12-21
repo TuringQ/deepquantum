@@ -10,7 +10,7 @@ from torch import nn, vmap
 from .distributed import dist_many_targ_gate
 from .qmath import evolve_den_mat, evolve_state, inverse_permutation, state_to_tensors
 from .state import DistributedQubitState, MatrixProductState
-from .utils import apply_complex_fix
+from .utils import _check_wire_range, _wire_indices, apply_complex_fix
 
 
 class Operation(nn.Module):
@@ -89,22 +89,10 @@ class Operation(nn.Module):
                 return self.vector_rep(x)
 
     def _convert_indices(self, indices: int | list[int]) -> list[int]:
-        """Convert and check the indices of the qubits."""
-        if isinstance(indices, int):
-            indices = [indices]
-        assert isinstance(indices, list), 'Invalid input type'
-        assert all(isinstance(i, int) for i in indices), 'Invalid input type'
-        if len(indices) > 0:
-            assert min(indices) > -1 and max(indices) < self.nqubit, 'Invalid input'
-        assert len(set(indices)) == len(indices), 'Invalid input'
-        return indices
+        return _wire_indices(indices, self.nqubit)
 
     def _check_minmax(self, minmax: list[int]) -> None:
-        """Check the minimum and maximum indices of the qubits."""
-        assert isinstance(minmax, list)
-        assert len(minmax) == 2
-        assert all(isinstance(i, int) for i in minmax)
-        assert -1 < minmax[0] <= minmax[1] < self.nqubit
+        _check_wire_range(minmax, self.nqubit)
 
 
 class Gate(Operation):

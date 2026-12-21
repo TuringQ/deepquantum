@@ -6,9 +6,9 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
+from deepquantum.photonic.moments import quadrature_moments_fock
 from deepquantum.photonic.qec.resource import GKPResource
 from deepquantum.photonic.qec.tomography import import_tomography
-from deepquantum.photonic.qmath import quadrature_moments_fock
 
 
 def _record(rho, *, lattice='square', **kwargs):

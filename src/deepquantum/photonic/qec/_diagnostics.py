@@ -9,7 +9,7 @@ import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp, _check_work, _gaussian_contract_terms
 from ..gradient import _can_specialize
-from ..qmath import photon_number_mean_var_cv, photon_number_mean_var_fock
+from ..moments import photon_number_mean_var_cv, photon_number_mean_var_fock
 from ..state import BargmannState, BosonicState
 
 _BOSONIC_BLOCK_BYTES = 64 << 20

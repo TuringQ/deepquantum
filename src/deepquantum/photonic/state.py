@@ -16,7 +16,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import apply_complex_fix
+from ..utils import _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -34,16 +34,18 @@ from .bargmann import (
 )
 from .draw import GaussianGraphVisualizer
 from .gradient import _can_specialize, _collect_loss_fields, _loss_readout
+from .moments import (
+    first_order_indices,
+    moment_powers,
+    moment_wires,
+    project_quadrature_mean,
+    project_quadrature_moments,
+    quadrature_angles,
+    quadrature_mean_ladder,
+    quadrature_moments_ladder,
+    resolve_photon_centering,
+)
 from .qmath import (
-    _first_order_indices,
-    _moment_powers,
-    _moment_wires,
-    _project_quadrature_mean,
-    _project_quadrature_moments,
-    _quadrature_angles,
-    _quadrature_mean_ladder,
-    _quadrature_moments_ladder,
-    _resolve_photon_moment_options,
     cv_to_wigner,
     dirac_rep,
     fock_to_wigner,
@@ -456,6 +458,15 @@ class BargmannState(nn.Module):
             tensor = tensor + 0j
         if is_dm and not den_mat:
             raise ValueError('A density-matrix input requires den_mat=True')
+        # Drop only exact trailing zeros shared by the batch, before forming a projector.
+        # A zero amplitude with a tangent or a gradient still contributes to derivatives.
+        if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
+            occupied = tensor != 0
+            for axis in range(1, tensor.ndim):
+                other = tuple(i for i in range(tensor.ndim) if i != axis)
+                levels = occupied.any(dim=other).nonzero()
+                size = int(levels[-1, 0]) + 1 if levels.numel() else 1
+                tensor = tensor.narrow(axis, 0, min(size, tensor.shape[axis]))
         if den_mat and not is_dm:
             batch = tensor.shape[0]
             ket = tensor.reshape(batch, -1)
@@ -879,6 +890,10 @@ class BargmannState(nn.Module):
         Returns:
             The squared norm or trace, with shape ``(batch,)``.
         """
+        return self._norm(input_dtype=self.mat_a.real.dtype)
+
+    def _norm(self, *, input_dtype: torch.dtype) -> torch.Tensor:
+        """Check trace roundoff at the input precision, even when sampling in higher precision."""
         if self._is_gkp_grid():
             from .qec._grid import grid_norm
 
@@ -893,14 +908,16 @@ class BargmannState(nn.Module):
                 self._check_product(True)
                 polyexp = polyexp.tensor_product(polyexp.conj())
             value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
-        return self._real_norm(value)
+        return self._real_norm(value, input_dtype=input_dtype)
 
     @staticmethod
-    def _real_norm(value: torch.Tensor) -> torch.Tensor:
+    def _real_norm(value: torch.Tensor, *, input_dtype: torch.dtype | None = None) -> torch.Tensor:
         """Discard trace roundoff only after validating the complex result."""
+        if input_dtype is None:
+            input_dtype = value.real.dtype
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
-        tolerance = 100 * torch.finfo(value.real.dtype).eps * (1 + value.real.abs())
+        tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
         if bool((value.imag.abs() > tolerance).any()):
             raise ValueError('State norm or trace has a significant imaginary component')
         return value.real
@@ -915,7 +932,7 @@ class BargmannState(nn.Module):
         self, wires: int | list[int] | None, *, require_positive: bool = True
     ) -> tuple[BargmannPolyExp, torch.Tensor]:
         """Validate selected modes and construct the moment generating function and state weight."""
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         density = self.to_dm()
         weight = density.norm()
         if require_positive and bool((weight <= 0).any()):
@@ -937,8 +954,8 @@ class BargmannState(nn.Module):
             Real tensor of shape ``(batch, len(wires), 1)`` in the current ``hbar`` and ``kappa`` units.
         """
         if self._has_bell_source() or self._is_gkp_grid():
-            selected = _moment_wires(wires, self.nmode)
-            angles = _quadrature_angles(phi, len(selected), self.vec_b, flatten=True)
+            selected = moment_wires(wires, self.nmode)
+            angles = quadrature_angles(phi, len(selected), self.vec_b, flatten=True)
             if self.nmode == 1:
                 from .qec._grid import grid_quadrature_mean
 
@@ -948,9 +965,9 @@ class BargmannState(nn.Module):
                 # Retain the zero derivative in both the state and the homodyne angle.
                 zero = self.vec_b[:, :1, :1].real * 0
                 first = zero.expand(-1, 2 * len(selected), -1)
-            return _project_quadrature_mean(first, angles)
+            return project_quadrature_mean(first, angles)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
-        first = _quadrature_mean_ladder(_annihilation_means(generating), phi)
+        first = quadrature_mean_ladder(_annihilation_means(generating), phi)
         return first / weight[:, None, None] if normalize else first
 
     @overload
@@ -1022,26 +1039,26 @@ class BargmannState(nn.Module):
             from .qec._bell_moments import bell_quadrature_moments
             from .qec._grid import grid_quadrature_moments
 
-            selected = _moment_wires(wires, self.nmode)
+            selected = moment_wires(wires, self.nmode)
             if self.nmode == 1:
                 cov, mean = grid_quadrature_moments(self)
             else:
                 cov, mean = bell_quadrature_moments(self)
                 indices = selected + [i + self.nmode for i in selected]
                 cov, mean = cov[:, indices][:, :, indices], mean[:, indices]
-            return (cov, mean) if phi is None else _project_quadrature_moments(cov, mean, phi)
+            return (cov, mean) if phi is None else project_quadrature_moments(cov, mean, phi)
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         nwire = generating.nfree // 2
         if centered is None:
             centered = powers is None
         if powers is not None:
-            angles = _quadrature_angles(phi, nwire, weight)
-            terms = _moment_powers(powers, nwire)
-            columns = _first_order_indices(terms)
+            angles = quadrature_angles(phi, nwire, weight)
+            terms = moment_powers(powers, nwire)
+            columns = first_order_indices(terms)
             if columns is None:
                 moments = _homodyne_moments(generating, angles, terms, weight, centered=centered)
             else:
-                first = _quadrature_mean_ladder(_annihilation_means(generating, columns), angles[columns])
+                first = quadrature_mean_ladder(_annihilation_means(generating, columns), angles[columns])
                 moments = first.squeeze(-1)
                 if centered:
                     moments = moments * 0
@@ -1051,7 +1068,7 @@ class BargmannState(nn.Module):
             # Its Hessian is the centered second cumulant, independent of the
             # displacement, including at a zero reflected or transmitted field.
             matrix, linear = generating.mat_a[:, 0], generating.vec_b[:, 0, nwire:]
-            covariance, _ = _quadrature_moments_ladder(
+            covariance, _ = quadrature_moments_ladder(
                 torch.zeros_like(linear),
                 matrix[:, :nwire, nwire:],
                 matrix[:, nwire:, nwire:],
@@ -1064,7 +1081,7 @@ class BargmannState(nn.Module):
             # A normalized moment has zero sensitivity to an independent overall weight.
             factor = (1 + weight * 0 if normalize else weight)[:, None, None]
             covariance, first = covariance * factor, first * factor
-            return (covariance, first) if phi is None else _project_quadrature_moments(covariance, first, phi)
+            return (covariance, first) if phi is None else project_quadrature_moments(covariance, first, phi)
         alpha = _annihilation_means(generating)
         normal, anomalous = [], []
         for i in range(nwire):
@@ -1074,10 +1091,10 @@ class BargmannState(nn.Module):
             )
         normal = torch.stack(normal, dim=-2)
         anomalous = torch.stack(anomalous, dim=-2)
-        second, first = _quadrature_moments_ladder(
+        second, first = quadrature_moments_ladder(
             alpha, normal, anomalous, weight, centered=centered, normalize=normalize
         )
-        return (second, first) if phi is None else _project_quadrature_moments(second, first, phi)
+        return (second, first) if phi is None else project_quadrature_moments(second, first, phi)
 
     @_loss_readout
     def photon_number_mean_var(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1093,7 +1110,7 @@ class BargmannState(nn.Module):
             ``(mean, var)``, each with shape ``(batch, len(wires))``.
             The state weight must be positive.
         """
-        wires = _moment_wires(wires, self.nmode)
+        wires = moment_wires(wires, self.nmode)
         if self._is_gkp_grid():
             from .qec._grid import grid_moments
 
@@ -1162,41 +1179,26 @@ class BargmannState(nn.Module):
         centered: bool | None = None,
         normalize: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        r"""Get 2nd-order or arbitrary higher-order photon-number moments without a Fock cutoff.
+        r"""Compute photon-number moments of this Bargmann state without a Fock cutoff.
 
-        Moment definitions, ``powers`` ordering, and ``normal_ordered`` / ``centered`` options match
-        :meth:`~deepquantum.photonic.circuit.QumodeCircuit.photon_number_moments`.
-
-        For an unnormalized conditional branch with state weight :math:`w = \operatorname{Tr}\rho`
-        (such as a state returned by ``post_select(..., normalize=False)``), setting
-        ``normalize=False`` keeps every moment scaled by :math:`w`: raw and normally ordered
-        moments add linearly over mutually exclusive branches, and an all-zero row ``(0, ..., 0)``
-        returns :math:`w`. Unnormalized centered moments of order :math:`\ge 2` vanish at
-        :math:`w = 0`, where forward-mode JVP yields the directional right derivative. In general
-        that derivative depends on the direction in which the branch leaves zero weight, so no
-        linear gradient holds for every perturbation of the state, and reverse-mode gradients are
-        ``nan`` on zero-weight entries. A single Gaussian term is the exception: its weighted
-        central moments are :math:`w` times those of the term, linear in :math:`w`, so reverse mode
-        is defined there as well.
+        After ``post_select(..., normalize=False)``, set ``normalize=False`` here to retain the
+        branch weight :math:`W=\operatorname{Tr}\rho`. An all-zero exponent row then returns :math:`W`.
+        See :meth:`~deepquantum.photonic.circuit.QumodeCircuit.photon_number_moments` for the
+        moment definitions and the derivatives at zero weight.
 
         Args:
             wires: Distinct local modes in output order. Default: ``None`` (all modes)
-            powers: Optional 2D sequence or integer tensor of nonnegative exponents in ``wires``
-                order. Default: ``None`` (return the 2nd-order matrix and 1st-order mean pair)
-            normal_ordered: Compute normally ordered factorial moments instead of ordinary
-                :math:`\hat n_i` powers. Mutually exclusive with ``centered=True``. Default: ``False``
-            centered: Center around normalized mode means :math:`\bar n_i = \operatorname{Tr}(\rho\hat n_i)/w`.
-                Defaults to ``True`` for the default 2nd-order pair when ``normal_ordered=False``,
-                and ``False`` otherwise. Default: ``None``
-            normalize: Divide by the state weight :math:`w`, which must then be positive for every
-                batch entry. Default: ``True``
+            powers: Rows of nonnegative integer exponents in ``wires`` order. Default: ``None``
+            normal_ordered: Use falling factorials. Incompatible with ``centered=True``. Default: ``False``
+            centered: Subtract the normalized mean of each mode before taking powers.
+                Default: ``None`` (center only when ``powers=None`` and ``normal_ordered=False``)
+            normalize: Divide by the branch weight, which must then be positive. Default: ``True``
 
         Returns:
-            ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
-            or a real tensor of shape ``(batch, len(powers))`` in request order when ``powers`` is
-            provided.
+            For :math:`K` modes, ``(second, mean)`` of shape ``(batch, K, K)`` and ``(batch, K)``
+            if ``powers=None``. Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
         """
-        resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
+        resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
         if powers is None and resolved_centered and normalize and self._is_gkp_grid():
             mean, var = self.photon_number_mean_var(wires)
             return var.diag_embed(), mean
@@ -1206,11 +1208,11 @@ class BargmannState(nn.Module):
             cov, mean = bell_number_moments(self)
             if wires is None:
                 return cov, mean
-            selected = _moment_wires(wires, self.nmode)
+            selected = moment_wires(wires, self.nmode)
             return cov[:, selected][:, :, selected], mean[:, selected]
         generating, weight = self._prepare_moments(wires, require_positive=normalize)
         nwire = generating.nfree // 2
-        terms = None if powers is None else _moment_powers(powers, nwire)
+        terms = None if powers is None else moment_powers(powers, nwire)
         return _photon_number_moments(
             generating,
             terms,
@@ -1260,6 +1262,7 @@ class BosonicState(nn.Module):
 
     def __init__(self, state: str | list = 'vac', nmode: int | None = None, cutoff: int | None = None) -> None:
         super().__init__()
+        self._normalized_source = state == 'vac'
         if state == 'vac':
             if nmode is None:
                 nmode = 1
@@ -1415,14 +1418,13 @@ class CatState(BosonicState):
     Args:
         r: Displacement magnitude :math:`|r|`. Default: ``None``
         theta: Displacement angle :math:`\theta`. Default: ``None``
-        p: Parity, where :math:`\theta=p\pi`. ``p=0`` corresponds to an even cat state, and ``p=1`` an odd cat state.
-            Default: 1
+        p: Parity setting the relative phase :math:`p\pi`. Use ``0`` for an even cat or ``1`` for an odd cat.
+            An odd cat requires a nonzero displacement. Default: 1
         cutoff: The Fock space truncation. Default: ``None``
     """
 
     def __init__(self, r: Any = None, theta: Any = None, p: int = 1, cutoff: int | None = None) -> None:
         nmode = 1
-        covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2)
         if r is None:
             r = torch.rand(1)[0]
         if theta is None:
@@ -1433,28 +1435,31 @@ class CatState(BosonicState):
             theta = torch.tensor(theta, dtype=torch.float)
         if not isinstance(p, torch.Tensor):
             p = torch.tensor(p, dtype=torch.long)
-        real_part = r * torch.cos(theta)
-        imag_part = r * torch.sin(theta)
-        means = (
-            torch.stack(
-                [
-                    torch.stack([real_part, imag_part]) + 0j,
-                    -torch.stack([real_part, imag_part]) + 0j,
-                    torch.stack([imag_part, -real_part]) * 1j,
-                    -torch.stack([imag_part, -real_part]) * 1j,
-                ]
-            )
-            * dqp.hbar**0.5
-            / dqp.kappa
-        )
-        temp = torch.exp(-2 * r**2)
-        w0 = 0.5 / (1 + temp * torch.cos(p * torch.pi)) + 0j
-        w1 = w0
-        w2 = torch.exp(-1j * torch.pi * p) * temp * w0
-        w3 = torch.exp(1j * torch.pi * p) * temp * w0
-        weights = torch.stack([w0, w1, w2, w3])
+        alpha = torch.stack([r * theta.cos(), r * theta.sin()])
+        covs = torch.eye(2, dtype=alpha.dtype, device=alpha.device) * (dqp.hbar / (4 * dqp.kappa**2))
+        cross = torch.stack([alpha[1], -alpha[0]]) * 1j
+        axis = alpha + 0j
+        means = torch.stack([axis, -axis, cross, -cross]) * (dqp.hbar**0.5 / dqp.kappa)
+
+        # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
+        exponent = -2 * alpha.square().sum(0)
+        overlap = exponent.exp()
+        # Integer parity has an exact real phase, including for floating-point tensors.
+        parity = p.round() if p.is_floating_point() else p
+        phase = 1 - 2 * (parity % 2)
+        if p.is_floating_point():
+            phase = phase * torch.exp(-1j * torch.pi * (p - parity))
+        norm = -exponent.expm1() + (1 + phase.real) * overlap
+        with _validation_values(norm) as (values, _):
+            if (values == 0).any():
+                raise ValueError('An odd cat state requires a nonzero displacement.')
+        # Each diagonal term and its interference partner contribute 1/2 to the real trace.
+        interference = 0.5 * overlap * phase / norm + 0j
+        diagonal = 0.5 - interference.real + 0j
+        weights = torch.stack([diagonal, diagonal, interference, interference.conj()])
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
+        self._normalized_source = True
 
 
 # ruff: noqa: E741
@@ -1518,6 +1523,7 @@ class GKPState(BosonicState):
         covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2) * (1 - exp_eps) / (1 + exp_eps)
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
+        self._normalized_source = True
 
     def _update_weight(self, k: torch.Tensor, l: torch.Tensor, theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
         """Compute the updated coefficients c_{k, l}(theta, phi) for given k, l, theta, and phi.
@@ -1745,7 +1751,8 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     cov = xpxp_to_xxpp(vmap(combine_tensors)(covs))
     mean = xpxp_to_xxpp(vmap(combine_tensors)(means, ndim_ds=1))
     weight = vmap(multi_kron)(weights)
-    result = BosonicState([cov, mean, weight], nmode, cutoff)
+    combined = BosonicState([cov, mean, weight], nmode, cutoff)
+    combined._normalized_source = all(state._normalized_source for state in states)
     if fields := _collect_loss_fields(states):
-        result._loss_fields = fields
-    return result
+        combined._loss_fields = fields
+    return combined

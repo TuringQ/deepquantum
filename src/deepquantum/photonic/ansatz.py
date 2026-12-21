@@ -16,7 +16,12 @@ from .state import FockState
 
 
 class Clements(QumodeCircuit):
-    """Clements circuit."""
+    """Build a Clements interferometer with encoded MZI angles and diagonal phases.
+
+    Use ``phi_first=True`` with the ``'cssr'`` decomposition and ``False`` with ``'cssl'``.
+    Pass the phase positions from :meth:`~deepquantum.photonic.decompose.UnitaryDecomposer.decomp`
+    to :meth:`dict2data` to obtain the circuit input.
+    """
 
     def __init__(
         self, nmode: int, init_state: Any, cutoff: int | None = None, basis: bool = True, phi_first: bool = True
@@ -30,30 +35,20 @@ class Clements(QumodeCircuit):
                 self.mzi([wire, wire + 1], phi_first=phi_first, encode=True)
 
     def _layout(self) -> list[tuple[str, int]]:
-        """List the gates in circuit order as ``('ps', wire)`` or ``('mzi', wire)`` acting on ``(wire, wire + 1)``.
-
-        The MZI layers alternate between the pairs ``(0, 1), (2, 3), ...`` and ``(1, 2), (3, 4), ...``, starting
-        with the first kind. The phase shifters come after the MZIs if ``phi_first`` and before them otherwise.
-        """
+        """List phase shifters and nearest-neighbor MZIs in the order used by the encoder."""
         mzis = [('mzi', wire) for layer in range(self.nmode) for wire in range(layer % 2, self.nmode - 1, 2)]
         shifters = [('ps', wire) for wire in range(self.nmode)]
         return mzis + shifters if self.phi_first else shifters + mzis
 
     def dict2data(self, angle_dict: dict, dtype: torch.dtype = torch.float) -> torch.Tensor:
-        """Convert the phase-shifter dictionary of a decomposition to the input data for the circuit.
-
-        Use the ``dic_pos`` returned by :meth:`~deepquantum.photonic.decompose.UnitaryDecomposer.decomp` with
-        ``'cssr'`` for ``phi_first=True`` or ``'cssl'`` for ``phi_first=False``.
+        """Pack the phase positions of a Clements decomposition in circuit order.
 
         Args:
-            angle_dict: Mapping from ``(mode, column)`` to an angle, where column ``k`` is the ``k``-th phase
-                shifter on that mode. Angles can be numbers or tensors of shape ``()`` or ``(batch,)``.
-            dtype: The dtype of the returned data. Tensor angles keep their device even when
-                the default device differs. Default: ``torch.float``
+            angle_dict: The ``dic_pos`` mapping from ``(mode, column)`` to scalar or batched angles in radians.
+            dtype: Output dtype. Tensor angles keep their device. Default: ``torch.float``
 
         Returns:
-            A tensor of shape ``(nmode**2,)`` for scalar angles or ``(batch, nmode**2)`` for angles of shape
-            ``(batch,)``, ordered like the encoded gates of the circuit with ``(theta, phi)`` for each MZI.
+            A tensor of shape ``(nmode**2,)`` or ``(batch, nmode**2)`` with each MZI encoded as ``(theta, phi)``.
         """
         angles = {
             key: angle.to(dtype=dtype) if isinstance(angle, torch.Tensor) else torch.as_tensor(angle, dtype=dtype)

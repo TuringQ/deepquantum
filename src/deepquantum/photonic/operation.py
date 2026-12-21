@@ -8,6 +8,7 @@ from torch import nn, vmap
 
 from ..qmath import evolve_den_mat, evolve_state, state_to_tensors
 from ..state import MatrixProductState
+from ..utils import _check_wire_range, _wire_indices
 from .bargmann import BargmannPolyExp, gaussian_channel_to_bargmann
 from .distributed import dist_gate
 from .state import BargmannState, DistributedFockState
@@ -56,22 +57,10 @@ class Operation(nn.Module):
         return self.tensor_rep(x)
 
     def _convert_indices(self, indices: int | list[int]) -> list[int]:
-        """Convert and check the indices of the modes."""
-        if isinstance(indices, int):
-            indices = [indices]
-        assert isinstance(indices, list), 'Invalid input type'
-        assert all(isinstance(i, int) for i in indices), 'Invalid input type'
-        if len(indices) > 0:
-            assert min(indices) > -1 and max(indices) < self.nmode, 'Invalid input'
-        assert len(set(indices)) == len(indices), 'Invalid input'
-        return indices
+        return _wire_indices(indices, self.nmode)
 
     def _check_minmax(self, minmax: list[int]) -> None:
-        """Check the minimum and maximum indices of the modes."""
-        assert isinstance(minmax, list)
-        assert len(minmax) == 2
-        assert all(isinstance(i, int) for i in minmax)
-        assert -1 < minmax[0] <= minmax[1] < self.nmode
+        _check_wire_range(minmax, self.nmode)
 
     def get_bargmann(self) -> BargmannPolyExp | None:
         """Get the Bargmann representation of the quantum operation.

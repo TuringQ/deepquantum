@@ -9,7 +9,7 @@ import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
 from ..gradient import _can_specialize
-from ..qmath import _moment_weight, _quadrature_moments_from_raw
+from ..moments import quadrature_moments_from_raw, quadrature_weight
 from ..state import BargmannState
 
 _LABELS = {'0': (1, 0), '1': (0, 1), '+': (1, 1), '-': (1, -1), '+i': (1, 1j), '-i': (1, -1j)}
@@ -335,7 +335,7 @@ def _grid_integrals(ket: BargmannState, *, second: bool) -> tuple[torch.Tensor, 
 def grid_quadrature_mean(ket: BargmannState, normalize: bool) -> torch.Tensor:
     """Evaluate first moments without computing second moments or promoting the ket."""
     mass, x, y = _grid_integrals(ket, second=False)
-    weight = _moment_weight(mass, normalize)
+    weight = quadrature_weight(mass, normalize)
     if not normalize:
         # Restore the same Gaussian overlap prefactor as in grid_norm.
         weight = (1 - ket.mat_a[:, 0].real.square()).sqrt()
@@ -348,4 +348,4 @@ def grid_quadrature_moments(ket: BargmannState) -> tuple[torch.Tensor, torch.Ten
     unit = math.sqrt(dqp.hbar / 2) / dqp.kappa
     mean = torch.stack((x, y), -1).unsqueeze(-1) * unit
     second = torch.stack((xx, xy, xy, yy), -1).reshape(-1, 2, 2) * unit**2
-    return _quadrature_moments_from_raw(second, mean, mass)
+    return quadrature_moments_from_raw(second, mean, mass)
