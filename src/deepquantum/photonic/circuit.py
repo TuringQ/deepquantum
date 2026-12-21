@@ -17,6 +17,7 @@ import torch
 from svgwrite import Drawing
 from torch import nn, vmap
 from torch.distributions.multivariate_normal import MultivariateNormal
+from torch.utils._pytree import tree_leaves
 
 import deepquantum.photonic as dqp
 
@@ -163,6 +164,11 @@ class QumodeCircuit(Operation):
         name: The name of the circuit. Default: ``None``
         mps: Whether to use matrix product state representation. Default: ``False``
         chi: The bond dimension for matrix product state representation. Default: ``None``
+
+    Note:
+        ``copy.deepcopy(cir)`` keeps the latest output readable as an independent snapshot.
+        Run the copy again to differentiate its output with respect to new data or its own parameters.
+        Parameters shared by several gates remain shared within the copy.
     """
 
     wires: list[int]
@@ -364,6 +370,39 @@ class QumodeCircuit(Operation):
     def _apply(self, fn: Any, recurse: bool = True) -> 'QumodeCircuit':
         self._invalidate_state()
         return super()._apply(fn, recurse=recurse)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'QumodeCircuit':
+        """Copy circuit bindings and saved values without carrying over the original autograd graph."""
+        other = type(self).__new__(type(self))
+        memo[id(self)] = other
+        state = self.__getstate__()
+
+        def snapshot(tensor: torch.Tensor, *, keep_grad: bool = False) -> None:
+            # Tensor deepcopy only accepts leaves. Reuse one independent value for every alias.
+            if not tensor.is_leaf and id(tensor) not in memo:
+                memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad)
+
+        # Encoded controls can be views of input data. Preserve differentiable buffers as independent leaves.
+        for buffer in self.buffers():
+            snapshot(buffer, keep_grad=buffer.requires_grad)
+        for module in self.modules():
+            # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
+            if fields := getattr(module, '_loss_fields', None):
+                memo.setdefault(id(fields), [])
+            # Measurements and TDM circuits save samples outside their registered buffers.
+            for value in vars(module).values():
+                if isinstance(value, torch.Tensor):
+                    snapshot(value)
+        # Only unpack the nested execution results. Other attributes may contain circular references.
+        outputs = state.get('state'), state.get('_state_raw'), state.get('state_measured')
+        for value in tree_leaves(outputs):
+            if isinstance(value, torch.Tensor):
+                snapshot(value)
+            elif isinstance(value, BargmannState):
+                for buffer in value.buffers():
+                    snapshot(buffer)
+        other.__setstate__(deepcopy(state, memo))
+        return other
 
     def __add__(self, rhs: 'QumodeCircuit') -> 'QumodeCircuit':
         """Addition of the ``QumodeCircuit``.
