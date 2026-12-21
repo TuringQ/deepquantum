@@ -15,6 +15,31 @@ dtype = torch.float64
 cdtype = torch.complex128
 
 
+@pytest.mark.parametrize('default', [torch.float32, torch.float64])
+def test_bargmann_construction_precision(default, request):
+    previous = torch.get_default_dtype()
+    request.addfinalizer(lambda: torch.set_default_dtype(previous))
+    torch.set_default_dtype(default)
+    for state in ('vac', [1], [(0.35j, [1])]):
+        assert dq.BargmannState(state).to_fock(2).dtype == torch.tensor(0j).dtype
+
+    for angle in (0.35, torch.tensor(0.35, dtype=torch.double, requires_grad=True)):
+        cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+        cir.d(0, 1, 0)
+        cir.ps(0, angle)
+        cir()
+        phase = torch.as_tensor(angle)
+        torch.testing.assert_close(cir.quadrature_mean(0).squeeze(), 2 * phase.cos())
+
+        # Converting the circuit cannot recover digits lost when constructing the phase shifter.
+        cir.to(torch.double)
+        cir()
+        mean = cir.quadrature_mean(0).squeeze()
+        torch.testing.assert_close(mean, 2 * phase.double().cos(), atol=1e-12, rtol=0)
+        if phase.requires_grad:
+            torch.testing.assert_close(torch.autograd.grad(mean, angle)[0], -2 * phase.sin(), atol=1e-12, rtol=0)
+
+
 def polyexp(mat_a, vec_b, coeff_c):
     mat_a = torch.as_tensor(mat_a, dtype=cdtype)
     nvar = mat_a.shape[-1]

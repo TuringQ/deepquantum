@@ -70,6 +70,10 @@ def _check_photonic_gates():
     for cir in (circuit, reference):
         cir.set_hardware_model(dqp.HardwareModel(seed=17).gaussian(sigma=0.02))
     _assert_state_matches(circuit(), reference())
+    # A double-precision gate on a rank wire also needs a double-precision receive buffer.
+    for cir in (circuit, reference):
+        cir.ps(0, torch.tensor(0.35, dtype=torch.double))
+    _assert_state_matches(circuit(), reference())
 
 
 def _check_photonic_swaps():

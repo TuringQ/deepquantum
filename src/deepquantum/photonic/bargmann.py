@@ -30,6 +30,7 @@ from .moments import (
     wick_moments,
 )
 from .qmath import fock_combinations, quadrature_to_ladder
+from .utils import _default_complex_dtype
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
@@ -330,15 +331,17 @@ def fock_to_bargmann(tensor: torch.Tensor, nvar: int) -> BargmannPolyExp:
 
 
 def vacuum_bargmann(
-    nvar: int, dtype: torch.dtype = torch.cfloat, device: torch.device | str | None = None
+    nvar: int, dtype: torch.dtype | None = None, device: torch.device | str | None = None
 ) -> BargmannPolyExp:
     """Get the vacuum kernel :math:`F=1` on ``nvar`` free variables.
 
     Args:
         nvar: The number of free variables, one per mode for a ket or two per mode for a density operator.
-        dtype: The complex dtype of the coefficients. Default: ``torch.cfloat``
+        dtype: The complex dtype of the coefficients. By default, match the current floating-point precision.
         device: The device of the coefficients. Default: ``None``
     """
+    if dtype is None:
+        dtype = _default_complex_dtype()
     mat_a = torch.zeros(1, 1, nvar, nvar, dtype=dtype, device=device)
     vec_b = torch.zeros(1, 1, nvar, dtype=dtype, device=device)
     coeff_c = torch.ones(1, 1, dtype=dtype, device=device)

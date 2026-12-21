@@ -101,7 +101,7 @@ from .state import (
     combine_bosonic_states,
 )
 from .torontonian_ import torontonian
-from .utils import _chunk_capacity
+from .utils import _chunk_capacity, _default_complex_dtype, _promote_pair
 
 if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
@@ -313,6 +313,9 @@ class QumodeCircuit(Operation):
                 self.init_state = MatrixProductState(
                     nsite=self.nmode, state=init_state, chi=self.chi, qudit=self.cutoff, normalize=False
                 )
+                # The shared MPS constructor uses complex64 for occupation numbers.
+                if isinstance(init_state, str) or all(isinstance(n, int) for n in init_state):
+                    self.init_state.to(torch.get_default_dtype())
             else:
                 if self.backend == 'fock':
                     self.init_state = FockState(
@@ -812,7 +815,7 @@ class QumodeCircuit(Operation):
         elif stepwise:
             cov, mean = operators([cov, mean])
         else:
-            sp_mat = self._get_symplectic(operators, cov)
+            sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
             cov = sp_mat @ cov @ sp_mat.mT
             mean = self._get_displacement(mean, operators)
         return [cov.squeeze(0), mean.squeeze(0)]
@@ -1753,7 +1756,7 @@ class QumodeCircuit(Operation):
         if model is not None:
             u = model._apply_io_plugins(u, run, 'output')
         if u is None:
-            return torch.eye(self.nmode, dtype=torch.cfloat)
+            return torch.eye(self.nmode, dtype=_default_complex_dtype())
         else:
             return u
 
@@ -1772,11 +1775,16 @@ class QumodeCircuit(Operation):
                 raise ValueError(
                     'A circuit containing channels has no symplectic-only representation; call the circuit.'
                 )
-            s = op.get_symplectic() if s is None else op.get_symplectic() @ s
+            matrix = op.get_symplectic()
+            if s is None:
+                s = matrix
+            else:
+                matrix, s = _promote_pair(matrix, s)
+                s = matrix @ s
         if s is None:
             nquad = 2 * self._nmode_tdm
             if cov is None:
-                return torch.eye(nquad, dtype=torch.float)
+                return torch.eye(nquad)
             return torch.eye(nquad, dtype=cov.dtype, device=cov.device)
         return s
 
@@ -1806,10 +1814,12 @@ class QumodeCircuit(Operation):
                 continue
             if isinstance(op, Channel):
                 matrix_x, _ = op.update_transform_xy()
+                matrix_x, mean = _promote_pair(matrix_x, mean)
                 indices = torch.tensor(op.wires + [wire + nmode for wire in op.wires], device=mean.device)
-                mean = mean.index_copy(-2, indices, matrix_x.to(mean.dtype) @ mean.index_select(-2, indices))
+                mean = mean.index_copy(-2, indices, matrix_x @ mean.index_select(-2, indices))
             else:
-                mean = op.get_symplectic().to(mean.dtype) @ mean + op.get_displacement()
+                matrix, mean = _promote_pair(op.get_symplectic(), mean)
+                mean = matrix @ mean + op.get_displacement()
         return mean
 
     def _get_permanent_norms(self, init_state: torch.Tensor, final_state: torch.Tensor) -> torch.Tensor:

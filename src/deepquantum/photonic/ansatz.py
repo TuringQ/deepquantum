@@ -13,6 +13,7 @@ from ..qmath import is_unitary
 from .circuit import QumodeCircuit
 from .qmath import sort_dict_fock_basis, takagi
 from .state import FockState
+from .utils import _default_complex_dtype
 
 
 class Clements(QumodeCircuit):
@@ -84,7 +85,7 @@ class GaussianBosonSampling(QumodeCircuit):
         if not isinstance(squeezing, torch.Tensor):
             squeezing = torch.tensor(squeezing).reshape(-1)
         if not isinstance(unitary, torch.Tensor):
-            unitary = torch.tensor(unitary, dtype=torch.cfloat).reshape(-1, nmode)
+            unitary = torch.tensor(unitary, dtype=_default_complex_dtype()).reshape(-1, nmode)
         assert unitary.dtype in (torch.cfloat, torch.cdouble)
         assert unitary.shape[-1] == unitary.shape[-2] == nmode
         assert is_unitary(unitary)

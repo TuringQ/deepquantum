@@ -16,6 +16,7 @@ from .gate import BeamSplitterSingle, Displacement
 from .gradient import _OPAFullLossNoise, _coupling_fields, _loss_field
 from .operation import Channel
 from .qmath import _times_i
+from .utils import _as_real_tensor, _promote_pair
 
 
 def _loss_to_theta(inputs: Any, convention: str) -> torch.Tensor | None:
@@ -24,8 +25,7 @@ def _loss_to_theta(inputs: Any, convention: str) -> torch.Tensor | None:
         inputs = inputs[0]
     if inputs is None:
         return None
-    if not isinstance(inputs, torch.Tensor):
-        inputs = torch.tensor(inputs, dtype=torch.float)
+    inputs = _as_real_tensor(inputs)
     if convention == 'theta':
         return inputs
     elif convention == 't':
@@ -60,7 +60,7 @@ def _attenuate_moments(
     cross = target[:, None] ^ target
     cov = torch.where(both, power.reshape(()), torch.where(cross, field.reshape(()), 1.0)) * cov
     cov.diagonal(dim1=-2, dim2=-1).add_(target * noise)
-    return [cov, scale[:, None].to(mean.dtype) * mean, *state[2:]]
+    return [cov, scale[:, None] * mean, *state[2:]]
 
 
 class _CalibratedLossChannel(Channel):
@@ -177,9 +177,7 @@ class DisplacementChannel(_CalibratedLossChannel):
         if inputs is None:
             values = [torch.rand(()), torch.rand(()) * 2 * torch.pi, torch.rand(()) * torch.pi]
         else:
-            values = [
-                v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.get_default_dtype()) for v in inputs
-            ]
+            values = [_as_real_tensor(v) for v in inputs]
             values = [v if v.is_floating_point() else v.to(torch.get_default_dtype()) for v in values]
             if self.convention == 't':
                 values[2] = _loss_to_theta(values[2], 't')
@@ -238,7 +236,7 @@ class DisplacementChannel(_CalibratedLossChannel):
         alpha = self.displacement_amplitude.reshape(())
         shift = torch.stack([alpha.real, alpha.imag]) * dqp.hbar**0.5 / dqp.kappa
         target = torch.arange(self.nmode, device=shift.device) == self.wires[0]
-        result[1] = result[1] + (shift[:, None] * target).reshape(-1, 1).to(result[1])
+        result[1] = result[1] + (shift[:, None] * target).reshape(-1, 1)
         return result
 
     def extra_repr(self) -> str:
@@ -354,13 +352,10 @@ class OPA(_CalibratedLossChannel):
         if inputs is None:
             return torch.rand(1)[0], torch.rand(1)[0] * 2 * torch.pi, torch.rand(1)[0] * 2 * torch.pi
         r, theta, loss = inputs
-        if not isinstance(r, torch.Tensor):
-            r = torch.tensor(r, dtype=torch.float)
-        if not isinstance(theta, torch.Tensor):
-            theta = torch.tensor(theta, dtype=torch.float)
+        r = _as_real_tensor(r)
+        theta = _as_real_tensor(theta)
         if self.convention == 'gain_db':
-            if not isinstance(loss, torch.Tensor):
-                loss = torch.tensor(loss, dtype=torch.float)
+            loss = _as_real_tensor(loss)
             if r.is_complex() or loss.is_complex():
                 raise ValueError('OPA calibration requires real gain_db and loss_db.')
             _CheckCalibration.apply(
@@ -433,6 +428,7 @@ class OPA(_CalibratedLossChannel):
         wires = self.wires + [wire + self.nmode for wire in self.wires]
         dim = self.cutoff ** len(wires)
         matrix = self.get_superoperator().reshape(dim, dim)
+        x, matrix = _promote_pair(x, matrix)
         return evolve_state(x, matrix, 2 * self.nmode, wires, self.cutoff)
 
     def extra_repr(self) -> str:

@@ -15,6 +15,7 @@ from .bargmann import BargmannPolyExp, _gaussian_bargmann, passive_bargmann
 from .gradient import _coupling_fields
 from .operation import Delay, Gate
 from .qmath import _times_i, ladder_ops
+from .utils import _as_real_tensor, _default_complex_dtype
 
 
 class SingleGate(Gate):
@@ -146,9 +147,7 @@ class PhaseShift(SingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Get the local unitary matrix acting on creation operators."""
@@ -281,11 +280,7 @@ class BeamSplitter(DoubleGate):
         else:
             theta = inputs[0]
             phi = inputs[1]
-        if not isinstance(theta, (torch.Tensor, nn.Parameter)):
-            theta = torch.tensor(theta, dtype=torch.float)
-        if not isinstance(phi, (torch.Tensor, nn.Parameter)):
-            phi = torch.tensor(phi, dtype=torch.float)
-        return theta, phi
+        return _as_real_tensor(theta), _as_real_tensor(phi)
 
     def get_matrix(self, theta: Any, phi: Any) -> torch.Tensor:
         """Get the local unitary matrix acting on creation operators."""
@@ -528,8 +523,8 @@ class BeamSplitterTheta(BeamSplitter):
         elif isinstance(inputs, (list, tuple)) and len(inputs) == 1 and isinstance(inputs[0], torch.Tensor):
             # A delay passes a one-element slice. Keep its buffer shape and the original autograd graph.
             inputs = inputs[0].reshape(1)
-        theta, phi = self.inputs_to_tensor([inputs, torch.pi / 2])
-        phi = phi.to(theta.device, theta.dtype)
+        theta = _as_real_tensor(inputs)
+        phi = theta.new_tensor(torch.pi / 2)
         if self.requires_grad:
             self.theta = nn.Parameter(theta)
         else:
@@ -603,8 +598,10 @@ class BeamSplitterPhi(BeamSplitter):
         """Initialize the parameters."""
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        theta, phi = self.inputs_to_tensor([torch.pi / 4, inputs])
-        theta = theta.to(phi.device, phi.dtype)
+        elif isinstance(inputs, (list, tuple)) and len(inputs) == 1:
+            inputs = inputs[0]
+        phi = _as_real_tensor(inputs)
+        theta = torch.full_like(phi, torch.pi / 4)
         if self.requires_grad:
             self.phi = nn.Parameter(phi)
         else:
@@ -706,9 +703,7 @@ class BeamSplitterSingle(BeamSplitter):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 4 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Get the local unitary matrix acting on creation operators."""
@@ -797,7 +792,7 @@ class UAnyGate(Gate):
         super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         self.minmax = [min(self.wires), max(self.wires)]
         if not isinstance(unitary, torch.Tensor):
-            unitary = torch.tensor(unitary, dtype=torch.cfloat).reshape(-1, len(self.wires))
+            unitary = torch.tensor(unitary, dtype=_default_complex_dtype()).reshape(-1, len(self.wires))
         assert unitary.dtype in (torch.cfloat, torch.cdouble)
         assert unitary.shape[0] == len(self.wires), 'Please check wires'
         assert is_unitary(unitary), 'Please check the unitary matrix'
@@ -945,11 +940,7 @@ class Squeezing(SingleGate):
         else:
             r = inputs[0]
             theta = inputs[1]
-        if not isinstance(r, (torch.Tensor, nn.Parameter)):
-            r = torch.tensor(r, dtype=torch.float)
-        if not isinstance(theta, (torch.Tensor, nn.Parameter)):
-            theta = torch.tensor(theta, dtype=torch.float)
-        return r, theta
+        return _as_real_tensor(r), _as_real_tensor(theta)
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
         """Get the local symplectic matrix acting on annihilation and creation operators."""
@@ -1117,11 +1108,7 @@ class Squeezing2(DoubleGate):
         else:
             r = inputs[0]
             theta = inputs[1]
-        if not isinstance(r, (torch.Tensor, nn.Parameter)):
-            r = torch.tensor(r, dtype=torch.float)
-        if not isinstance(theta, (torch.Tensor, nn.Parameter)):
-            theta = torch.tensor(theta, dtype=torch.float)
-        return r, theta
+        return _as_real_tensor(r), _as_real_tensor(theta)
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
         """Get the local symplectic matrix acting on annihilation and creation operators."""
@@ -1317,11 +1304,7 @@ class Displacement(SingleGate):
         else:
             r = inputs[0]
             theta = inputs[1]
-        if not isinstance(r, (torch.Tensor, nn.Parameter)):
-            r = torch.tensor(r, dtype=torch.float)
-        if not isinstance(theta, (torch.Tensor, nn.Parameter)):
-            theta = torch.tensor(theta, dtype=torch.float)
-        return r, theta
+        return _as_real_tensor(r), _as_real_tensor(theta)
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
         """Get the local symplectic unitary matrix acting on annihilation and creation operators."""
@@ -1465,8 +1448,8 @@ class DisplacementPosition(Displacement):
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 - 1
         inputs = inputs * dqp.kappa / dqp.hbar**0.5
-        r, theta = self.inputs_to_tensor([inputs, 0])
-        theta = theta.to(r.device, r.dtype)
+        r = _as_real_tensor(inputs)
+        theta = r.new_tensor(0)
         if self.requires_grad:
             self.r = nn.Parameter(r)
         else:
@@ -1527,8 +1510,8 @@ class DisplacementMomentum(Displacement):
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 - 1
         inputs = inputs * dqp.kappa / dqp.hbar**0.5
-        r, theta = self.inputs_to_tensor([inputs, torch.pi / 2])
-        theta = theta.to(r.device, r.dtype)
+        r = _as_real_tensor(inputs)
+        theta = r.new_tensor(torch.pi / 2)
         if self.requires_grad:
             self.r = nn.Parameter(r)
         else:
@@ -1629,9 +1612,7 @@ class QuadraticPhase(SingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, s: Any) -> torch.Tensor:
         """Get the local symplectic matrix acting on annihilation and creation operators."""
@@ -1793,9 +1774,7 @@ class ControlledX(DoubleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, s: Any) -> torch.Tensor:
         """Get the local symplectic matrix acting on annihilation and creation operators."""
@@ -1961,9 +1940,7 @@ class ControlledZ(DoubleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, s: Any) -> torch.Tensor:
         """Get the local symplectic matrix acting on annihilation and creation operators."""
@@ -2082,9 +2059,7 @@ class CubicPhase(SingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix_state(self, gamma: Any) -> torch.Tensor:
         """Get the local transformation matrix acting on Fock state tensors."""
@@ -2164,9 +2139,7 @@ class Kerr(SingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix_state(self, kappa: Any) -> torch.Tensor:
         """Get the local transformation matrix acting on Fock state tensors."""
@@ -2249,9 +2222,7 @@ class CrossKerr(DoubleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0]
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix_state(self, kappa: Any) -> torch.Tensor:
         """Get the local transformation matrix acting on Fock state tensors."""

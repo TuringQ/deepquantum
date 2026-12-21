@@ -12,6 +12,7 @@ from ..utils import _check_wire_range, _wire_indices
 from .bargmann import BargmannPolyExp, gaussian_channel_to_bargmann
 from .distributed import dist_gate
 from .state import BargmannState, DistributedFockState
+from .utils import _promote_pair
 
 
 class Operation(nn.Module):
@@ -206,12 +207,14 @@ class Gate(Operation):
         """Perform a forward pass for state tensors."""
         nt = len(self.wires)
         matrix = self.update_matrix_state().reshape(self.cutoff**nt, self.cutoff**nt)
+        x, matrix = _promote_pair(x, matrix)
         return evolve_state(x, matrix, self.nmode, self.wires, self.cutoff)
 
     def op_den_mat(self, x: torch.Tensor) -> torch.Tensor:
         """Perform a forward pass for density matrices."""
         nt = len(self.wires)
         matrix = self.update_matrix_state().reshape(self.cutoff**nt, self.cutoff**nt)
+        x, matrix = _promote_pair(x, matrix)
         return evolve_den_mat(x, matrix, self.nmode, self.wires, self.cutoff)
 
     def op_mps(self, mps: MatrixProductState) -> MatrixProductState:
@@ -228,7 +231,12 @@ class Gate(Operation):
             end1 = right
             end2 = left
         wires = list(range(left, right + 1))
-        out = MatrixProductState(nsite=mps.nsite, state=mps.tensors, chi=mps.chi, normalize=mps.normalize)
+        sites = mps.tensors
+        if sites[0].dtype != mpo_tensors[0].dtype:
+            dtype = torch.promote_types(sites[0].dtype, mpo_tensors[0].dtype)
+            sites = [site.to(dtype) for site in sites]
+            mpo_tensors = [tensor.to(dtype) for tensor in mpo_tensors]
+        out = MatrixProductState(nsite=mps.nsite, state=sites, chi=mps.chi, normalize=mps.normalize)
         out.center_orthogonalization(end1, dc=-1, normalize=out.normalize)
         out.apply_mpo(mpo_tensors, wires)
         out.center_orthogonalization(end2, dc=-1, normalize=out.normalize)
@@ -239,6 +247,10 @@ class Gate(Operation):
         """Perform a forward pass for a distributed Fock state tensor."""
         nt = len(self.wires)
         matrix = self.update_matrix_state().reshape(self.cutoff**nt, self.cutoff**nt)
+        if matrix.dtype != x.amps.dtype:
+            # Collective exchanges require the communication buffer and the amplitudes to match.
+            matrix = matrix.to(torch.promote_types(x.amps.dtype, matrix.dtype))
+            x.to(matrix.real.dtype)
         targets = [self.nmode - wire - 1 for wire in self.wires]
         return dist_gate(x, targets, matrix)
 
@@ -257,8 +269,10 @@ class Gate(Operation):
             matrix, vector = self.update_transform_xp()
             size = 2 * len(wires)
             assert matrix.shape[-2:] == (size, size) and vector.shape[-2] == size, 'Invalid local quadrature transform.'
+        matrix, cov = _promote_pair(matrix, cov)
+        mean_matrix, mean = _promote_pair(matrix, mean)
         if wires is None or (len(wires) == self.nmode and wires == list(range(self.nmode))):
-            return [matrix @ cov @ matrix.mT, matrix.to(mean.dtype) @ mean + vector, *x[2:]]
+            return [matrix @ cov @ matrix.mT, mean_matrix @ mean + vector, *x[2:]]
         nquad = 2 * self.nmode
         assert cov.shape[-2:] == (nquad, nquad) and mean.shape[-2] == nquad, 'The state must match the gate modes.'
         idx = torch.tensor(wires + [wire + self.nmode for wire in wires], device=cov.device)
@@ -266,7 +280,7 @@ class Gate(Operation):
         rows = matrix @ cov.index_select(-2, idx)
         cov = cov.to(rows.dtype).index_copy(-2, idx, rows)
         cov = cov.index_copy(-1, idx, cov.index_select(-1, idx) @ matrix.mT)
-        local_mean = matrix.to(mean.dtype) @ mean.index_select(-2, idx)
+        local_mean = mean_matrix @ mean.index_select(-2, idx)
         # Autocast can lower the matmul precision before the displacement promotes it again.
         mean = mean.to(local_mean.dtype)
         local_mean = local_mean + vector
@@ -364,6 +378,7 @@ class Channel(Operation):
         """Perform a forward pass for density matrices."""
         nt = len(self.wires)
         matrix = self.update_matrix_state().reshape(-1, self.cutoff**nt, self.cutoff**nt)
+        x, matrix = _promote_pair(x, matrix)
         x = vmap(evolve_den_mat, in_dims=(None, 0, None, None, None))(x, matrix, self.nmode, self.wires, self.cutoff)
         return x.sum(0)
 
@@ -383,8 +398,10 @@ class Channel(Operation):
         mat_x[np.ix_(wires, wires)] = local_x
         mat_y = local_y.new_zeros(2 * self.nmode, 2 * self.nmode)
         mat_y[np.ix_(wires, wires)] = local_y
+        mat_x, cov = _promote_pair(mat_x, cov)
         cov = mat_x @ cov @ mat_x.mT + mat_y
-        mean = mat_x.to(mean.dtype) @ mean
+        mat_x, mean = _promote_pair(mat_x, mean)
+        mean = mat_x @ mean
         if local_d is not None:
             assert local_d.shape == (2 * len(self.wires), 1), 'Invalid displacement shape.'
             displacement = local_d.new_zeros(2 * self.nmode, 1)

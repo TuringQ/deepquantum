@@ -48,6 +48,7 @@ from .qmath import (
     xpxp_to_xxpp,
     xxpp_to_xpxp,
 )
+from .utils import _as_real_tensor, _default_complex_dtype
 
 
 class FockState(nn.Module):
@@ -119,7 +120,7 @@ class FockState(nn.Module):
                     cutoff = nphoton + 1
                 self.nmode = nmode
                 self.cutoff = cutoff
-                state_ts = torch.zeros([self.cutoff] * self.nmode, dtype=torch.cfloat)
+                state_ts = torch.zeros([self.cutoff] * self.nmode, dtype=_default_complex_dtype())
                 # Populate Fock state tensor with the input Fock basis states
                 for s in state:
                     amp = s[0]
@@ -229,12 +230,8 @@ class GaussianState(nn.Module):
             cov = torch.eye(2 * nmode) * dqp.hbar / (4 * dqp.kappa**2)
             mean = torch.zeros(2 * nmode, 1)
         elif isinstance(state, list):
-            cov = state[0]
-            mean = state[1]
-            if not isinstance(cov, torch.Tensor):
-                cov = torch.tensor(cov, dtype=torch.float)
-            if not isinstance(mean, torch.Tensor):
-                mean = torch.tensor(mean, dtype=torch.float)
+            cov = _as_real_tensor(state[0])
+            mean = _as_real_tensor(state[1])
             if nmode is None:
                 nmode = cov.shape[-1] // 2
         cov = cov.reshape(-1, 2 * nmode, 2 * nmode)
@@ -439,7 +436,7 @@ class BargmannState(nn.Module):
         if any(n < 0 for n in pattern):
             raise ValueError('Photon numbers must be nonnegative')
         pattern = pattern * (2 if self.den_mat else 1)
-        tensor = torch.zeros(1, *[n + 1 for n in pattern], dtype=torch.cfloat)
+        tensor = torch.zeros(1, *[n + 1 for n in pattern], dtype=_default_complex_dtype())
         tensor[(0, *pattern)] = 1
         return fock_to_bargmann(tensor, tensor.ndim - 1)
 
@@ -954,15 +951,13 @@ class BosonicState(nn.Module):
             mean = torch.zeros(2 * nmode, 1) + 0j
             weight = torch.tensor([1]) + 0j
         elif isinstance(state, list):
-            cov = state[0]
+            cov = _as_real_tensor(state[0])
             mean = state[1]
             weight = state[2]
-            if not isinstance(cov, torch.Tensor):
-                cov = torch.tensor(cov, dtype=torch.float)
             if not isinstance(mean, torch.Tensor):
-                mean = torch.tensor(mean, dtype=torch.cfloat)
+                mean = torch.tensor(mean, dtype=_default_complex_dtype())
             if not isinstance(weight, torch.Tensor):
-                weight = torch.tensor(weight, dtype=torch.cfloat)
+                weight = torch.tensor(weight, dtype=_default_complex_dtype())
             if nmode is None:
                 nmode = cov.shape[-1] // 2
         ncomb = weight.shape[-1]
@@ -1092,10 +1087,8 @@ class CatState(BosonicState):
             r = torch.rand(1)[0]
         if theta is None:
             theta = torch.rand(1)[0] * 2 * torch.pi
-        if not isinstance(r, torch.Tensor):
-            r = torch.tensor(r, dtype=torch.float)
-        if not isinstance(theta, torch.Tensor):
-            theta = torch.tensor(theta, dtype=torch.float)
+        r = _as_real_tensor(r)
+        theta = _as_real_tensor(theta)
         if not isinstance(p, torch.Tensor):
             p = torch.tensor(p, dtype=torch.long)
         alpha = torch.stack([r * theta.cos(), r * theta.sin()])
@@ -1155,14 +1148,10 @@ class GKPState(BosonicState):
             theta = torch.rand(1)[0] * 2 * torch.pi
         if phi is None:
             phi = torch.rand(1)[0] * 2 * torch.pi
-        if not isinstance(theta, torch.Tensor):
-            theta = torch.tensor(theta, dtype=torch.float)
-        if not isinstance(phi, torch.Tensor):
-            phi = torch.tensor(phi, dtype=torch.float)
-        if not isinstance(epsilon, torch.Tensor):
-            epsilon = torch.tensor(epsilon, dtype=torch.float)
-        if not isinstance(amp_cutoff, torch.Tensor):
-            amp_cutoff = torch.tensor(amp_cutoff, dtype=torch.float)
+        theta = _as_real_tensor(theta)
+        phi = _as_real_tensor(phi)
+        epsilon = _as_real_tensor(epsilon)
+        amp_cutoff = _as_real_tensor(amp_cutoff)
         self.epsilon = epsilon
         self.amp_cutoff = amp_cutoff
         exp_eps = torch.exp(-2 * epsilon)
@@ -1174,8 +1163,9 @@ class GKPState(BosonicState):
 
         k = means[:, 0]
         l = means[:, 1]
-        thetas = torch.tensor([theta] * len(k))
-        phis = torch.tensor([phi] * len(k))
+        # Promote mixed angles together without extracting Python scalars from the input tensors.
+        angles = torch.stack([theta.reshape(()), phi.reshape(())])
+        thetas, phis = angles[:, None].expand(2, len(k))
         weights = self._update_weight(k, l, thetas, phis)
 
         filt = abs(weights) > amp_cutoff
@@ -1272,7 +1262,7 @@ class FockStateBosonic(BosonicState):
         m = np.arange(n + 1)
         combs = comb(n, m)
         weight = (1 - n * r**2) / (1 - (n - m) * r**2) * combs * (-1) ** (n - m)
-        weight = torch.tensor(weight / weight.sum(), dtype=torch.float) + 0j
+        weight = torch.tensor(weight / weight.sum(), dtype=_default_complex_dtype())
         mean = torch.zeros([n + 1, 2, 1]) + 0j
         m = torch.tensor(m).reshape(-1, 1, 1)
         cov = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2) * (1 + (n - m) * r**2) / (1 - (n - m) * r**2)
@@ -1319,7 +1309,7 @@ class DistributedFockState(nn.Module):
         self.nmode_global = int(np.round(np.emath.logn(self.cutoff, self.world_size)))
         self.nmode_local = self.nmode - self.nmode_global
         self.num_amps_per_node = self.cutoff**self.nmode_local
-        amps = torch.zeros([self.cutoff] * self.nmode_local, dtype=torch.cfloat)
+        amps = torch.zeros([self.cutoff] * self.nmode_local, dtype=_default_complex_dtype())
         buffer = torch.zeros_like(amps)
         self.register_buffer('amps', amps)
         self.register_buffer('buffer', buffer)
