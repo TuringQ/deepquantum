@@ -22,6 +22,7 @@ def gkp_bell(
     max_memory: int | str | None = None,
     factorized: bool = False,
     target_accuracy: float | None = None,
+    strict_precision: bool = False,
 ) -> BargmannState | FactorizedBell:
     """Prepare a two-mode Bell resource in a native kernel or a factored input basis.
 
@@ -39,6 +40,9 @@ def gkp_bell(
             linear-cost source moments, including peaks outside the native range.
         target_accuracy: Convergence tolerance on source moments as for
             FactorizedBell. A native result must preserve the selected support.
+        strict_precision: Reject a native kernel that would lose any selected
+            peaks, even without a convergence target. Use factorized=True for
+            source readout when those peaks exceed double precision.
 
     Returns:
         A normalized two-mode Bargmann ket, or a FactorizedBell if requested.
@@ -47,7 +51,7 @@ def gkp_bell(
     """
     from .resource import GKPResource
 
-    if factorized or target_accuracy is not None:
+    if factorized or target_accuracy is not None or strict_precision:
         source = FactorizedBell(
             squeezing_db,
             method=method,

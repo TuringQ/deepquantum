@@ -9,7 +9,7 @@ import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp, _check_work, _gaussian_contract_terms
 from ..gradient import _can_specialize
-from ..moments import photon_number_mean_var_cv, photon_number_mean_var_fock
+from ..moments import check_moment_weight, photon_number_mean_var_cv
 from ..state import BargmannState, BosonicState
 
 _BOSONIC_BLOCK_BYTES = 64 << 20
@@ -285,15 +285,47 @@ def _fock_trace(coeff: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
     return torch.einsum('bij,kji->bk', coeff, operators)
 
 
+def _fock_population(coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return unnormalized occupations and the squared norm or real density trace."""
+    if coeff.ndim == 2:
+        # The second derivative of abs(z)**2 through the complex modulus is lost at zero.
+        prob = coeff.real.square() + coeff.imag.square()
+        return prob, prob.sum(-1)
+    diagonal = coeff.diagonal(dim1=-2, dim2=-1)
+    return diagonal.real, BargmannState._real_norm(diagonal.sum(-1))
+
+
+def _fock_number(coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Center on the mean before summation to retain narrow high-occupation variances."""
+    prob, mass = _fock_population(coeff)
+    check_moment_weight(mass, normalize=True)
+    prob = prob / mass[:, None]
+    n = torch.arange(prob.shape[-1], dtype=prob.dtype, device=prob.device)
+    mean = (prob * n).sum(-1, keepdim=True)
+    return mean, (prob * (n - mean).square()).sum(-1, keepdim=True)
+
+
+def bargmann_norm(state: BargmannState) -> torch.Tensor:
+    """Use only the diagonal of an unchanged one-mode Fock density."""
+    if state.den_mat and (coeff := state._fock_input()) is not None:
+        return _fock_population(coeff)[1]
+    return state.norm()
+
+
+def bargmann_number(state: BargmannState) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the native ket path and fall back to integration after optical evolution."""
+    if state.den_mat and (coeff := state._fock_input()) is not None:
+        return _fock_number(coeff)
+    return state.photon_number_mean_var()
+
+
 def fock_characteristic(state: BargmannState, k: torch.Tensor) -> torch.Tensor | None:
     """Read a normalized displacement without forming the outer product of a Fock ket."""
     coeff = state._fock_input()
     if coeff is None:
         return None
-    if coeff.ndim == 2:
-        mass = coeff.abs().square().sum(-1)
-    else:
-        mass = state._real_norm(coeff.diagonal(dim1=-2, dim2=-1).sum(-1))
+    _, mass = _fock_population(coeff)
+    check_moment_weight(mass, normalize=True)
     return _fock_trace(coeff, k[None]).squeeze(-1) / mass
 
 
@@ -303,5 +335,4 @@ def fock_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor
     if coeff is None:
         return None
     stabilizers = _fock_trace(coeff, freq.diag())
-    mu, var = photon_number_mean_var_fock(coeff, 1, coeff.shape[-1], [0], den_mat=state.den_mat)
-    return stabilizers, mu, var
+    return stabilizers, *_fock_number(coeff)

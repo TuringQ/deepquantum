@@ -38,7 +38,8 @@ def _logical_weights(
         gram = torch.stack([a + z, x, x, a - z]).reshape(2, 2)
         ket = orthonormalize_basis(ket, gram)
     u, v = ket.reshape(-1, 2).unbind(-1)
-    pop0, pop1 = u.abs().square(), v.abs().square()
+    # Keep the population curvature when one logical amplitude vanishes.
+    pop0, pop1 = (ket.real.square() + ket.imag.square()).reshape(-1, 2).unbind(-1)
     coherence = 2 * u.conj() * v
     bloch = torch.stack([pop0 + pop1, pop0 - pop1, coherence.real, coherence.imag], -1)
     return bloch[:, parity] * basis

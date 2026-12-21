@@ -13,7 +13,7 @@ from ..gradient import _loss_readout
 from ..state import BargmannState, BosonicState, _memory_bytes, _min_memory
 from ._bell import gkp_bell as gkp_bell
 from ._checkpoint import check_buffers, prepare_buffers
-from ._diagnostics import bosonic_moments, displaced_trace, fock_moments
+from ._diagnostics import bargmann_norm, bosonic_moments, displaced_trace, fock_moments
 from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
 from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
@@ -149,6 +149,9 @@ class GKPResource(nn.Module):
             include temporary tensors or autograd. Propagates through Bargmann products.
         frequencies: Optional pair of fixed, calibrated diagnostic frequencies for
             an external resource. Direct queries can override them.
+        strict_precision: Reject precision-induced support truncation when preparing
+            a finite grid. With backend='auto', try a compatible representation first.
+            This does not change the amplitude cutoff or certify subsequent casts.
 
     Example:
         >>> resource = GKPResource('+i', squeezing_db=10, orthonormalize=True)
@@ -174,6 +177,7 @@ class GKPResource(nn.Module):
         target_accuracy: float | None = None,
         max_memory: int | str | None = None,
         frequencies: tuple[float, float] | None = None,
+        strict_precision: bool = False,
     ) -> None:
         super().__init__()
         if backend not in (None, 'auto', 'bargmann', 'bosonic') or task not in ('state', 'gaussian', 'fock'):
@@ -181,6 +185,7 @@ class GKPResource(nn.Module):
         if backend == 'bosonic' and (force_bargmann or task == 'fock'):
             raise ValueError('The requested Fock or Bargmann output conflicts with the Bosonic backend')
         self.metadata: dict[str, Any] = {'hbar': dqp.hbar, 'kappa': dqp.kappa, 'task': task}
+        self._unit_scale = None
         self.conversions = []
         self.max_memory = _memory_bytes(max_memory)
         if force_bargmann:
@@ -188,6 +193,8 @@ class GKPResource(nn.Module):
         if backend is None and (target_accuracy is not None or task != 'state'):
             backend = 'auto'
         self.metadata['requested_backend'] = backend
+        if strict_precision and all(v is None for v in (squeezing_db, epsilon, epsilon_reg)):
+            raise ValueError('strict_precision requires a generated finite-energy grid')
         if isinstance(state, (str, tuple, list, torch.Tensor)):
             if cutoff is not None and (not isinstance(cutoff, int) or cutoff < 1):
                 raise ValueError('cutoff must be a positive integer')
@@ -197,7 +204,17 @@ class GKPResource(nn.Module):
                 if epsilon is not None or squeezing_db is not None:
                     raise ValueError('epsilon_reg is only for ideal inputs')
                 epsilon = epsilon_reg
-            self._generate(state, squeezing_db, epsilon, amp_cutoff, cutoff, orthonormalize, backend, target_accuracy)
+            self._generate(
+                state,
+                squeezing_db,
+                epsilon,
+                amp_cutoff,
+                cutoff,
+                orthonormalize,
+                backend,
+                target_accuracy,
+                strict_precision,
+            )
             self.metadata['regularized'] = epsilon_reg is not None
         else:
             if (
@@ -216,7 +233,10 @@ class GKPResource(nn.Module):
             probability = self._external(state, backend, probability, frequencies)
         self.metadata['backend'] = self.backend
         if isinstance(self.state, BosonicState):
-            self.state._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
+            self._unit_scale = 2 * dqp.kappa**2 / dqp.hbar
+            # Keep calibration on the wrapper when retaining a caller's native object.
+            if self.state is not state:
+                self.state._gkp_scale = self._unit_scale
         self.register_buffer('probability', probability)
 
     @classmethod
@@ -235,7 +255,7 @@ class GKPResource(nn.Module):
             return 'ideal'
         return 'bosonic' if isinstance(self.state, BosonicState) else 'bargmann'
 
-    def _generate(self, label, db, epsilon, threshold, cutoff, ortho, backend, target):
+    def _generate(self, label, db, epsilon, threshold, cutoff, ortho, backend, target, strict_precision):
         batch = isinstance(label, (list, torch.Tensor))
         labels = label if isinstance(label, list) else [label]
         params = [db, epsilon, label]
@@ -281,6 +301,7 @@ class GKPResource(nn.Module):
             target_accuracy=target,
             max_memory=self.max_memory,
             metadata=self.metadata,
+            strict_precision=strict_precision,
         )
         self.state._gkp_frequencies = self.metadata['frequencies']
         self.state._gkp_finite = True
@@ -291,6 +312,7 @@ class GKPResource(nn.Module):
             squeezing_db=-10 * math.log10(math.tanh(damping_value)),
             orthonormalize=ortho,
             requested_amp_cutoff=threshold,
+            preparation_dtype=eps.dtype,
         )
 
     def _external(self, state, backend, probability, frequencies):
@@ -318,7 +340,7 @@ class GKPResource(nn.Module):
                 and (backend == 'bosonic' or (not state._is_gkp_grid() and state._fock_input() is None))
             ):
                 state._check_product(True, self.max_memory)
-            norm = state.norm()
+            norm = bargmann_norm(state)
         tol = max(1e-6 if bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
         if not torch.allclose(norm, torch.ones_like(norm), atol=tol, rtol=0):
             raise ValueError('External resources must be normalized')
@@ -372,6 +394,7 @@ class GKPResource(nn.Module):
             raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
         budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
         if isinstance(state, BosonicState):
+            _check_units(state, self._unit_scale)
             if budget is not None and self.estimate_dm_bytes() > budget:
                 raise MemoryError(f'Bargmann density requires {self.estimate_dm_bytes()} bytes, exceeding max_memory')
             dm = bosonic_to_bargmann(state)
@@ -390,27 +413,60 @@ class GKPResource(nn.Module):
         if loss and isinstance(self.state, BargmannState):
             return self.to_dm('loss')
         if isinstance(self.state, BosonicState):
-            _check_units(self.state)
+            _check_units(self.state, self._unit_scale)
         return self.state
+
+    def precision_status(self) -> dict:
+        """Report the preparation and current real dtypes of a generated grid.
+
+        A reduced dtype can invalidate the preparation error even without underflow.
+        Rebuilding in double precision is required to recover lost digits. This check
+        observes the current native buffers and casts made through the wrapper.
+        External inputs and older records can have an unknown preparation dtype.
+
+        Example:
+            >>> source = GKPResource('0', squeezing_db=20, backend='auto', strict_precision=True)
+            >>> source.precision_status()['precision_limited']
+            False
+            >>> source.float().double().precision_status()['requires_recheck']
+            True
+        """
+        source = self.metadata.get('preparation_dtype')
+        current = None if self.backend == 'ideal' else next(self.state.buffers()).real.dtype
+        limited = self.metadata.get('precision_limited', False)
+        reduced = self.metadata.get('precision_reduced', False) or (source is not None and current != source)
+        return {
+            'preparation_dtype': source,
+            'current_dtype': current,
+            'precision_limited': limited,
+            'precision_reduced': reduced,
+            'requires_recheck': limited or reduced,
+        }
 
     def quality(self, *, frequencies: tuple[float, float] | torch.Tensor | None = None) -> dict:
         """Return diagnostics using the prepared lattice or explicit calibrated frequencies."""
         if isinstance(self.state, IdealGKPState):
             return dict.fromkeys(('stabilizers', 'peak_std', 'squeezing_db', 'photon_mean', 'photon_var'))
-        return gkp_quality(self.state, frequencies=self.metadata['frequencies'] if frequencies is None else frequencies)
+        return gkp_quality(
+            self.for_circuit(), frequencies=self.metadata['frequencies'] if frequencies is None else frequencies
+        )
 
     def get_extra_state(self) -> dict:
         """Persist the preparation and lattice data alongside the optical tensors."""
+        metadata = self.metadata.copy()
+        if self.precision_status()['precision_reduced']:
+            metadata['precision_reduced'] = True
         return {
             'version': 1,
-            'metadata': self.metadata.copy(),
+            'has_probability': self.probability is not None,
+            'metadata': metadata,
             'conversions': list(self.conversions),
             'max_memory': self.max_memory,
             'cutoff': getattr(self.state, 'cutoff', None),
             'grid': isinstance(self.state, BargmannState) and self.state._is_gkp_grid(),
             'finite': getattr(self.state, '_gkp_finite', False),
             'den_mat': getattr(self.state, 'den_mat', None),
-            'unit_scale': getattr(self.state, '_gkp_scale', None),
+            'unit_scale': self._unit_scale,
         }
 
     def _check_record(self, record: dict) -> None:
@@ -433,7 +489,9 @@ class GKPResource(nn.Module):
         if isinstance(self.state, BargmannState):
             self.state._gkp_grid = record['grid']
         if isinstance(self.state, BosonicState):
-            self.state._gkp_scale = record['unit_scale']
+            self._unit_scale = record['unit_scale']
+            if hasattr(self.state, '_gkp_scale'):
+                self.state._gkp_scale = self._unit_scale
 
     @staticmethod
     def _check_probability(probability: torch.Tensor, dtype: torch.dtype, prefix: str = '') -> None:
@@ -454,7 +512,17 @@ class GKPResource(nn.Module):
         if isinstance(self.state, BosonicState) and not self.state._gkp_finite:
             # Wrapping a general Gaussian sum opts into stricter checks only inside QEC.
             self.state._check_cast(fn)
-        return super()._apply(fn)
+        reduced = self.precision_status()['precision_reduced']
+        result = super()._apply(fn)
+        if reduced or self.precision_status()['precision_reduced']:
+            self.metadata['precision_reduced'] = True
+            if not reduced and 'target_accuracy' in self.metadata:
+                warnings.warn(
+                    'Precision reduced. estimated_error describes preparation only. Recheck the current diagnostics.',
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+        return result
 
     def _check_checkpoint(self, state_dict, prefix, assign):
         record = state_dict.get(prefix + '_extra_state')
@@ -469,19 +537,26 @@ class GKPResource(nn.Module):
             target = self.probability if self.probability is not None else next(self.state.buffers()).real
             self._check_probability(probability, probability.dtype if assign else target.dtype, prefix)
 
-    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, *args):
         assign = local_metadata.get('assign_to_params_buffers', False)
         self._check_checkpoint(state_dict, prefix, assign)
         prepare_buffers(self.state, state_dict, prefix + 'state.', assign)
         prepare_buffers(self, state_dict, prefix, assign)
-        if prefix + '_extra_state' not in state_dict:
+        complete = all(prefix + 'state.' + name in state_dict for name, _ in self.state.named_buffers(recurse=False))
+        record = state_dict.get(prefix + '_extra_state')
+        if complete and record is None:
             warnings.warn('Legacy GKP checkpoint lacks calibration. Keeping the receiving metadata.', stacklevel=3)
             state_dict[prefix + '_extra_state'] = self.get_extra_state()
-        # An optional probability is absent from state_dict when it is unknown.
+        # Only a complete snapshot can reset the rate to unknown. PyTorch also
+        # visits omitted factors, whose existing rates must remain untouched.
         key = prefix + 'probability'
         if key in state_dict and self.probability is None:
             ref = next(self.state.buffers())
             self.probability = ref.real.new_empty(state_dict[key].shape)
         elif key not in state_dict:
-            self.probability = None
-        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+            if record is not None and record.get('has_probability'):
+                if self.probability is None and strict:
+                    missing_keys.append(key)
+            elif complete:
+                self.probability = None
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, *args)

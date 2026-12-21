@@ -145,7 +145,8 @@ def prepare_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bo
                         stacklevel=4,
                     )
                 setattr(module, name, tensor.detach().clone(memory_format=torch.contiguous_format))
-    module.__dict__.pop('_loss_fields', None)
+    if hasattr(module, '_loss_fields') and any(prefix + name in state_dict for name in module._buffers):
+        module.__dict__.pop('_loss_fields', None)
 
 
 def same_record(left, right) -> bool:

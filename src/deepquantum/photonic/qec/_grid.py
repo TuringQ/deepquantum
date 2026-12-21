@@ -126,6 +126,16 @@ def damped_comb(
     safe = math.log(torch.finfo(t.dtype).max) - 8
     n = math.floor(math.sqrt(min(radius2, safe)) / pitch)
     limited = (n + 1) ** 2 * pitch**2 <= radius2
+    # The only omitted pair may have identically zero logical amplitude.
+    # Keep both parities for trainable angles and for the orthonormalized basis.
+    if (
+        limited
+        and (n + 2) ** 2 * pitch**2 > radius2
+        and ket is not None
+        and not orthonormalize
+        and _can_specialize(ket)
+    ):
+        limited = bool(ket[..., (n + 1) % 2].ne(0).any())
     if limited and warn:
         warnings.warn(
             'Comb truncated by the double precision range of the Bargmann kernel', RuntimeWarning, stacklevel=3
@@ -203,15 +213,18 @@ def component_gram(state: BargmannState) -> torch.Tensor:
     return gram / gram.sum()
 
 
+def _grid_mass(t: torch.Tensor, y: torch.Tensor, u: torch.Tensor, max_memory: int | None) -> torch.Tensor:
+    """Overlap of the position packets before restoring the common Gaussian prefactor."""
+    if len(u) == 1 or (u.is_cuda and len(u) <= _block_size(u, max_memory)):
+        return _grid_pairs(t, y, u)[-1].sum((-1, -2))
+    delta = y.T - y
+    kernel = (-delta.square() / (4 * t[0])).exp().to(u.dtype)
+    return ((u @ kernel) * u.conj()).sum(-1)
+
+
 def grid_norm(state: BargmannState) -> torch.Tensor:
     """Evaluate the unnormalized ket overlap without building a dense density kernel."""
-    t, y, u = _position_grid(state)
-    if len(u) == 1 or (u.is_cuda and len(u) <= _block_size(u, state._max_memory)):
-        mass = _grid_pairs(t, y, u)[-1].sum((-1, -2))
-    else:
-        delta = y.T - y
-        kernel = (-delta.square() / (4 * t[0])).exp().to(u.dtype)
-        mass = ((u @ kernel) * u.conj()).sum(-1)
+    mass = _grid_mass(*_position_grid(state), state._max_memory)
     return mass / (1 - state.mat_a[:, 0, 0, 0].real.square()).sqrt()
 
 
@@ -310,13 +323,24 @@ def _translated_gram(t: torch.Tensor, centers: torch.Tensor, kq: torch.Tensor, k
     return (1j * kq * midpoint - t * kq.square() / 4 - (delta - kp).square() / (4 * t)).exp()
 
 
-def grid_characteristic(ket: BargmannState, k: torch.Tensor) -> torch.Tensor:
-    """Return normalized characteristic functions on a common single-mode comb."""
+def grid_characteristic(ket: BargmannState, k: torch.Tensor, max_memory: int | None = None) -> torch.Tensor:
+    """Return a product of normalized displacements for independent copies of a common comb."""
     t, y, u = _position_grid(ket)
-    gram = _translated_gram(t[0], y[0], k[0], k[1])
-    overlap = ((u @ gram) * u.conj()).sum(-1)
-    scale = (1 - ket.mat_a[:, 0, 0, 0].real.square()).sqrt()
-    return overlap / (scale * ket.norm())
+    # The common Gaussian prefactor cancels. Reuse the same recovered packets.
+    mass = ket._real_norm(_grid_mass(t, y, u, max_memory))
+    if k.ndim == 1:
+        gram = _translated_gram(t[0], y[0], k[0], k[1])
+        return ((u @ gram) * u.conj()).sum(-1) / mass
+    # Each frequency needs an n x n Gram matrix and a batch x n contraction.
+    # Reduce each block over copies only, keeping every batch row independent.
+    block = max(1, _block_size(u, max_memory) * u.shape[-1] // max(u.shape))
+    result = 1
+    for chunk in k.reshape(-1, 2).split(block):
+        q, p = chunk.unbind(-1)
+        gram = _translated_gram(t[0], y[0], q[:, None, None], p[:, None, None])
+        overlap = ((u @ gram) * u.conj()).sum(-1)
+        result = result * (overlap / mass).prod(0, dtype=torch.cdouble)
+    return result
 
 
 def _grid_integrals(ket: BargmannState, *, second: bool) -> tuple[torch.Tensor, ...]:

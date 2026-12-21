@@ -25,10 +25,12 @@ def _copy_calibration(source, result):
     return result
 
 
-def _check_units(state: BosonicState) -> None:
+def _check_units(state: BosonicState, expected: float | None = None) -> None:
     """A Bosonic mean and covariance are expressed in the units active at preparation."""
     scale = 2 * dqp.kappa**2 / dqp.hbar
-    if not math.isclose(getattr(state, '_gkp_scale', scale), scale):
+    if not math.isclose(getattr(state, '_gkp_scale', scale), scale) or (
+        expected is not None and not math.isclose(expected, scale)
+    ):
         raise ValueError('Photonic units changed. Restore hbar and kappa before using this Bosonic grid')
 
 

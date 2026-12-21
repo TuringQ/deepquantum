@@ -53,6 +53,7 @@ def prepare_grid(
     target_accuracy: float | None,
     max_memory: int | None,
     metadata: dict,
+    strict_precision: bool = False,
 ) -> BargmannState | BosonicState:
     """Choose a native grid and tighten its support against a higher-resolution reference if requested."""
     if not 0 < amp_cutoff < 1:
@@ -96,11 +97,11 @@ def prepare_grid(
                         threshold,
                         cutoff,
                         orthonormalize,
-                        warn=reference is None and not retry_bosonic,
+                        warn=reference is None and not retry_bosonic and not strict_precision,
                         max_memory=max_memory,
                     )
-                    if limited and retry_bosonic:
-                        failures.append('bargmann support exceeds double precision')
+                    if limited and (retry_bosonic or strict_precision):
+                        failures.append('bargmann support exceeds double precision. Try the Bosonic representation')
                         break
                     count = state.polyexp.nlin
                 else:
