@@ -51,6 +51,21 @@ from .qmath import (
 from .utils import _as_real_tensor, _default_complex_dtype
 
 
+def _allocate_fock_tensor(terms: list, shape: list[int]) -> torch.Tensor:
+    """Allocate the state on the tensor amplitudes' device at their common complex precision."""
+    dtype = torch.cfloat
+    device = None
+    for amplitude, _ in terms:
+        if isinstance(amplitude, torch.Tensor):
+            if device is not None and device != amplitude.device:
+                raise ValueError('Tensor amplitudes must be on the same device.')
+            device = amplitude.device
+            dtype = torch.promote_types(dtype, amplitude.dtype)
+        else:
+            dtype = torch.promote_types(dtype, _default_complex_dtype())
+    return torch.zeros(shape, dtype=dtype, device=device)
+
+
 class FockState(nn.Module):
     """A Fock state of n modes, including Fock basis states and Fock state tensors.
 
@@ -58,6 +73,8 @@ class FockState(nn.Module):
         state: The Fock state. It can be a vacuum state with ``'vac'`` or ``'zeros'``.
             It can be a Fock basis state, e.g., ``[1,0,0]``, or a Fock state tensor,
             e.g., ``[(1/2**0.5, [1,0]), (1/2**0.5, [0,1])]``. Alternatively, it can be a tensor representation.
+            In a list of terms, tensor amplitudes must share a device. Python amplitudes use the default
+            precision and all terms are promoted to a common complex dtype.
         nmode: The number of modes in the state. Default: ``None``
         cutoff: The Fock space truncation. Default: ``None``
         basis: Whether the state is a Fock basis state or not. Default: ``True``
@@ -120,7 +137,7 @@ class FockState(nn.Module):
                     cutoff = nphoton + 1
                 self.nmode = nmode
                 self.cutoff = cutoff
-                state_ts = torch.zeros([self.cutoff] * self.nmode, dtype=_default_complex_dtype())
+                state_ts = _allocate_fock_tensor(state, [self.cutoff] * self.nmode)
                 # Populate Fock state tensor with the input Fock basis states
                 for s in state:
                     amp = s[0]
@@ -1279,6 +1296,7 @@ class DistributedFockState(nn.Module):
         state: The Fock state. It can be a vacuum state with ``'vac'`` or ``'zeros'``.
             It can be a Fock basis state, e.g., ``[1,0,0]``, or a Fock state tensor,
             e.g., ``[(1/2**0.5, [1,0]), (1/2**0.5, [0,1])]``.
+            Amplitude lists follow the dtype and device rules of ``FockState`` on each rank.
         nmode: The number of modes in the state. Default: ``None``
         cutoff: The Fock space truncation. Default: ``None``
     """
@@ -1309,7 +1327,7 @@ class DistributedFockState(nn.Module):
         self.nmode_global = int(np.round(np.emath.logn(self.cutoff, self.world_size)))
         self.nmode_local = self.nmode - self.nmode_global
         self.num_amps_per_node = self.cutoff**self.nmode_local
-        amps = torch.zeros([self.cutoff] * self.nmode_local, dtype=_default_complex_dtype())
+        amps = _allocate_fock_tensor(state, [self.cutoff] * self.nmode_local)
         buffer = torch.zeros_like(amps)
         self.register_buffer('amps', amps)
         self.register_buffer('buffer', buffer)

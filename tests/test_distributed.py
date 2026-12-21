@@ -77,6 +77,17 @@ def _check_photonic_gates():
 
 
 def _check_photonic_swaps():
+    # Infer one dtype on every rank, including ranks without an occupied basis state.
+    a = torch.tensor(0.6, dtype=torch.float32)
+    b = torch.tensor(0.8j, dtype=torch.cdouble)
+    state = dq.DistributedFockState([(a, [0, 0, 0, 0]), (b, [1, 0, 0, 0])], cutoff=2)
+    expected = torch.zeros([2] * 4, dtype=torch.cdouble)
+    expected[0, 0, 0, 0], expected[1, 0, 0, 0] = a, b
+    assert state.buffer.dtype == expected.dtype
+    _assert_state_matches(state, expected)
+    photonic_swap(state, 0, 3)
+    _assert_state_matches(state, expected.transpose(0, 3))
+
     # Measurement also uses this helper directly, including swaps between two rank digits.
     generator = torch.Generator().manual_seed(917)
     expected = torch.randn([2] * 4, dtype=torch.cdouble, generator=generator)
