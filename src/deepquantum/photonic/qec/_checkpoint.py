@@ -6,17 +6,44 @@ import warnings
 import torch
 from torch import nn
 
+from ..bargmann import BargmannPolyExp
 from ..state import BargmannState, BosonicState
+
+
+def _fits_fock_input(module: nn.Module, state_dict: dict, prefix: str) -> bool:
+    """Allow only complete one-mode Fock lifts within the original untrimmed input size."""
+    if not isinstance(module, BargmannState) or module._fock_input_size is None:
+        return False
+    parts = [state_dict.get(prefix + name) for name in ('mat_a', 'vec_b', 'coeff_c')]
+    if not all(isinstance(t, torch.Tensor) for t in parts):
+        return False
+    a, b, c = parts
+    if c.shape[:2] != module.coeff_c.shape[:2] or c.ndim not in (2, 3 + int(module.den_mat)):
+        return False
+    if c.ndim > 2 and (c.shape[2] != c.shape[-1] or c.shape[2] > module._fock_input_size):
+        return False
+    try:
+        poly = BargmannPolyExp(a, b, c)
+    except ValueError:
+        return False
+    if poly.nfree != 1 + int(module.den_mat) or poly.coeff_c.shape != c.shape:
+        return False
+    if not poly.naux:
+        return not (a.any() or b.any())  # A trimmed vacuum has no auxiliary axes.
+    return poly._is_fock_lift(poly.aux_shape)
 
 
 def check_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool, finite: bool = False) -> None:
     """Check shapes and lossy casts before changing calibration or buffers."""
+    resize = False
     for name, target in module.named_buffers(recurse=False):
         value = state_dict.get(prefix + name)
         if value is None:
             continue
-        if value.shape != target.shape:
-            raise RuntimeError(f'size mismatch for {prefix}{name}: expected {target.shape}, got {value.shape}')
+        if value.shape != target.shape and not resize:
+            resize = not finite and _fits_fock_input(module, state_dict, prefix)
+            if not resize:
+                raise RuntimeError(f'size mismatch for {prefix}{name}: expected {target.shape}, got {value.shape}')
         if assign:
             continue
         if value.is_complex() and not target.is_complex() and value.imag.any():
@@ -99,6 +126,12 @@ def isolate_buffer_views(module: nn.Module, state_dict: dict, prefix: str) -> No
 
 def prepare_buffers(module: nn.Module, state_dict: dict, prefix: str, assign: bool) -> None:
     """Restore a physical snapshot without retaining the receiving preparation graph."""
+    if isinstance(module, BargmannState) and module._fock_input_size is not None:
+        # check_buffers validated the entire lift before any views or factors were modified.
+        for name, tensor in module.named_buffers(recurse=False):
+            value = state_dict.get(prefix + name)
+            if value is not None and value.shape != tensor.shape:
+                setattr(module, name, value if assign else tensor.new_empty(value.shape))
     if not assign:
         for name, tensor in module.named_buffers(recurse=False):
             if prefix + name not in state_dict:

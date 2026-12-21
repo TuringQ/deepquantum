@@ -116,6 +116,43 @@ def test_partial_product_restore_keeps_omitted_neighbor():
     torch.testing.assert_close(target.photon_number_mean_var(), source.photon_number_mean_var())
 
 
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('assign', [False, True])
+@pytest.mark.parametrize('density', [False, True])
+def test_restore_padded_fock_checkpoint(device, assign, density):
+    # Old snapshots have an eight-level auxiliary axis. Current inputs drop the trailing zeros.
+    x = torch.zeros(8, device=device, dtype=torch.cdouble)
+    x[1] = 1
+    data = torch.outer(x, x.conj()) if density else x
+    old = fock_to_bargmann(data[None], data.ndim)
+    saved = _snapshot(GKPResource(dqp.BargmannState(old, nmode=1, den_mat=density, cutoff=3)))
+    target = GKPResource(dqp.BargmannState(data, nmode=1, den_mat=density, cutoff=3))
+    assert target.state.coeff_c.shape[-1] == 2
+    target.load_state_dict(saved, assign=assign)
+    torch.testing.assert_close(target.state.to_fock(8), data[None])
+    assert target.state.polyexp.aux_shape == target.metadata['aux_shape'] == data.shape
+
+
+@pytest.mark.parametrize('invalid', ['oversized', 'partial', 'evolved'])
+def test_fock_resize_rejects_incompatible_snapshot_before_copy(invalid):
+    x = torch.tensor([1, 0], dtype=torch.cdouble)
+    target = GKPProduct(dqp.BargmannState([1]), GKPResource(dqp.BargmannState(x, nmode=1, cutoff=20)))
+    y = torch.tensor([0, 1, 0] if invalid == 'oversized' else [0, 1], dtype=x.dtype)
+    saved = _snapshot(GKPProduct(dqp.BargmannState([1]), GKPResource(_fixed_fock(y))))
+    saved['factors.0.coeff_c'].zero_()
+    if invalid == 'partial':
+        del saved['factors.1.state.mat_a']
+    elif invalid == 'evolved':
+        saved['factors.1.state.vec_b'][..., 0] = 0.1
+    before = _snapshot(target)
+    with pytest.raises(RuntimeError, match='size mismatch'):
+        target.load_state_dict(saved, strict=False)
+    after = target.state_dict()
+    key = 'factors.1._extra_state'
+    assert after.pop(key) == before.pop(key)
+    torch.testing.assert_close(after, before)
+
+
 def test_interleaved_restore_keeps_the_longest_span_in_each_column():
     data = torch.zeros(6, 3, dtype=torch.cdouble)
     # The last slice still overlaps the first, even after the shorter slice has ended.
@@ -157,6 +194,9 @@ def test_bosonic_checkpoint_preserves_interference_or_rejects_before_copy(device
     weights = state.weight.real if field == 'weight' else state.weight
     weight = torch.full_like(weights, 1 / weights.shape[1])
     receiver = GKPResource(dqp.BosonicState([cov.expand_as(state.cov).clone(), mean, weight]), backend='bosonic')
+    with pytest.raises(ValueError, match=rf'{field}.*imaginary'):
+        receiver.state.load_state_dict(_snapshot(state))
+    assert mean.count_nonzero() == 0
     zero = torch.tensor([1, 0], dtype=torch.cdouble, device=device)
     first = _fixed_fock(zero.clone())
     target = GKPProduct(first, receiver)
@@ -206,6 +246,51 @@ def test_bosonic_weight_underflow_keeps_higher_harmonics_and_other_factors(devic
     native = GKPResource(label, squeezing_db=db, amp_cutoff=amp, backend='bosonic').to(device)
     expected = GKPProduct(native).characteristic(k)
     torch.testing.assert_close(GKPProduct(native.float()).characteristic(k), expected, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('circuit', [False, True])
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_native_gkp_checkpoint_preflights_precision(device, circuit, backend):
+    def owner(state):
+        return dqp.QumodeCircuit(1, state) if circuit else state
+
+    if backend == 'bosonic':
+        ket = GKPResource('1', squeezing_db=8).to(device)
+        state = GKPResource(ket.state, backend='bosonic').state
+        mean = torch.zeros_like(state.mean, dtype=torch.cfloat)
+        weights = torch.full_like(state.weight, 1 / state.weight.shape[1], dtype=torch.cfloat)
+        receiver = dqp.BosonicState([state.cov.float().clone(), mean, weights])
+    else:
+        state = GKPResource('+i', squeezing_db=15).to(device).state
+        a = torch.zeros_like(state.mat_a, dtype=torch.cfloat)
+        receiver = dqp.BargmannState(dqp.BargmannPolyExp(a, a[..., 0].clone(), a[..., 0, 0] + 1 / a.shape[1]))
+    k = [0.0, 6 * math.sqrt(math.pi)]
+    expected = GKPProduct(state).characteristic(k)
+    if backend == 'bosonic':
+        assert expected.abs().item() > 0.01
+    source = _snapshot(owner(state))
+    target = owner(receiver)
+    before = _snapshot(target)
+    assert source.keys() == before.keys()
+    with pytest.raises(ValueError, match='underflow'):
+        target.load_state_dict(source)
+    torch.testing.assert_close(target.state_dict(), before)
+    target.load_state_dict(source, assign=True)
+    torch.testing.assert_close(GKPProduct(receiver).characteristic(k), expected)
+    with pytest.raises(ValueError, match='underflow'):
+        target.float()
+    torch.testing.assert_close(GKPProduct(receiver).characteristic(k), expected)
+
+
+def test_non_gkp_bosonic_cast_keeps_native_behavior():
+    cov = torch.eye(2, dtype=torch.double)
+    mean = torch.tensor([[0, 0], [1, 0]], dtype=torch.cdouble)
+    mixture = dqp.BosonicState([cov, mean, torch.tensor([1.0, 1e-40], dtype=torch.cdouble)])
+    for state in (mixture, dqp.CatState(r=6.7, theta=0.0, p=1)):
+        expected = state.weight.cfloat().clone()
+        dqp.QumodeCircuit(1, state).double().float()
+        torch.testing.assert_close(state.weight, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('device', DEVICES)

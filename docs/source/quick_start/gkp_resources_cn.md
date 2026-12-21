@@ -153,6 +153,8 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 保存资源包装器的 `state_dict()` 可保留晶格频率、标称参数、制备概率、事件和转换记录。
 恢复时使用形状与表示一致的资源。旧检查点缺少这些信息，加载时会告警并使用接收对象的元数据。
 重新包装同一个 qunaught 原生对象时会保留诊断频率。仅保存 `resource.state.state_dict()` 会丢失制备记录，跨晶格恢复时需要显式指定 `frequencies`。
+有限能量 GKP 原生核和引用它的 `QumodeCircuit` 会在 PyTorch 的检查点元数据中记录精度保护标记。
+用 `torch.save(module.state_dict(), path)` 保存完整对象。旧版裸态检查点或转换成普通 `dict` 的副本可能缺少标记，建议按源精度恢复。
 恢复有限能量 Bargmann 资源时，如果接收对象的精度会使梳齿系数下溢，加载会报错。可先将接收对象转为 `torch.double`。
 恢复 Bosonic 资源时，若均值或权重含非零虚部，请使用复数接收缓冲区。若制备概率极小，请使用足以保留该概率的精度。
 从 Bargmann 转换到 Bosonic 后，极小的干涉权重仍可能决定高次谐波的幅度。
@@ -165,6 +167,10 @@ print(energy.shape, grad.shape)  # (2, 1), (2, 2)
 
 对单模 Fock 张量构造的 `BargmannState`，`gkp_quality` 和 `GKPProduct.characteristic` 按输入张量的实际维数计算位移期望。
 原始 Ket 可以直接收缩，无需构造密度矩阵。改变默认读出参数 `cutoff` 不会截短已输入的系数。
+对未演化的单模 Fock 纯态，`norm()` 和 `photon_number_mean_var()` 直接从占据概率计算，后者会先归一化。
+构造状态时可能会裁掉输入末尾的零，因此相同的 `cutoff` 不保证检查点形状相同。
+`GKPResource` 和 `GKPProduct` 可恢复完整的单模 Fock 检查点，包括旧版补零输入。接收端请使用同类型、同批次且原始维度足够的 Fock 张量。
+例如要恢复旧版补零至 8 维的单光子态，请传入长度为 8 的张量，即使默认读出截断小于 8。
 比较同一个态的两种读出时，请先归一化输入，并让 `characteristic` 的方向和频率与稳定子一致。
 
 ```python
@@ -263,6 +269,8 @@ print(register.characteristic([0, 0, 0, 0, k_bell, k_bell]))  # Bell 两臂 p �
 上例的模式顺序是数据模、Bell 第一臂、Bell 第二臂。`characteristic` 采用真空方差为 1/2 的规范单位，频率顺序为所有 q 后接所有 p，每个批次返回一个复数。
 任意演化后的外部态可能需要本因子的局部密度核。
 只有需要跨因子施加光学门时才调用 `register.to_bargmann()`，传入 `den_mat=True` 可请求密度核。存在混态时会自动提升。
+全为纯态时，默认按联合 Ket 的系数范围检查。两份 15 dB 逻辑零态可以导出联合 Ket 并读出 Fock 幅度。
+若后续 `to_dm()`、`norm()` 或光子数矩计算需要展开密度核，仍会检查下溢和内存限制。独立因子的观测量可直接从 `register` 读取。
 组合默认限制联合核为 1 GiB，显式传入 `max_memory=None` 可仅保留各因子原有的限制。
 因子化优势适用于耦合前的独立资源，不能在耦合后继续假定这些因子相互独立。
 

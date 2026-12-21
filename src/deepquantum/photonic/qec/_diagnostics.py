@@ -269,16 +269,6 @@ def _fixed_displacements(
         return _displacements(size, k).to(dtype=dtype, device=device)
 
 
-def _fock_input(state: BargmannState) -> torch.Tensor | None:
-    """Identify a literal single-mode Fock lift independently of the default readout cutoff."""
-    poly = state.polyexp
-    if state.nmode != 1 or poly.naux != poly.nfree or getattr(state, '_loss_fields', None):
-        return None
-    if not poly._is_fock_lift((poly.aux_shape[0],) * poly.nfree):
-        return None
-    return state.coeff_c[:, 0] if poly.nlin == 1 else state.coeff_c.sum(1)
-
-
 def _fock_trace(coeff: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
     """Contract a batch of kets or densities with one or more displacement operators."""
     size = coeff.shape[-1]
@@ -297,7 +287,7 @@ def _fock_trace(coeff: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
 
 def fock_characteristic(state: BargmannState, k: torch.Tensor) -> torch.Tensor | None:
     """Read a normalized displacement without forming the outer product of a Fock ket."""
-    coeff = _fock_input(state)
+    coeff = state._fock_input()
     if coeff is None:
         return None
     if coeff.ndim == 2:
@@ -309,7 +299,7 @@ def fock_characteristic(state: BargmannState, k: torch.Tensor) -> torch.Tensor |
 
 def fock_moments(state: BargmannState, freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Read a normalized Fock ket or density. Return None for any other kernel."""
-    coeff = _fock_input(state)
+    coeff = state._fock_input()
     if coeff is None:
         return None
     stabilizers = _fock_trace(coeff, freq.diag())

@@ -312,7 +312,11 @@ class GKPResource(nn.Module):
             _check_units(state)
             norm = _check_bosonic(state)
         else:
-            if self.max_memory is not None and not state.den_mat and (backend == 'bosonic' or not state._is_gkp_grid()):
+            if (
+                self.max_memory is not None
+                and not state.den_mat
+                and (backend == 'bosonic' or (not state._is_gkp_grid() and state._fock_input() is None))
+            ):
                 state._check_product(True, self.max_memory)
             norm = state.norm()
         tol = max(1e-6 if bosonic else 1e-9, 100 * torch.finfo(norm.dtype).eps)
@@ -447,6 +451,9 @@ class GKPResource(nn.Module):
 
     def _apply(self, fn):
         self._check_probability_cast(fn)
+        if isinstance(self.state, BosonicState) and not self.state._gkp_finite:
+            # Wrapping a general Gaussian sum opts into stricter checks only inside QEC.
+            self.state._check_cast(fn)
         return super()._apply(fn)
 
     def _check_checkpoint(self, state_dict, prefix, assign):

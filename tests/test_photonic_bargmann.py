@@ -609,6 +609,11 @@ def test_nonfinite_parameters_rejected(field, invalid):
         BargmannPolyExp(*values)
 
 
+def test_scalar_fock_input_rejected():
+    with pytest.raises(ValueError, match='Fock tensor shape'):
+        BargmannState(torch.tensor(0.0), nmode=1)
+
+
 def test_asymmetric_matrix_rejected():
     mat_a, vec_b, coeff_c = polyexp_tensors()
     mat_a[0, 0, 0, 1] = 1

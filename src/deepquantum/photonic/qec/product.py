@@ -361,7 +361,11 @@ class GKPProduct(nn.Module):
         return self.estimate_bytes(den_mat=True)
 
     def to_bargmann(self, *, den_mat: bool = False, max_memory: int | str | None = None) -> BargmannState:
-        """Form a native joint kernel only after checking its complete size and coefficient range."""
+        """Form a joint ket, or a density when requested or required by a mixed factor.
+
+        The precision check applies to the requested representation. A later density expansion
+        can still underflow. Read independent moments directly from this product in that case.
+        """
         states = self._states()
         limits = [s.max_memory if isinstance(s, FactorizedBell) else getattr(s, '_max_memory', None) for s in states]
         budget = _min_memory(self.max_memory, _memory_bytes(max_memory), *limits)
@@ -380,10 +384,12 @@ class GKPProduct(nn.Module):
                 state = bosonic_to_bargmann(state)
             native.append(state)
         native = BargmannState._common_dtype(native)
-        # Check the joint density range before allocating even the individual outer products.
-        if len(native) > 1:
-            BargmannState._check_comb_product(native, den_mat=True)
-        if den_mat or any(state.den_mat for state in native):
+        den_mat = den_mat or any(state.den_mat for state in native)
+        # Preflight all factors before intermediate products. A pair of pure kets
+        # is already checked by tensor_product before its only allocation.
+        if len(native) > 2 or (den_mat and len(native) > 1):
+            BargmannState._check_comb_product(native, den_mat=den_mat)
+        if den_mat:
             native = [state.to_dm(max_memory=budget) for state in native]
         joint = native[0]
         for state in native[1:]:

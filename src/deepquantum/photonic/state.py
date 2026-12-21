@@ -35,6 +35,7 @@ from .bargmann import (
 from .draw import GaussianGraphVisualizer
 from .gradient import _can_specialize, _collect_loss_fields, _loss_readout
 from .moments import (
+    check_moment_weight,
     first_order_indices,
     moment_powers,
     moment_wires,
@@ -334,7 +335,30 @@ def _min_memory(*limits: int | None) -> int | None:
     return min((limit for limit in limits if limit is not None), default=None)
 
 
-class BargmannState(nn.Module):
+class _KernelState(nn.Module):
+    """Keep the precision guard on finite GKP kernels, including native circuit checkpoints."""
+
+    _gkp_finite = False
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        # Module metadata survives torch.save without adding required keys to old state dicts.
+        if self._gkp_finite and hasattr(destination, '_metadata'):
+            destination._metadata[prefix[:-1]]['gkp_finite'] = True
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        protected = self._gkp_finite or local_metadata.get('gkp_finite', False)
+        if protected:
+            from .qec._checkpoint import check_buffers, prepare_buffers
+
+            assign = local_metadata.get('assign_to_params_buffers', False)
+            check_buffers(self, state_dict, prefix, assign, finite=True)
+            prepare_buffers(self, state_dict, prefix, assign)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+        self._gkp_finite = protected
+
+
+class BargmannState(_KernelState):
     r"""A Bargmann state of n modes, represented by a polynomial-exponential function.
 
     The buffers ``mat_a``, ``vec_b`` and ``coeff_c`` store the coefficients of a
@@ -374,7 +398,7 @@ class BargmannState(nn.Module):
     """
 
     _max_memory: int | None = None
-    _gkp_finite = False
+    _fock_input_size: int | None = None
     _gkp_grid = False
     _gkp_bell = False
     _prepared_grid_buffers = None
@@ -401,6 +425,7 @@ class BargmannState(nn.Module):
             if fields := getattr(state, '_loss_fields', None):
                 self._loss_fields = fields
             self._max_memory = state._max_memory
+            self._fock_input_size = state._fock_input_size
             self._gkp_finite = state._gkp_finite
             if hasattr(state, '_gkp_frequencies'):
                 self._gkp_frequencies = state._gkp_frequencies
@@ -458,6 +483,9 @@ class BargmannState(nn.Module):
             tensor = tensor + 0j
         if is_dm and not den_mat:
             raise ValueError('A density-matrix input requires den_mat=True')
+        if nmode == 1 and tensor.ndim == 2 + int(is_dm) and tensor.shape[1] == tensor.shape[-1]:
+            # The original input, not the readout cutoff, bounds a padded QEC checkpoint.
+            self._fock_input_size = tensor.shape[-1]
         # Drop only exact trailing zeros shared by the batch, before forming a projector.
         # A zero amplitude with a tangent or a gradient still contributes to derivatives.
         if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
@@ -529,6 +557,22 @@ class BargmannState(nn.Module):
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c)
 
+    def _fock_input(self) -> torch.Tensor | None:
+        """Read an unchanged one-mode Fock lift at its actual support, independent of the readout cutoff."""
+        if self.nmode != 1 or self.coeff_c.ndim != 3 + int(self.den_mat) or getattr(self, '_loss_fields', None):
+            return None
+        poly = self.polyexp
+        if not poly._is_fock_lift((poly.aux_shape[0],) * poly.nfree):
+            return None
+        return self.coeff_c[:, 0] if poly.nlin == 1 else self.coeff_c.sum(1)
+
+    def _fock_probabilities(self) -> torch.Tensor | None:
+        """Return unnormalized probabilities without forming a ket outer product."""
+        if self.den_mat or (coeff := self._fock_input()) is None:
+            return None
+        # Separate squares keep second derivatives at zero amplitudes.
+        return coeff.real.square() + coeff.imag.square()
+
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""
         sl = slice(index, index + 1) if isinstance(index, int) else index.reshape(-1)
@@ -537,6 +581,7 @@ class BargmannState(nn.Module):
     def _reindexed(self, polyexp: BargmannPolyExp) -> 'BargmannState':
         """Reindexing, unlike optical evolution, leaves the prepared lattice intact."""
         result = self._new(polyexp)
+        result._fock_input_size = self._fock_input_size
         if hasattr(self, '_gkp_frequencies'):
             result._gkp_frequencies = self._gkp_frequencies
         result._gkp_grid = self._gkp_grid
@@ -662,7 +707,8 @@ class BargmannState(nn.Module):
                 minimum = minimum + copies * c.masked_fill(c == 0, torch.inf).amin(1).log()
             unsafe = (minimum < math.log(tiny)).any()
         if unsafe:
-            raise ValueError('Joint coefficients would underflow. Keep the independent factors or use GKPProduct.')
+            kind = 'density' if den_mat else 'ket'
+            raise ValueError(f'Joint {kind} coefficients would underflow. Read the independent factors directly.')
 
     def _check_product(
         self, den_mat: bool, max_memory: int | str | None = None, other: 'BargmannState | None' = None
@@ -894,6 +940,10 @@ class BargmannState(nn.Module):
 
     def _norm(self, *, input_dtype: torch.dtype) -> torch.Tensor:
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
+        if (prob := self._fock_probabilities()) is not None:
+            mass = prob.sum(-1)
+            check_moment_weight(mass, normalize=False)
+            return mass
         if self._is_gkp_grid():
             from .qec._grid import grid_norm
 
@@ -1100,8 +1150,8 @@ class BargmannState(nn.Module):
     def photon_number_mean_var(self, wires: int | list[int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         r"""Get normalized photon-number expectation and variance without Fock truncation.
 
-        The variance uses :math:`n^2=(a^\dagger)^2a^2+n`, so non-Gaussian fourth
-        moments are evaluated explicitly.
+        A one-mode Fock ket uses its occupation probabilities directly. General kernels
+        use :math:`n^2=(a^\dagger)^2a^2+n` to evaluate the fourth moment.
 
         Args:
             wires: The indices of the modes to measure, in output order. Default: ``None`` (all modes)
@@ -1111,6 +1161,26 @@ class BargmannState(nn.Module):
             The state weight must be positive.
         """
         wires = moment_wires(wires, self.nmode)
+        if (pair := self._single_mode_number_moments()) is not None:
+            return pair
+        if self._is_gkp_bell():
+            from .qec._bell_moments import bell_photon_moments
+
+            mean, var = bell_photon_moments(self)
+            return mean[:, wires], var[:, wires]
+        return self._photon_number_groups([[wire] for wire in wires])
+
+    def _single_mode_number_moments(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Read the normalized mean and variance directly for one-mode Fock and grid inputs."""
+        if self.nmode != 1:
+            return None
+        if (prob := self._fock_probabilities()) is not None:
+            mass = prob.sum(-1, keepdim=True)
+            check_moment_weight(mass, normalize=True)
+            prob = prob / mass
+            n = torch.arange(prob.shape[-1], dtype=prob.dtype, device=prob.device)
+            mean = (prob * n).sum(-1, keepdim=True)
+            return mean, (prob * (n - mean).square()).sum(-1, keepdim=True)
         if self._is_gkp_grid():
             from .qec._grid import grid_moments
 
@@ -1118,12 +1188,7 @@ class BargmannState(nn.Module):
             if not (torch.isfinite(weight) & (weight > 0)).all():
                 raise ValueError('Normalized moments require a finite positive state weight')
             return mean, var
-        if self._is_gkp_bell():
-            from .qec._bell_moments import bell_photon_moments
-
-            mean, var = bell_photon_moments(self)
-            return mean[:, wires], var[:, wires]
-        return self._photon_number_groups([[wire] for wire in wires])
+        return None
 
     def _photon_number_groups(self, groups: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         """Read the mean and variance of the sum of photon numbers in each group."""
@@ -1199,9 +1264,11 @@ class BargmannState(nn.Module):
             if ``powers=None``. Otherwise, a real tensor of shape ``(batch, len(powers))`` in request order.
         """
         resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
-        if powers is None and resolved_centered and normalize and self._is_gkp_grid():
-            mean, var = self.photon_number_mean_var(wires)
-            return var.diag_embed(), mean
+        if powers is None and resolved_centered and normalize and self.nmode == 1:
+            wires = moment_wires(wires, self.nmode)
+            if (pair := self._single_mode_number_moments()) is not None:
+                mean, var = pair
+                return var.diag_embed(), mean
         if powers is None and resolved_centered and normalize and self._has_bell_source():
             from .qec._bell_moments import bell_number_moments
 
@@ -1247,7 +1314,7 @@ class BargmannState(nn.Module):
         )
 
 
-class BosonicState(nn.Module):
+class BosonicState(_KernelState):
     r"""A Bosoncic state of n modes, representing by a linear combination of Gaussian states.
 
     Args:
@@ -1330,7 +1397,8 @@ class BosonicState(nn.Module):
         self._check_weight_precision(self.weight, fn(self.mean.real.new_empty(0)).real.dtype)
 
     def _apply(self, fn: Any) -> 'BosonicState':
-        self._check_cast(fn)
+        if self._gkp_finite:
+            self._check_cast(fn)
         names = ['mean', 'weight']
         tensors_dict = {name: tensor for name in names if (tensor := self._buffers.pop(name)) is not None}
         super()._apply(fn)
@@ -1753,6 +1821,7 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     weight = vmap(multi_kron)(weights)
     combined = BosonicState([cov, mean, weight], nmode, cutoff)
     combined._normalized_source = all(state._normalized_source for state in states)
+    combined._gkp_finite = any(state._gkp_finite for state in states)
     if fields := _collect_loss_fields(states):
         combined._loss_fields = fields
     return combined

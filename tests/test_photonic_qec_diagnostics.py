@@ -426,6 +426,57 @@ def test_fock_diagnostics_transform_does_not_cache_wrapped_operators():
     torch.testing.assert_close(actual, (contrast(theta + 1e-6) - contrast(theta - 1e-6)) / 2e-6)
 
 
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
+def test_fock_number_readout_uses_actual_support_without_projector(device, dtype, monkeypatch):
+    data = torch.zeros(2, 97, dtype=dtype, device=device)
+    data[0, 95], data[0, 96], data[1, 96] = 3, 4j, 2
+    state = dqp.BargmannState(data, nmode=1, cutoff=5)
+    expected = data.real.new_tensor([[95.64], [96]])
+    variance = data.real.new_tensor([[0.2304], [0]])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Direct Fock number readout should not form a density kernel')
+
+    monkeypatch.setattr(dqp.BargmannPolyExp, 'tensor_product', forbidden)
+    torch.testing.assert_close(state.norm(), expected.new_tensor([25, 4]))
+    product = GKPProduct(state, state)
+    mean, var = product.photon_number_mean_var([1, 0])
+    torch.testing.assert_close(mean, expected.expand(-1, 2))
+    torch.testing.assert_close(var, variance.expand(-1, 2))
+    cov, first = state.photon_number_moments()
+    torch.testing.assert_close(first, expected)
+    torch.testing.assert_close(cov, variance.diag_embed())
+    limited = GKPResource(dqp.BargmannState(data / state.norm().sqrt()[:, None], nmode=1), max_memory=4096)
+    torch.testing.assert_close(limited.state.photon_number_mean_var(), (expected, variance))
+    with pytest.raises(MemoryError):
+        limited.to_dm()
+    zero = torch.zeros(2, dtype=dtype, device=device, requires_grad=True)
+    with pytest.raises(ValueError, match='positive'):
+        dqp.BargmannState(zero, nmode=1).photon_number_mean_var()
+
+
+def test_fock_number_gradients_at_zero_amplitude_and_zero_displacement():
+    def mean(x):
+        ket = torch.stack([torch.ones_like(x), 1j * x])
+        return dqp.BargmannState(ket, nmode=1).photon_number_mean_var()[0].sum()
+
+    zero = torch.zeros((), dtype=torch.double, requires_grad=True)
+    first = torch.autograd.grad(mean(zero), zero, create_graph=True)[0]
+    torch.testing.assert_close(torch.autograd.grad(first, zero)[0], zero.new_tensor(2.0))
+
+    def displaced(x):
+        state = dqp.BargmannState(torch.ones(2, dtype=torch.cdouble), nmode=1)
+        circuit = dqp.QumodeCircuit(1, state)
+        circuit.d(0, x, 0.0)
+        return circuit.double()().photon_number_mean_var()[0].sum()
+
+    # At the identity the kernel looks like a Fock lift, yet its displacement tangent is nonzero.
+    torch.testing.assert_close(torch.autograd.grad(displaced(zero), zero)[0], zero.new_tensor(1.0))
+    _, tangent = torch.func.jvp(displaced, (zero.detach(),), (torch.ones_like(zero),))
+    torch.testing.assert_close(tangent, zero.new_tensor(1.0))
+
+
 def test_evolved_or_differentiable_kernel_is_not_raw_fock():
     dm = dqp.BargmannState(torch.eye(3, dtype=torch.double) / 3, nmode=1, cutoff=3, den_mat=True)
     freq = torch.tensor([1.2, 2.3], dtype=torch.double)

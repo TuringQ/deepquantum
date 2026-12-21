@@ -127,10 +127,29 @@ def test_mixed_factor_budget_and_range():
     with pytest.raises(MemoryError):
         p.to_bargmann()
     r = GKPResource('+i', squeezing_db=15)
-    with pytest.raises(ValueError, match='underflow'):
-        GKPProduct(r, r).to_bargmann()
+    with pytest.raises(ValueError, match='density coefficients would underflow'):
+        GKPProduct(r, r).to_bargmann(den_mat=True)
+    with pytest.raises(ValueError, match='ket coefficients would underflow'):
+        GKPProduct(r, r, r).to_bargmann()
     with pytest.warns(RuntimeWarning, match='precision'):
         assert GKPResource('+i', squeezing_db=25, backend='bargmann').metadata['precision_limited']
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('label', ['0', '+i'])
+def test_product_allows_safe_ket_before_density_underflow(device, label):
+    state = GKPResource(label, squeezing_db=15).to(device).state
+    pair = GKPProduct(state, state)
+    ket = pair.to_bargmann()
+    assert not ket.den_mat
+    single = state.to_fock(6)
+    torch.testing.assert_close(ket.to_fock(6), single[:, :, None] * single[:, None, :])
+    torch.testing.assert_close(ket.coeff_c, state.tensor_product(state).coeff_c)
+    torch.testing.assert_close(pair.norm(), state.norm().square())
+    mixed = GKPProduct(state, state.to_dm())
+    for fn in (ket.to_dm, ket.norm, ket.photon_number_mean_var, mixed.to_bargmann):
+        with pytest.raises(ValueError, match='density coefficients would underflow'):
+            fn()
 
 
 def test_auxiliary_kernel_count_and_mixed_promotion():
