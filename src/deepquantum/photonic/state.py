@@ -643,12 +643,17 @@ class BargmannState(nn.Module):
     def _norm(self, *, input_dtype: torch.dtype) -> torch.Tensor:
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
-        if not self.den_mat:
-            if polyexp.naux:
-                # A heralded ket needs derivatives on both sides. Check before allocating their outer product.
-                _recurrence_capacity(polyexp.aux_shape * 2, polyexp.mat_a)
-            polyexp = polyexp.tensor_product(polyexp.conj())
-        value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
+        pairs = [(j, j + self.nmode) for j in range(self.nmode)]
+        if self.den_mat:
+            value = polyexp.contract(pairs).evaluate()
+        else:
+            # A heralded ket needs derivatives on both sides. Split before allocating their outer product.
+            kernels = polyexp.batch_size * polyexp.nlin**2
+            capacity = _recurrence_capacity(polyexp.aux_shape * 2, polyexp.mat_a) if polyexp.naux else kernels
+            if kernels > capacity:
+                value = polyexp._sum_chunks(capacity, lambda part: part.contract(pairs).evaluate(), projector=True)
+            else:
+                value = polyexp.tensor_product(polyexp.conj()).contract(pairs).evaluate()
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())

@@ -264,17 +264,29 @@ class BargmannPolyExp:
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c
         )
 
-    def _sum_chunks(self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor]) -> torch.Tensor:
-        """Evaluate independent rows in blocks, summing terms before concatenating the output rows."""
-        # A superposition wider than one chunk is evaluated a row at a time.
-        rows = max(1, capacity // self.nlin)
+    def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
+        """Yield views of consecutive terms for a slice of batch rows."""
+        for j in range(0, self.nlin, width):
+            idx = (rows, slice(j, j + width))
+            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx])
+
+    def _sum_chunks(
+        self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor], *, projector: bool = False
+    ) -> torch.Tensor:
+        """Evaluate rows in blocks, forming ket-bra products within each block when computing a ket norm."""
+        rows = max(1, capacity // (self.nlin**2 if projector else self.nlin))
         blocks = []
         for i in range(0, self.batch_size, rows):
-            block = None
-            for j in range(0, self.nlin, capacity):
-                idx = (slice(i, i + rows), slice(j, j + capacity))
-                part = evaluate(self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx]))
-                block = part if block is None else block + part
+            batch = slice(i, i + rows)
+            kernels = self._term_blocks(batch, capacity)
+            if projector:
+                # Include cross terms in ket-major order. A row wider than the budget splits the bra too.
+                bras = [part.conj() for part in kernels]
+                kets = self._term_blocks(batch, max(1, capacity // self.nlin))
+                kernels = (ket.tensor_product(bra) for ket in kets for bra in bras)
+            block = evaluate(next(kernels))
+            for kernel in kernels:
+                block = block + evaluate(kernel)
             blocks.append(block)
         return torch.cat(blocks)
 

@@ -144,6 +144,31 @@ def test_bargmann_recurrence_cache_after_inference(monkeypatch):
     assert bargmann._recurrence_plan.cache_info().hits == 1
 
 
+def test_bargmann_norm_splits_projector_before_pairing(monkeypatch):
+    # Each term is a finite Fock ket. The norm includes interference between different terms.
+    a = torch.tensor([[0, 1], [1, 0]], dtype=cdtype).expand(4, 5, 2, 2)
+    b = torch.zeros(4, 5, 2, dtype=cdtype)
+    c = (
+        torch.linspace(-0.5, 0.6, 60, dtype=dtype).reshape(4, 5, 3)
+        * torch.exp(0.3j * torch.arange(5, dtype=dtype))[:, None]
+    )
+    c.requires_grad_()
+    state = BargmannState(BargmannPolyExp(a, b, c))
+    expected = c.sum(1).abs().square().sum(-1)
+    budget = 3500
+    monkeypatch.setattr(bargmann, '_max_work_bytes', budget)
+    product = BargmannPolyExp.tensor_product
+
+    def bounded_product(ket, bra):
+        assert ket.coeff_c.numel() * bra.nlin * math.prod(bra.aux_shape) * c.element_size() <= budget
+        return product(ket, bra)
+
+    monkeypatch.setattr(BargmannPolyExp, 'tensor_product', bounded_product)
+    actual = state.norm()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), c), torch.autograd.grad(expected.sum(), c))
+
+
 def test_zero_amplitude_is_differentiable():
     """Keep both derivative modes when the highest amplitude crosses zero."""
 
