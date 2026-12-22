@@ -1322,7 +1322,17 @@ def _recurrence_capacity(bounds: tuple[int, ...], mat_a: torch.Tensor, polynomia
     size = math.prod(bounds)
     # Allow for the CPU grid, layer indices and weights, including temporary arrays during construction.
     shared = size * 80 * max(len(bounds), 1)
-    per_kernel = 4 * size * mat_a.element_size() * polynomial_size
+    elements = 4 * size * polynomial_size
+    # At fixed degree the other coordinates determine the one with the largest bound.
+    # Only a wide, shallow grid can gather more than a full grid in a single layer.
+    if size > 1 and max(bounds) < len(bounds) and shared < _max_work_bytes:
+        # Coefficients of the product of (1 + z + ... + z**(bound-1)) count targets by degree.
+        counts = [1]
+        for bound in bounds:
+            counts = [sum(counts[max(0, k - bound + 1) : k + 1]) for k in range(len(counts) + bound - 1)]
+        # Reserve coefficient storage plus the two gathers, weighted matrix rows and their product.
+        elements = max(elements, 2 * size + 4 * len(bounds) * max(counts))
+    per_kernel = elements * mat_a.element_size()
     return _kernel_capacity(mat_a, shared, per_kernel)
 
 

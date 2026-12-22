@@ -7,7 +7,7 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic.bargmann import BargmannPolyExp, _total_photon_probabilities
+from deepquantum.photonic import bargmann
 
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
@@ -157,7 +157,7 @@ def test_total_photon_probabilities_match_full_density(monkeypatch):
     a = torch.zeros(1, 2, 2, 2, dtype=torch.cdouble)
     b = torch.tensor([[[0.3, 0.1j], [0.2j, -0.6]]], dtype=torch.cdouble)
     c = torch.tensor([[0.4j, 0.7]], dtype=torch.cdouble)
-    initial = dq.BargmannState(BargmannPolyExp(a, b, c)).to_dm()
+    initial = dq.BargmannState(bargmann.BargmannPolyExp(a, b, c)).to_dm()
     cir = dq.QumodeCircuit(2, initial, backend='bargmann', den_mat=True)
     cir.s2([0, 1], 0.37, 0.5)
     cir.bs([0, 1], [0.23, 0.75])
@@ -169,7 +169,7 @@ def test_total_photon_probabilities_match_full_density(monkeypatch):
     expected = torch.stack([sum(diagonal[k, n - k] for k in range(n + 1)) for n in range(width)])
     # Force separate blocks for the four density terms.
     monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 5000)
-    actual = _total_photon_probabilities(state.polyexp, width)
+    actual = bargmann._total_photon_probabilities(state.polyexp, width)
     torch.testing.assert_close(actual[0], expected, atol=1e-13, rtol=1e-12)
 
 
@@ -215,7 +215,7 @@ def test_submode_pnr_gap_between_coherent_components(monkeypatch):
     a = torch.zeros(1, 8, 1, 1, dtype=torch.cdouble)
     b = (1.5 * torch.exp(1j * phases)).reshape(1, 8, 1)
     c = torch.full((1, 8), 1 / 8, dtype=torch.cdouble)
-    state = dq.BargmannState(BargmannPolyExp(a, b, c)).to_dm()
+    state = dq.BargmannState(bargmann.BargmannPolyExp(a, b, c)).to_dm()
     cir = dq.QumodeCircuit(1, state, backend='bargmann', den_mat=True)
     cir.set_hardware_model(dqp.HardwareModel().input(0).submodes([0.6, 0.8j]))
     cir.double()

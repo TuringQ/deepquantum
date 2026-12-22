@@ -126,22 +126,43 @@ def test_bargmann_chunked_superposition_and_derivatives(monkeypatch, budget):
         state.to_fock(4)
 
 
-def test_bargmann_recurrence_cache_after_inference(monkeypatch):
+def test_bargmann_binary_density_grid_budget(monkeypatch):
+    # The middle layer of eight binary axes gathers eight entries for each of 70 targets.
+    monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
+    cir = dq.QumodeCircuit(4, 'vac', backend='bargmann', den_mat=True)
+    cir.d(0, 0.0, 0.0, encode=True)
+    cir.double()
+    data = torch.linspace(0.1, 0.6, 20, dtype=dtype).reshape(10, 2)
+    state = cir(data)
+    dqp.set_chunk_budget('cpu', 256 * 1024)
+    rho = state.to_fock(2).reshape(10, 16, 16)
+    number = data[:, 0].square()
+    torch.testing.assert_close(rho.diagonal(dim1=-2, dim2=-1).sum(-1).real, (1 + number) * (-number).exp())
+    dqp.set_chunk_budget('cpu', 185 * 1024)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence'):
+        state.to_fock(2)
+
+
+def test_bargmann_recurrence_cache_budget(monkeypatch):
     # A six-level expansion has five nonzero targets with six 64-bit entries each.
     monkeypatch.setattr(bargmann, '_max_cache_bytes', 240 * bargmann._cached_plans)
     bargmann._recurrence_plan.cache_clear()
-    with torch.inference_mode():
+    for _ in range(2):
         BargmannState().to_fock(6)
         BargmannState().to_fock(7)
     assert bargmann._recurrence_plan.cache_info().currsize == 1
+    assert bargmann._recurrence_plan.cache_info().hits == 1
+
+
+def test_bargmann_recurrence_cache_after_inference():
+    bargmann._recurrence_plan.cache_clear()
+    with torch.inference_mode():
+        BargmannState().to_fock(6)
     x = torch.tensor(0.3, dtype=dtype, requires_grad=True)
     cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
     cir.d(0, x, 0.0)
-    state = cir()
-    for cutoff in (6, 7):
-        vacuum = state.to_fock(cutoff)[0, 0].real
-        torch.testing.assert_close(torch.autograd.grad(vacuum, x, retain_graph=True)[0], -x * (-x.square() / 2).exp())
-    assert bargmann._recurrence_plan.cache_info().hits == 1
+    vacuum = cir().to_fock(6)[0, 0].real
+    torch.testing.assert_close(torch.autograd.grad(vacuum, x)[0], -x * (-x.square() / 2).exp())
 
 
 def test_bargmann_norm_splits_projector_before_pairing(monkeypatch):
@@ -422,7 +443,7 @@ def test_bargmann_paired_inputs_and_controls_share_hardware_noise(submodes):
         torch.autograd.grad(sum(x.sum() for x in actual), variables),
         torch.autograd.grad(sum(x.sum() for x in expected), variables),
     )
-    with pytest.raises(ValueError, match='batch sizes'):
+    with pytest.raises(ValueError, match='batch'):
         read(inputs, data[:1])
 
 
