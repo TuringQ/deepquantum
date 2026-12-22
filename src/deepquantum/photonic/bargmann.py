@@ -31,7 +31,7 @@ from .moments import (
     wick_moments,
 )
 from .qmath import fock_combinations, quadrature_to_ladder
-from .utils import _chunk_budget
+from .utils import _chunk_budget, _chunk_capacity
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
@@ -1122,11 +1122,10 @@ def _single_mode_density(
     # poly[..., u, v] stores ordinary monomial coefficients of z^u w^v, with P_0 = 1.
     poly = mat_a.new_ones(batch, 1, 1, 1)
     poly = functional.pad(poly, (0, degree, 0, degree))
-    prev_ids = torch.zeros(1, dtype=torch.long, device=mat_a.device)
-    old_ids, old_poly = prev_ids, poly
+    old_poly = poly
     layers = _device_layers(bounds, mat_a) if bounds else ()
-    for ids, mode, previous, lower, weights, inverse_sqrt in layers:
-        before = poly[:, torch.searchsorted(prev_ids, previous)]
+    for _, mode, previous, lower, weights, inverse_sqrt in layers:
+        before = poly[:, previous]
         # Shifts multiply P by z or w in (b_H + L x) P.
         linear_z = functional.pad(before[:, :, :-1, :], (0, 0, 1, 0))
         linear_w = functional.pad(before[:, :, :, :-1], (1, 0, 0, 0))
@@ -1136,9 +1135,8 @@ def _single_mode_density(
             + vec_b_measured[:, mode, None, None] * before
         ) * inverse_sqrt[None, :, None, None]
         for j in range(len(photons)):
-            positions = torch.searchsorted(old_ids, lower[:, j].contiguous()).clamp(max=len(old_ids) - 1)
-            current = current + (mat_a_measured[:, mode, j] * weights[:, j])[..., None, None] * old_poly[:, positions]
-        old_ids, old_poly, prev_ids, poly = prev_ids, poly, ids, current
+            current = current + (mat_a_measured[:, mode, j] * weights[:, j])[..., None, None] * old_poly[:, lower[:, j]]
+        old_poly, poly = poly, current
     polynomial = poly[:, -1]
     base = _fock_coefficients(mat_a[:, output][:, :, output], vec_b[:, output], coeff_c, (cutoff, cutoff))
     # If P = sum p_uv z^u w^v and base_nm are normalized Fock coefficients of G,
@@ -1290,12 +1288,20 @@ def _fock_coefficients(
             # A heralded slice would otherwise retain the full grid from every block.
             blocks.append(part.clone() if indices else part)
         return torch.cat(blocks)
-    values = torch.cat((coeff_c.to(mat_a.dtype)[:, None], mat_a.new_zeros(batch, math.prod(bounds) - 1)), dim=-1)
+    # A target only depends on the previous two total degrees. Assemble the rectangular grid once.
+    levels = [coeff_c.to(mat_a.dtype)[:, None]]
+    targets = [torch.zeros(1, dtype=torch.long, device=mat_a.device)]
+    two_back = levels[0]
     for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, mat_a):
-        terms = (mat_a[:, mode, :] * weights * values[:, lower]).sum(-1)
-        terms = terms + vec_b[:, mode] * inverse_sqrt * values[:, previous]
-        values = values.index_copy(1, ids, terms)
-    values = values.reshape(batch, *bounds)
+        terms = (mat_a[:, mode, :] * weights * two_back[:, lower]).sum(-1)
+        terms = terms + vec_b[:, mode] * inverse_sqrt * levels[-1][:, previous]
+        two_back = levels[-1]
+        levels.append(terms)
+        targets.append(ids)
+    ids = torch.cat(targets)
+    # Invert the permutation from total-degree order to flat Fock indices.
+    order = torch.empty_like(ids).scatter_(0, ids, torch.arange(len(ids), device=ids.device))
+    values = torch.cat(levels, dim=1).index_select(1, order).reshape(batch, *bounds)
     return values[(slice(None), *indices)] if indices else values
 
 
@@ -1316,7 +1322,8 @@ def _kernel_capacity(mat_a: torch.Tensor, shared: int, per_kernel: int) -> int:
             f'A single Bargmann recurrence needs an estimated {shared + per_kernel} bytes, '
             f'exceeding the working-set limit of {budget} bytes. Reduce the cutoff or herald photon numbers.'
         )
-    return (budget - shared) // per_kernel
+    # Use the usual automatic chunk target for splittable work, even if one term can use a larger budget.
+    return min((budget - shared) // per_kernel, _chunk_capacity(mat_a.device, per_kernel))
 
 
 @lru_cache(maxsize=_cached_plans)
@@ -1332,6 +1339,7 @@ def _recurrence_layers(bounds: tuple[int, ...]) -> Iterator[tuple[torch.Tensor, 
     states = torch.cartesian_prod(*ranges).reshape(-1, len(bounds))
     strides = torch.tensor([math.prod(bounds[i + 1 :]) for i in range(len(bounds))], device='cpu')
     totals = states.sum(-1)
+    positions = torch.zeros_like(totals)
     for degree in range(1, int(totals.max()) + 1):
         ids = torch.where(totals == degree)[0]
         selected = states[ids]
@@ -1343,11 +1351,13 @@ def _recurrence_layers(bounds: tuple[int, ...]) -> Iterator[tuple[torch.Tensor, 
         previous[row, mode] -= 1
         previous_ids = (previous * strides).sum(-1)
         valid = previous > 0
-        lower = (previous_ids[:, None] - strides).clamp_min(0)
+        # Map flat indices to positions within the two preceding degree layers.
+        positions[ids] = row
+        lower = positions[(previous_ids[:, None] - strides).clamp_min(0)].masked_fill(~valid, 0)
         number = selected[row, mode].double()
         # weights_j = sqrt((t_j - delta_ij) / t_i). Negative-index terms have zero weight.
         weights = (previous / number[:, None]).sqrt() * valid
-        yield ids, mode, previous_ids, lower, weights, number.rsqrt()
+        yield ids, mode, positions[previous_ids], lower, weights, number.rsqrt()
 
 
 def _device_layers(bounds: tuple[int, ...], mat_a: torch.Tensor) -> Iterator[tuple[torch.Tensor, ...]]:

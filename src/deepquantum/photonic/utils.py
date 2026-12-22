@@ -61,15 +61,16 @@ def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
     batches from the estimated bytes in an intermediate tensor. An explicit ``set_perm_chunksize``
     takes precedence for permanents of that device and dtype.
 
-    Bargmann Fock recurrences split batches and superposition terms. Their working-set limit
-    is 256 MiB or the requested budget, whichever is smaller. A single recurrence that
-    exceeds this limit raises ``MemoryError``. The returned tensors, CPU cache, enclosing
-    ``vmap`` calls and autograd can use additional memory.
+    Bargmann Fock and total-count recurrences split batches and superposition terms.
+    By default each chunk targets 8 MiB of per-term work and permits at least one term.
+    The estimated working set including shared indices must fit in 256 MiB or the explicit
+    budget, whichever is smaller. If a single term exceeds this limit, the readout raises
+    ``MemoryError``. Returned tensors, cached CPU plans, enclosing ``vmap`` calls and autograd
+    can use additional memory.
 
     Args:
         device: Target device. An unindexed accelerator sets the default for that device type.
-        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited budget or the default
-            (256 MiB for Bargmann recurrences and 8 MiB otherwise).
+        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited budget or default chunk size.
     """
     device = torch.device(device)
     if device.type == 'cpu':
