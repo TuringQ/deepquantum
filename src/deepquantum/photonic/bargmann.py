@@ -31,13 +31,35 @@ from .moments import (
     wick_moments,
 )
 from .qmath import fock_combinations, quadrature_to_ladder
-from .utils import _chunk_budget, _chunk_capacity
+from .utils import _chunk_capacity, _device_budget, _set_device_budget
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
+_work_limits: dict[torch.device, int] = {}
 # Bound the CPU index and weight tensors retained across calls independently of the active recurrence.
 _max_cache_bytes = 64 * 1024**2
 _cached_plans = 4
+
+
+def set_bargmann_work_limit(device: torch.device | str, nbytes: int | None) -> None:
+    """Limit estimated working memory for Bargmann recurrences and photon counting on a device.
+
+    The default is 256 MiB. Each recurrence must fit its shared indices and at least one
+    term of one sample. Raising this limit permits larger individual events while leaving
+    the automatic chunk target set by :func:`deepquantum.photonic.set_chunk_budget` unchanged.
+    The limit also applies to the storage checked when constructing conditional kernels.
+    Allow extra memory for results, autograd, cached CPU plans and outer batches.
+
+    Args:
+        device: Target device. An unindexed accelerator sets the default for that device type.
+        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited limit or default.
+    """
+    _set_device_budget(_work_limits, device, nbytes)
+
+
+def _work_limit(device: torch.device) -> int:
+    """Resolve the limit independently of the automatic chunk target."""
+    return _device_budget(_work_limits, device, _max_work_bytes)
 
 
 class BargmannPolyExp:
@@ -634,7 +656,7 @@ def _project_pnr(
     if orders:
         _recurrence_capacity(orders, source.mat_a)
     # The conditional kernel itself must fit even when its later evaluation can be split.
-    if math.prod(bounds) * source.coeff_c.numel() * source.coeff_c.element_size() > _max_work_bytes:
+    if math.prod(bounds) * source.coeff_c.numel() * source.coeff_c.element_size() > _work_limit(source.device):
         raise MemoryError('PNR conditioning exceeds the Bargmann working-set limit')
     selector = source.coeff_c.new_zeros(bounds)
     selector[photons] = 1
@@ -707,7 +729,9 @@ def _project_spatial_pnr(
         existing = kept + [nmode + i for i in kept] + list(range(polyexp.nfree, polyexp.nvar))
         size = len(existing) + len(bounds)
         elements = size**2 + size + math.prod(polyexp.aux_shape + bounds)
-        if nterms * polyexp.batch_size * polyexp.nlin * elements * polyexp.mat_a.element_size() > _max_work_bytes:
+        if nterms * polyexp.batch_size * polyexp.nlin * elements * polyexp.mat_a.element_size() > _work_limit(
+            polyexp.device
+        ):
             raise MemoryError('Spatial PNR conditioning exceeds the Bargmann working-set limit')
         matrices, vectors, coefficients = [], [], []
         for pattern in fock_combinations(len(group), count):
@@ -750,7 +774,7 @@ def _project_threshold(
         traced = polyexp.contract([(pos, pos + nmode) for pos in positions])
         projected = _project_pnr(polyexp, nmode, True, positions, (0,) * len(group))
         size = traced.mat_a.numel() + traced.vec_b.numel() + traced.coeff_c.numel()
-        if 2 * size * traced.mat_a.element_size() > _max_work_bytes:
+        if 2 * size * traced.mat_a.element_size() > _work_limit(traced.device):
             raise ValueError('Threshold conditioning exceeds the Bargmann working-set limit')
         polyexp = BargmannPolyExp._from_tensors(
             torch.cat([traced.mat_a, projected.mat_a], dim=1),
@@ -1325,7 +1349,7 @@ def _recurrence_capacity(bounds: tuple[int, ...], mat_a: torch.Tensor, polynomia
     elements = 4 * size * polynomial_size
     # At fixed degree the other coordinates determine the one with the largest bound.
     # Only a wide, shallow grid can gather more than a full grid in a single layer.
-    if size > 1 and max(bounds) < len(bounds) and shared < _max_work_bytes:
+    if size > 1 and max(bounds) < len(bounds) and shared < _work_limit(mat_a.device):
         # Coefficients of the product of (1 + z + ... + z**(bound-1)) count targets by degree.
         counts = [1]
         for bound in bounds:
@@ -1338,11 +1362,12 @@ def _recurrence_capacity(bounds: tuple[int, ...], mat_a: torch.Tensor, polynomia
 
 def _kernel_capacity(mat_a: torch.Tensor, shared: int, per_kernel: int) -> int:
     """Reserve shared storage once, then check that a single recurrence fits before allocating it."""
-    budget = min(_max_work_bytes, _chunk_budget(mat_a.device, _max_work_bytes))
+    budget = _work_limit(mat_a.device)
     if shared + per_kernel > budget:
         raise MemoryError(
             f'A single Bargmann recurrence needs an estimated {shared + per_kernel} bytes, '
-            f'exceeding the working-set limit of {budget} bytes. Reduce the cutoff or herald photon numbers.'
+            f'exceeding the working-set limit of {budget} bytes. Reduce the cutoff or herald photon numbers, '
+            'or raise the limit with deepquantum.photonic.set_bargmann_work_limit if memory permits.'
         )
     # Use the usual automatic chunk target for splittable work, even if one term can use a larger budget.
     return min((budget - shared) // per_kernel, _chunk_capacity(mat_a.device, per_kernel))
