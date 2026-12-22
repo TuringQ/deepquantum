@@ -13,7 +13,7 @@ class DistributedGPUCircuitExecutor {
   int local_, global_ = 0;
   bool peer_access_ = true;
   // Host staging uses at most two 64 MiB slots per device.
-  static constexpr int64_t chunk_size = (64LL << 20) / sizeof(c10::complex<float>);
+  static constexpr int64_t chunk_size = (64LL << 20) / sizeof(Complex);
   struct Staging {
     torch::Tensor buffer;
     c10::cuda::CUDAStream receive;
@@ -21,7 +21,7 @@ class DistributedGPUCircuitExecutor {
 
     Staging(int device, int64_t elements)
         : buffer(torch::empty(
-              {elements}, torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCPU).pinned_memory(true))),
+              {elements}, torch::TensorOptions().dtype(kStateType).device(torch::kCPU).pinned_memory(true))),
           receive(c10::cuda::getStreamFromPool(false, device)) {}
     void initialize() {
       check_cuda(cudaEventCreateWithFlags(&sent, cudaEventDisableTiming), "create send event");
@@ -41,7 +41,7 @@ class DistributedGPUCircuitExecutor {
   std::vector<uint32_t> active_;
   std::vector<Word> words_;
   std::vector<uint64_t> z_masks_;
-  std::vector<c10::complex<float>> initial_column_;
+  std::vector<Complex> initial_column_;
   int64_t forward_count_ = 0, forward_swaps_ = 0, reverse_swaps_ = 0;
   int64_t forward_pairs_ = 0, reverse_pairs_ = 0, sent_ = 0;
 
@@ -81,16 +81,16 @@ class DistributedGPUCircuitExecutor {
     for (auto& dst : ranks_) {
       for (auto& src : ranks_) {
         if (src == dst || !peer_access_) continue;
-        auto options = torch::TensorOptions().dtype(torch::kFloat);
+        auto options = torch::TensorOptions().dtype(kRealType);
         auto input = torch::full({2}, 1.f, options.device(torch::kCUDA, src->device_));
         auto output = torch::zeros({2}, options.device(torch::kCUDA, dst->device_));
         auto weight = torch::ones({1}, output.options());
         const c10::cuda::CUDAGuard guard(dst->device_);
         c10::cuda::getCurrentCUDAStream(src->device_).synchronize();
-        dq_pauli_action(input.data_ptr(), output.data_ptr(), 1, 0, 0, 0, weight.data_ptr<float>(),
+        dq_pauli_action(input.data_ptr(), output.data_ptr(), 1, 0, 0, 0, weight.data_ptr<Real>(),
                         c10::cuda::getCurrentCUDAStream(dst->device_).stream());
         check_cuda(cudaGetLastError(), "probe peer read");
-        peer_access_ = output.sum().item<float>() == 2.f;
+        peer_access_ = output.sum().item<Real>() == 2.f;
       }
     }
     // Each segment starts at a layout change and runs locally until the next exchange.
@@ -119,7 +119,7 @@ class DistributedGPUCircuitExecutor {
       for (auto word : words_) z_masks_.push_back(word.z);
   }
 
-  void set_initial_column(const std::vector<std::complex<float>>& values) {
+  void set_initial_column(const std::vector<std::complex<Real>>& values) {
     if (values.size() != ranks_.size()) throw std::invalid_argument("invalid initial column size");
     for (size_t i = 0; i < values.size(); ++i) initial_column_[i] = {values[i].real(), values[i].imag()};
   }
@@ -199,7 +199,7 @@ class DistributedGPUCircuitExecutor {
   py::tuple adjoint(const torch::Tensor& angles, const torch::Tensor& weights, int64_t generation) {
     ranks_[0]->validate_parameters(angles);
     if (!weights.is_cuda() || weights.get_device() != ranks_[0]->device_ || !weights.is_contiguous() ||
-        weights.scalar_type() != torch::kFloat || weights.numel() != int64_t(words_.size()))
+        weights.scalar_type() != kRealType || weights.numel() != int64_t(words_.size()))
       throw std::invalid_argument("invalid adjoint weights");
     State states, lambdas, partials, gradients;
     std::vector<State> matrix_grads(ranks_.size());
@@ -210,7 +210,7 @@ class DistributedGPUCircuitExecutor {
       const c10::cuda::CUDAGuard guard(r.device_);
       states.push_back(r.state_);
       lambdas.push_back(z_masks_.empty() ? torch::zeros_like(r.state_) : torch::empty_like(r.state_));
-      auto options = r.state_.options().dtype(torch::kFloat);
+      auto options = r.state_.options().dtype(kRealType);
       gradients.push_back(torch::zeros({r.parameter_count_}, options));
       partials.push_back(torch::empty({1024}, options));
     }
@@ -227,7 +227,7 @@ class DistributedGPUCircuitExecutor {
       auto w = i == 0 ? coefficients : remote_weights.to(r.state_.device());
       if (!z_masks_.empty()) {
         dq_z_observables(states[i].data_ptr(), lambdas[i].data_ptr(), states[i].numel(), i << local_, z_masks_.data(),
-                         z_masks_.size(), w.data_ptr<float>(), r.current_stream_);
+                         z_masks_.size(), w.data_ptr<Real>(), r.current_stream_);
         check_cuda(cudaGetLastError(), "distributed Z adjoint");
         continue;
       }
@@ -236,7 +236,7 @@ class DistributedGPUCircuitExecutor {
         const auto source = i ^ (p.x >> local_);
         auto input = peer_access_ ? states[source] : transfer(states[source], states[i].device());
         dq_pauli_action(input.data_ptr(), lambdas[i].data_ptr(), states[i].numel(), p.x & local_mask(),
-                        p.z & local_mask(), phase(p, source), w.data_ptr<float>() + j, r.current_stream_);
+                        p.z & local_mask(), phase(p, source), w.data_ptr<Real>() + j, r.current_stream_);
       }
       check_cuda(cudaGetLastError(), "distributed Pauli action");
     }
@@ -400,7 +400,7 @@ class DistributedGPUCircuitExecutor {
     for (size_t i = 0; i < ranks_.size(); ++i) {
       auto& r = shard(i);
       const c10::cuda::CUDAGuard guard(r.device_);
-      auto partial = torch::empty({int64_t(words.size()), 1024}, states[i].options().dtype(torch::kFloat));
+      auto partial = torch::empty({int64_t(words.size()), 1024}, states[i].options().dtype(kRealType));
       if (&words == &words_ && !z_masks_.empty()) {
         dq_z_observables(states[i].data_ptr(), partial.data_ptr(), states[i].numel(), i << local_, z_masks_.data(),
                          z_masks_.size(), nullptr, r.current_stream_);
@@ -413,7 +413,7 @@ class DistributedGPUCircuitExecutor {
         const auto source = i ^ (p.x >> local_);
         // Im <psi|i P|psi> = Re <psi|P|psi>.
         auto input = peer_access_ ? states[source] : transfer(states[source], states[i].device());
-        dq_pauli_contract(input.data_ptr(), states[i].data_ptr(), partial.data_ptr<float>() + 1024 * j,
+        dq_pauli_contract(input.data_ptr(), states[i].data_ptr(), partial.data_ptr<Real>() + 1024 * j,
                           states[i].numel(), p.x & local_mask(), p.z & local_mask(), phase(p, source) + 1, 0,
                           r.current_stream_);
       }
@@ -445,7 +445,7 @@ class DistributedGPUCircuitExecutor {
       ptrs.push_back(states[i].data_ptr());
     }
     const c10::cuda::CUDAGuard guard(ranks_[0]->device_);
-    check_custatevec(custatevecMultiDeviceSwapIndexBits(handles_.data(), handles_.size(), ptrs.data(), CUDA_C_32F,
+    check_custatevec(custatevecMultiDeviceSwapIndexBits(handles_.data(), handles_.size(), ptrs.data(), kCudaType,
                                                         global_, local_, pairs.data(), pairs.size(), nullptr, nullptr,
                                                         0, CUSTATEVEC_DEVICE_NETWORK_TYPE_SWITCH),
                      "multi-device swap");
@@ -474,7 +474,7 @@ class DistributedGPUCircuitExecutor {
       int slot = 0;
       for (int64_t offset = 0; offset < count; offset += chunk_size) {
         slot = (offset / chunk_size) & 1;
-        const auto bytes = std::min(chunk_size, count - offset) * sizeof(c10::complex<float>);
+        const auto bytes = std::min(chunk_size, count - offset) * sizeof(Complex);
         for (size_t i = 0; i < ranks_.size(); ++i) {
           auto& link = *staging_[i];
           const c10::cuda::CUDAGuard guard(shard(i).device_);
@@ -482,8 +482,8 @@ class DistributedGPUCircuitExecutor {
           // Wait for the peer to finish reading this slot before reusing it.
           if (offset >= 2 * chunk_size)
             check_cuda(cudaStreamWaitEvent(stream, staging_[i ^ delta]->received[slot], 0), "reuse send buffer");
-          check_cuda(cudaMemcpyAsync(link.buffer.data_ptr<c10::complex<float>>() + slot * chunk_size,
-                                     packed[i].data_ptr<c10::complex<float>>() + offset, bytes, cudaMemcpyDeviceToHost,
+          check_cuda(cudaMemcpyAsync(link.buffer.data_ptr<Complex>() + slot * chunk_size,
+                                     packed[i].data_ptr<Complex>() + offset, bytes, cudaMemcpyDeviceToHost,
                                      stream),
                      "send shard chunk");
           check_cuda(cudaEventRecord(link.sent, stream), "record sent");
@@ -496,8 +496,8 @@ class DistributedGPUCircuitExecutor {
           // Both sends must finish before the receive overwrites the outgoing slice.
           if (count > chunk_size) check_cuda(cudaStreamWaitEvent(stream, link.sent, 0), "wait for outgoing copy");
           check_cuda(cudaStreamWaitEvent(stream, peer.sent, 0), "wait for incoming copy");
-          check_cuda(cudaMemcpyAsync(packed[i].data_ptr<c10::complex<float>>() + offset,
-                                     peer.buffer.data_ptr<c10::complex<float>>() + slot * chunk_size, bytes,
+          check_cuda(cudaMemcpyAsync(packed[i].data_ptr<Complex>() + offset,
+                                     peer.buffer.data_ptr<Complex>() + slot * chunk_size, bytes,
                                      cudaMemcpyHostToDevice, stream),
                      "receive shard chunk");
           check_cuda(cudaEventRecord(link.received[slot], stream), "record received");
@@ -518,7 +518,7 @@ class DistributedGPUCircuitExecutor {
 void bind_distributed(py::module_& module) {
   using Executor = DistributedGPUCircuitExecutor;
   using Bits = std::vector<std::vector<int>>;
-  py::class_<Executor>(module, "DistributedGPUCircuitExecutor")
+  py::class_<Executor>(module, "DistributedGPUCircuitExecutor", py::module_local())
       .def(py::init<int, const std::vector<int>&, const std::vector<std::vector<std::pair<int, int>>>&,
                     std::vector<uint32_t>, const Bits&, const Bits&>())
       .def("set_initial_column", &Executor::set_initial_column)

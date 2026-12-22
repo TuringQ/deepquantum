@@ -1194,16 +1194,65 @@ def test_native_calls_restore_device(gpu):
 def distributed(gpu_backend):
     runners = []
 
-    def make(circuit, count=2):
+    def make(circuit, count=2, *, dtype=None):
         if torch.cuda.device_count() < count:
             pytest.skip(f'requires {count} GPUs')
-        runner = dq.custatevec.CircuitExecutor(circuit, backend=gpu_backend, devices=list(range(count)))
+        runner = dq.custatevec.CircuitExecutor(circuit, backend=gpu_backend, devices=list(range(count)), dtype=dtype)
         runners.append(runner)
         return runner
 
     yield make
     for runner in runners:
         runner.close()
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_executor_precision_override(distributed, count):
+    circuit = dq.QubitCircuit(3, init_state=dq.custatevec.ZeroState(3))
+    circuit.x(0)
+    double = distributed(circuit, count, dtype=torch.complex128)
+    circuit.double()
+    single = distributed(circuit, count, dtype=torch.complex64)
+    for runner, dtype in [(double, torch.complex128), (single, torch.complex64)]:
+        state = runner()
+        assert (state if count == 1 else state.gather()).dtype == dtype
+        assert runner.measure(8) == {'100': 8}
+    assert circuit.init_state._is_lazy_zero
+
+
+@pytest.mark.parametrize('count', [1, 2])
+@pytest.mark.parametrize('batch', [None, 2])
+def test_double_precision(distributed, count, batch):
+    generator = torch.Generator().manual_seed(321)
+    initial = torch.randn(16, dtype=torch.complex128, generator=generator)
+    circuit = dq.QubitCircuit(4, init_state=initial / initial.norm())
+    circuit.rz(0, encode=True)
+    circuit.rx(1, encode=True)
+    circuit.cp(1, 0, encode=True)
+    circuit.cnot(1, 0)
+    circuit.u3(2, encode=True)
+    circuit.add(dq.Ry(inputs=0.47, nqubit=4, wires=3, requires_grad=True))
+    circuit.observable([0, 1, 2], 'xyz')
+    circuit.observable([2, 3], 'zz')
+    circuit.double()
+    reference = deepcopy(circuit)
+    runner = distributed(circuit, count)
+    shape = (circuit.ndata,) if batch is None else (batch, circuit.ndata)
+    data = torch.randn(shape, dtype=torch.float64, generator=generator, requires_grad=True)
+    ref_data = data.detach().clone().requires_grad_()
+    state = runner(data)
+    actual = state if count == 1 else state.gather()
+    torch.testing.assert_close(actual.cpu(), reference(ref_data), atol=1e-12, rtol=1e-12)
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu(), expected, atol=1e-12, rtol=1e-12)
+    values.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(data.grad, ref_data.grad, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(
+        next(circuit.parameters()).grad, next(reference.parameters()).grad, atol=1e-12, rtol=1e-12
+    )
+    assert runner.memory_report()['forward_state_bytes_per_device'] == initial.nbytes // count
 
 
 @pytest.mark.parametrize('count', [1, 2, 4])

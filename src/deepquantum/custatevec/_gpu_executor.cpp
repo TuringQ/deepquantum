@@ -19,14 +19,27 @@
 #include <utility>
 #include <vector>
 
+#ifdef DQ_USE_FP64
+using Real = double;
+constexpr auto kCudaType = CUDA_C_64F;
+constexpr auto kComputeType = CUSTATEVEC_COMPUTE_64F;
+#else
+using Real = float;
+constexpr auto kCudaType = CUDA_C_32F;
+constexpr auto kComputeType = CUSTATEVEC_COMPUTE_32F;
+#endif
+using Complex = c10::complex<Real>;
+constexpr auto kStateType = c10::CppTypeToScalarType<Complex>::value;
+constexpr auto kRealType = c10::CppTypeToScalarType<Real>::value;
+
 // Adjoint kernels defined in adjoint_kernels.cu.
-extern "C" void dq_pauli_action(const void*, void*, uint64_t, uint64_t, uint64_t, int, const float*, cudaStream_t);
-extern "C" void dq_pauli_contract(const void*, const void*, float*, uint64_t, uint64_t, uint64_t, int, uint64_t,
+extern "C" void dq_pauli_action(const void*, void*, uint64_t, uint64_t, uint64_t, int, const Real*, cudaStream_t);
+extern "C" void dq_pauli_contract(const void*, const void*, Real*, uint64_t, uint64_t, uint64_t, int, uint64_t,
                                   cudaStream_t);
-extern "C" void dq_z_observables(const void*, void*, uint64_t, uint64_t, const uint64_t*, int, const float*,
+extern "C" void dq_z_observables(const void*, void*, uint64_t, uint64_t, const uint64_t*, int, const Real*,
                                  cudaStream_t);
 
-extern "C" void dq_apply_scalar(void*, uint64_t, uint64_t, float, float, cudaStream_t);
+extern "C" void dq_apply_scalar(void*, uint64_t, uint64_t, Real, Real, cudaStream_t);
 
 namespace py = pybind11;
 namespace {
@@ -100,7 +113,7 @@ struct Op {
   torch::Tensor matrix, inverse_matrix;
   bool diagonal_only = false, permutation_only = false;
   std::vector<custatevecIndex_t> permutations[2];
-  std::vector<c10::complex<float>> diagonals[2];
+  std::vector<Complex> diagonals[2];
   int64_t diagonal_offset{-1};
   double angle{};
   std::vector<int> paulis;
@@ -147,7 +160,7 @@ class GPUCircuitExecutor {
   void compile(const std::vector<int>& codes, const std::vector<std::vector<int>>& targets,
                const std::vector<std::vector<int>>& controls, const py::list& matrices,
                const std::vector<std::vector<int64_t>>& permutations,
-               const std::vector<std::vector<std::complex<float>>>& diagonals, const std::vector<double>& angles,
+               const std::vector<std::vector<std::complex<Real>>>& diagonals, const std::vector<double>& angles,
                const std::vector<std::vector<int>>& paulis, const std::vector<int>& parameter_indices,
                const std::vector<double>& parameter_scales, const std::vector<int>& gradient_kinds,
                const std::vector<double>& generator_coeffs, const std::vector<std::vector<int>>& obs_p,
@@ -180,14 +193,14 @@ class GPUCircuitExecutor {
     initial_state_ = torch::Tensor();
     if (!initial_state.is_none()) {
       initial_state_ = py::cast<torch::Tensor>(initial_state);
-      if (!initial_state_.is_cuda() || initial_state_.scalar_type() != torch::kComplexFloat ||
+      if (!initial_state_.is_cuda() || initial_state_.scalar_type() != kStateType ||
           !initial_state_.is_contiguous() || initial_state_.numel() != (int64_t{1} << nqubit_))
-        throw std::invalid_argument("initial_state must be contiguous CUDA complex64 with 2**n amplitudes");
+        throw std::invalid_argument("initial_state must contain 2**n contiguous CUDA amplitudes of the executor dtype");
       initial_state_ = initial_state_.clone();
     }
 
     // Store each fixed diagonal next to its inverse in a single device buffer.
-    std::vector<c10::complex<float>> fixed_diagonals;
+    std::vector<Complex> fixed_diagonals;
     for (size_t i = 0; i < n; ++i) {
       Op op;
       op.opcode = static_cast<OpCode>(codes[i]);
@@ -210,8 +223,8 @@ class GPUCircuitExecutor {
       if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix) {
         if (matrices[i].is_none()) throw std::invalid_argument("MATRIX op has no matrix");
         op.matrix = py::cast<torch::Tensor>(matrices[i]);
-        if (!op.matrix.is_cuda() || op.matrix.scalar_type() != torch::kComplexFloat || !op.matrix.is_contiguous())
-          throw std::invalid_argument("matrices must be contiguous CUDA complex64");
+        if (!op.matrix.is_cuda() || op.matrix.scalar_type() != kStateType || !op.matrix.is_contiguous())
+          throw std::invalid_argument("matrices must be contiguous CUDA tensors of the executor dtype");
         const int64_t dim = int64_t{1} << op.targets.size();
         if (op.matrix.dim() != 2 || op.matrix.size(0) != dim || op.matrix.size(1) != dim)
           throw std::invalid_argument("matrix shape does not match target count");
@@ -227,9 +240,9 @@ class GPUCircuitExecutor {
         }
 
         check_custatevec(
-            custatevecApplyMatrixGetWorkspaceSize(resources_.handle, CUDA_C_32F, nqubit_, op.matrix.data_ptr(),
-                                                  CUDA_C_32F, CUSTATEVEC_MATRIX_LAYOUT_ROW, 0, op.targets.size(),
-                                                  op.controls.size(), CUSTATEVEC_COMPUTE_32F, &size),
+            custatevecApplyMatrixGetWorkspaceSize(resources_.handle, kCudaType, nqubit_, op.matrix.data_ptr(),
+                                                  kCudaType, CUSTATEVEC_MATRIX_LAYOUT_ROW, 0, op.targets.size(),
+                                                  op.controls.size(), kComputeType, &size),
             "matrix workspace");
       } else if (op.opcode == OpCode::Permutation) {
         const auto dim = size_t{1} << op.targets.size();
@@ -244,15 +257,15 @@ class GPUCircuitExecutor {
           auto col = op.permutations[0][row];
           if (col < 0 || size_t(col) >= dim || seen[col]) throw std::invalid_argument("invalid permutation");
           seen[col] = true;
-          op.diagonals[0][row] = c10::complex<float>(diagonals[i][row].real(), diagonals[i][row].imag());
+          op.diagonals[0][row] = Complex(diagonals[i][row].real(), diagonals[i][row].imag());
           op.permutations[1][col] = row;
-          op.diagonals[1][col] = c10::complex<float>(diagonals[i][row].real(), -diagonals[i][row].imag());
+          op.diagonals[1][col] = Complex(diagonals[i][row].real(), -diagonals[i][row].imag());
         }
         op.diagonal_only = true;
         op.permutation_only = true;
         for (size_t row = 0; row < dim; ++row) {
           op.diagonal_only &= op.permutations[0][row] == static_cast<int64_t>(row);
-          op.permutation_only &= op.diagonals[0][row] == c10::complex<float>(1, 0);
+          op.permutation_only &= op.diagonals[0][row] == Complex(1, 0);
         }
         // Keep local identities so operation indices match across shards.
         if (!distributed_ && op.diagonal_only && op.permutation_only) continue;
@@ -264,8 +277,8 @@ class GPUCircuitExecutor {
           size_t bytes = 0;
           check_custatevec(
               custatevecApplyGeneralizedPermutationMatrixGetWorkspaceSize(
-                  resources_.handle, CUDA_C_32F, nqubit_, op.permutations[inverse].data(), op.diagonals[inverse].data(),
-                  CUDA_C_32F, op.targets.data(), op.targets.size(), op.controls.size(), &bytes),
+                  resources_.handle, kCudaType, nqubit_, op.permutations[inverse].data(), op.diagonals[inverse].data(),
+                  kCudaType, op.targets.data(), op.targets.size(), op.controls.size(), &bytes),
               "permutation workspace");
           size = std::max(size, bytes);
         }
@@ -280,12 +293,12 @@ class GPUCircuitExecutor {
         if (op.targets.size() != 1) throw std::invalid_argument("phase requires one target");
         if (op.parameter_index < 0) {
           op.diagonal_offset = fixed_diagonals.size();
-          float c = std::cos(op.angle), s = std::sin(op.angle);
+          Real c = std::cos(op.angle), s = std::sin(op.angle);
           fixed_diagonals.insert(fixed_diagonals.end(), {{1, 0}, {c, s}, {1, 0}, {c, -s}});
         }
-        c10::complex<float> diagonal[2] = {{1, 0}, {1, 0}};
+        Complex diagonal[2] = {{1, 0}, {1, 0}};
         check_custatevec(custatevecApplyGeneralizedPermutationMatrixGetWorkspaceSize(
-                             resources_.handle, CUDA_C_32F, nqubit_, nullptr, diagonal, CUDA_C_32F, op.targets.data(),
+                             resources_.handle, kCudaType, nqubit_, nullptr, diagonal, kCudaType, op.targets.data(),
                              1, op.controls.size(), &size),
                          "phase workspace");
       } else
@@ -298,7 +311,7 @@ class GPUCircuitExecutor {
     fixed_diagonals_ = torch::Tensor();
     if (!fixed_diagonals.empty())
       fixed_diagonals_ = torch::from_blob(fixed_diagonals.data(), {int64_t(fixed_diagonals.size())},
-                                          torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCPU))
+                                          torch::TensorOptions().dtype(kStateType).device(torch::kCPU))
                              .to(torch::Device(torch::kCUDA, device_));
     obs_p_ = obs_p;
     obs_b_ = obs_b;
@@ -319,10 +332,10 @@ class GPUCircuitExecutor {
     bind_current_stream();
     for (size_t i = 0; i < matrices.size(); ++i) {
       const auto& m = matrices[i];
-      if (!m.is_cuda() || m.get_device() != device_ || m.scalar_type() != torch::kComplexFloat || !m.is_contiguous() ||
+      if (!m.is_cuda() || m.get_device() != device_ || m.scalar_type() != kStateType || !m.is_contiguous() ||
           m.sizes() != ops_[runtime_op_indices_[i]].matrix.sizes())
         throw std::invalid_argument(
-            "runtime matrix must be contiguous complex64 on the executor device with gate shape");
+            "runtime matrix must be contiguous on the executor device and match the gate shape and executor dtype");
     }
     ++generation_;
     state_ready_ = false;
@@ -504,23 +517,23 @@ class GPUCircuitExecutor {
                "wait cuStateVec-to-torch event");
   }
   void validate_parameters(const torch::Tensor& parameters) const {
-    if (!parameters.is_cuda() || parameters.get_device() != device_ || parameters.scalar_type() != torch::kFloat ||
+    if (!parameters.is_cuda() || parameters.get_device() != device_ || parameters.scalar_type() != kRealType ||
         !parameters.is_contiguous() || parameters.dim() != 1 || parameters.numel() != parameter_count_)
       throw std::invalid_argument(
-          "parameters must be a contiguous CUDA float32 vector with logical_parameter_count elements");
+          "parameters must be a contiguous CUDA vector matching the parameter count and executor precision");
   }
   void validate_weights(const torch::Tensor& weights) const {
     ready();
-    if (!weights.is_cuda() || weights.get_device() != device_ || weights.scalar_type() != torch::kFloat ||
+    if (!weights.is_cuda() || weights.get_device() != device_ || weights.scalar_type() != kRealType ||
         !weights.is_contiguous() || weights.dim() != 1 || weights.numel() != static_cast<int64_t>(obs_p_.size()))
       throw std::invalid_argument(
-          "coefficients must be a contiguous CUDA float32 vector matching the Pauli observable count");
+          "coefficients must be a contiguous CUDA vector matching the observable count and executor precision");
   }
   void validate_external_state(const torch::Tensor& state) const {
-    if (!state.is_cuda() || state.get_device() != device_ || state.scalar_type() != torch::kComplexFloat ||
+    if (!state.is_cuda() || state.get_device() != device_ || state.scalar_type() != kStateType ||
         state.dim() != 1 || !state.is_contiguous() || state.requires_grad() || state.numel() != (int64_t{1} << nqubit_))
       throw std::invalid_argument(
-          "state must be a contiguous non-differentiable CUDA complex64 vector on the executor device with 2**n "
+          "state must be a contiguous, non-differentiable tensor of the executor dtype on its device with 2**n "
           "amplitudes");
   }
   torch::Tensor compute_pauli_expectations(const torch::Tensor& state,
@@ -553,7 +566,7 @@ class GPUCircuitExecutor {
     // The conjugate copy must run after any producer stream has handed off the state.
     const auto resolved_state = state.resolve_conj();
     torch_to_custatevec();
-    check_custatevec(custatevecComputeExpectationsOnPauliBasis(resources_.handle, resolved_state.data_ptr(), CUDA_C_32F,
+    check_custatevec(custatevecComputeExpectationsOnPauliBasis(resources_.handle, resolved_state.data_ptr(), kCudaType,
                                                                nqubit_, output.data(), pauli_ptrs.data(), output.size(),
                                                                bit_ptrs.data(), lengths.data()),
                      "custatevecComputeExpectationsOnPauliBasis");
@@ -566,32 +579,32 @@ class GPUCircuitExecutor {
     return torch::from_blob(output.data(), {static_cast<int64_t>(output.size())},
                             torch::TensorOptions().dtype(torch::kFloat64))
         .clone()
-        .to(torch::kFloat32)
+        .to(kRealType)
         .to(torch::Device(torch::kCUDA, device_));
   }
-  std::vector<float> parameter_values(const torch::Tensor& parameters) {
+  std::vector<Real> parameter_values(const torch::Tensor& parameters) {
     validate_parameters(parameters);
     if (parameters.numel() == 0) return {};
 
     auto host = parameters.to(torch::kCPU).contiguous();
-    const float* ptr = host.data_ptr<float>();
-    return std::vector<float>(ptr, ptr + host.numel());
+    const Real* ptr = host.data_ptr<Real>();
+    return std::vector<Real>(ptr, ptr + host.numel());
   }
   void ensure_state() {
     if (!state_.defined()) {
       const c10::InferenceMode inference_mode(false);
       state_ = torch::empty({int64_t{1} << nqubit_},
-                            torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA, device_));
+                            torch::TensorOptions().dtype(kStateType).device(torch::kCUDA, device_));
     }
   }
-  void prepare_initial(c10::complex<float> amplitude = {1, 0}) {
+  void prepare_initial(Complex amplitude = {1, 0}) {
     ensure_state();
     if (initial_state_.defined()) {
       state_.copy_(initial_state_);
       return;
     }
     state_.zero_();
-    if (amplitude != c10::complex<float>(0, 0)) state_.index({0}).fill_(amplitude);
+    if (amplitude != Complex(0, 0)) state_.index({0}).fill_(amplitude);
   }
   void run_forward(const torch::Tensor& parameters) {
     ready();
@@ -632,7 +645,7 @@ class GPUCircuitExecutor {
                        "custatevecSamplerDestroy");
     }
     size_t size = 0;
-    check_custatevec(custatevecSamplerCreate(resources_.handle, state_.data_ptr(), CUDA_C_32F, nqubit_,
+    check_custatevec(custatevecSamplerCreate(resources_.handle, state_.data_ptr(), kCudaType, nqubit_,
                                              &resources_.sampler, shots, &size),
                      "custatevecSamplerCreate");
     sampler_workspace_ = size ? torch::empty({static_cast<int64_t>(size)},
@@ -642,7 +655,7 @@ class GPUCircuitExecutor {
     sampler_max_shots_ = shots;
   }
   // A diagonal with only global targets becomes a controlled scalar on this rank.
-  void apply_scalar(torch::Tensor& state, const Op& op, float real, float imag) {
+  void apply_scalar(torch::Tensor& state, const Op& op, Real real, Real imag) {
     uint64_t mask = 0;
     for (int bit : op.controls) mask |= uint64_t{1} << bit;
     dq_apply_scalar(state.data_ptr(), state.numel(), mask, real, imag, current_stream_);
@@ -659,13 +672,13 @@ class GPUCircuitExecutor {
       auto& permutation = op.permutations[adjoint ? 1 : 0];
       const auto* diagonal = op.diagonals[adjoint ? 1 : 0].data();
       if (op.diagonal_offset >= 0)
-        diagonal = fixed_diagonals_.data_ptr<c10::complex<float>>() + op.diagonal_offset +
+        diagonal = fixed_diagonals_.data_ptr<Complex>() + op.diagonal_offset +
                    (adjoint ? op.diagonals[0].size() : 0);
       check_custatevec(
           custatevecApplyGeneralizedPermutationMatrix(
-              resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_,
+              resources_.handle, state.data_ptr(), kCudaType, nqubit_,
               op.diagonal_only ? nullptr : const_cast<custatevecIndex_t*>(permutation.data()),
-              op.permutation_only ? nullptr : diagonal, CUDA_C_32F, 0, op.targets.data(), op.targets.size(),
+              op.permutation_only ? nullptr : diagonal, kCudaType, 0, op.targets.data(), op.targets.size(),
               op.controls.empty() ? nullptr : op.controls.data(), op.values.empty() ? nullptr : op.values.data(),
               op.controls.size(), workspace_bytes_ ? workspace_.data_ptr() : nullptr, workspace_bytes_),
           "structured matrix");
@@ -676,28 +689,28 @@ class GPUCircuitExecutor {
     torch_to_custatevec();
 
     const auto& matrix = adjoint ? op.inverse_matrix : op.matrix;
-    check_custatevec(custatevecApplyMatrix(resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_, matrix.data_ptr(),
-                                           CUDA_C_32F, CUSTATEVEC_MATRIX_LAYOUT_ROW, 0, op.targets.data(),
+    check_custatevec(custatevecApplyMatrix(resources_.handle, state.data_ptr(), kCudaType, nqubit_, matrix.data_ptr(),
+                                           kCudaType, CUSTATEVEC_MATRIX_LAYOUT_ROW, 0, op.targets.data(),
                                            op.targets.size(), op.controls.empty() ? nullptr : op.controls.data(),
                                            op.values.empty() ? nullptr : op.values.data(), op.controls.size(),
-                                           CUSTATEVEC_COMPUTE_32F, workspace_bytes_ ? workspace_.data_ptr() : nullptr,
+                                           kComputeType, workspace_bytes_ ? workspace_.data_ptr() : nullptr,
                                            workspace_bytes_),
                      "custatevecApplyMatrix");
     custatevec_to_torch();
   }
   void apply_phase(torch::Tensor& state, const Op& op, double angle, bool adjoint = false) {
-    c10::complex<float> runtime[2];
+    Complex runtime[2];
     const auto* diagonal = runtime;
     if (op.diagonal_offset >= 0) {
-      diagonal = fixed_diagonals_.data_ptr<c10::complex<float>>() + op.diagonal_offset + (adjoint ? 2 : 0);
+      diagonal = fixed_diagonals_.data_ptr<Complex>() + op.diagonal_offset + (adjoint ? 2 : 0);
     } else {
       runtime[0] = {1, 0};
-      runtime[1] = {float(std::cos(angle)), float(std::sin(adjoint ? -angle : angle))};
+      runtime[1] = {Real(std::cos(angle)), Real(std::sin(adjoint ? -angle : angle))};
     }
 
     torch_to_custatevec();
     check_custatevec(custatevecApplyGeneralizedPermutationMatrix(
-                         resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_, nullptr, diagonal, CUDA_C_32F, 0,
+                         resources_.handle, state.data_ptr(), kCudaType, nqubit_, nullptr, diagonal, kCudaType, 0,
                          op.targets.data(), 1, op.controls.empty() ? nullptr : op.controls.data(),
                          op.values.empty() ? nullptr : op.values.data(), op.controls.size(),
                          workspace_bytes_ ? workspace_.data_ptr() : nullptr, workspace_bytes_),
@@ -709,7 +722,7 @@ class GPUCircuitExecutor {
     torch_to_custatevec();
     std::vector<custatevecPauli_t> paulis;
     for (int pauli : op.paulis) paulis.push_back(static_cast<custatevecPauli_t>(pauli));
-    check_custatevec(custatevecApplyPauliRotation(resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_, angle,
+    check_custatevec(custatevecApplyPauliRotation(resources_.handle, state.data_ptr(), kCudaType, nqubit_, angle,
                                                   paulis.data(), op.targets.data(), op.targets.size(),
                                                   op.controls.empty() ? nullptr : op.controls.data(),
                                                   op.values.empty() ? nullptr : op.values.data(), op.controls.size()),
@@ -738,7 +751,7 @@ class GPUCircuitExecutor {
         if (pauli == 2) ++num_y;
       }
       dq_pauli_action(state_.data_ptr(), adjoint.data_ptr(), state_.numel(), x, z, num_y,
-                      resolved_weights.data_ptr<float>() + index, current_stream_);
+                      resolved_weights.data_ptr<Real>() + index, current_stream_);
       check_cuda(cudaGetLastError(), "adjoint Pauli accumulation");
     }
     return adjoint;
@@ -788,7 +801,7 @@ class GPUCircuitExecutor {
     require_prepared_state(expected_generation);
     auto adjoint = build_weighted_adjoint_state(weights);
     auto gradients =
-        torch::zeros({parameter_count_}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, device_));
+        torch::zeros({parameter_count_}, torch::TensorOptions().dtype(kRealType).device(torch::kCUDA, device_));
 
     // A block-reduction buffer is reused in stream order for all parameter contributions.
     auto partial = torch::empty({1024}, gradients.options());
@@ -811,7 +824,7 @@ class GPUCircuitExecutor {
     if (op.parameter_index >= 0 && op.gradient_kind == GradientKind::Phase) {
       // The phase generator projects onto target=1 with all controls active.
       uint64_t projector = controls | (uint64_t{1} << op.targets[0]);
-      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<float>(), state_.numel(), 0, 0, 0,
+      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<Real>(), state_.numel(), 0, 0, 0,
                         projector, current_stream_);
       check_cuda(cudaGetLastError(), "phase gradient contraction");
       gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.parameter_scale));
@@ -825,7 +838,7 @@ class GPUCircuitExecutor {
         if (pauli == 2 || pauli == 3) z |= uint64_t{1} << bit;
         if (pauli == 2) ++num_y;
       }
-      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<float>(), state_.numel(), x, z, num_y,
+      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<Real>(), state_.numel(), x, z, num_y,
                         controls, current_stream_);
       check_cuda(cudaGetLastError(), "Pauli gradient contraction");
       gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.generator_coeff));
@@ -847,7 +860,7 @@ class GPUCircuitExecutor {
   int parameter_count_{0};
   int64_t generation_{0}, plan_version_{0}, prepared_generation_{-1};
   int64_t prepared_state_version_{0};
-  std::vector<float> last_parameter_values_;
+  std::vector<Real> last_parameter_values_;
   std::vector<Op> ops_;
   std::vector<size_t> runtime_op_indices_;
   bool runtime_matrices_ready_{false};
@@ -858,7 +871,7 @@ class GPUCircuitExecutor {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-  py::class_<GPUCircuitExecutor>(module, "GPUCircuitExecutor")
+  py::class_<GPUCircuitExecutor>(module, "GPUCircuitExecutor", py::module_local())
       .def(py::init<int, int>())
       .def("compile", &GPUCircuitExecutor::compile)
       .def("set_runtime_matrices", &GPUCircuitExecutor::set_runtime_matrices)

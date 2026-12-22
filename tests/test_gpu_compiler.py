@@ -18,6 +18,7 @@ def test_zero_state_compilation_and_edits():
     circuit.ry(2)
     plan = compile_circuit(circuit)
     assert plan.initial_state is None
+    assert plan.matrices[0].dtype == torch.complex128
     assert plan.parameter_sources[0] is next(circuit.parameters())
     assert plan.encoding.ndata == 1
     assert circuit.init_state._is_lazy_zero
@@ -408,6 +409,32 @@ def test_compile_reuses_fixed_matrix_analysis_by_value(monkeypatch):
     recompiled = compile_circuit(circuit)
     assert recompiled.permutations == ((1, 0), (0, 1))
     assert plan.permutations == ((1, 0), (1, 0))
+
+
+def test_double_precision_plan():
+    circuit = dq.QubitCircuit(2).double()
+    circuit.init_state.state[1] = 1j * (0.25 + 2**-38)
+    circuit.rx(0, encode=True)
+    circuit.u3(1, encode=True)
+    plan = compile_circuit(circuit)
+    torch.testing.assert_close(plan.initial_state, circuit.init_state.state.flatten(), atol=0, rtol=0)
+    x = torch.tensor([0.5 + 2**-38, 0.2, -0.3, 0.8], dtype=torch.float64)
+    angles, (matrix,) = plan.encoding.bind(x, torch.empty(0, dtype=torch.float64))
+    torch.testing.assert_close(angles, x[:1], atol=0, rtol=0)
+    circuit.encode(x)
+    torch.testing.assert_close(matrix, circuit.operators[1].update_matrix(), atol=1e-14, rtol=1e-14)
+    assert plan.matrices[1].dtype == torch.complex128
+
+
+def test_precision_override():
+    circuit = dq.QubitCircuit(3, init_state=dq.custatevec.ZeroState(3))
+    circuit.h(0)
+    assert compile_circuit(circuit, dtype=torch.complex128).matrices[0].dtype == torch.complex128
+    circuit.double()
+    assert compile_circuit(circuit, dtype=torch.complex64).matrices[0].dtype == torch.complex64
+    assert circuit.init_state._is_lazy_zero
+    with pytest.raises(ValueError, match='dtype'):
+        compile_circuit(circuit, dtype=torch.float64)
 
 
 @pytest.mark.parametrize('global_bits', [1, 2, 3])

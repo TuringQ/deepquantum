@@ -46,21 +46,24 @@ class _MatrixBinding:
     gate: Gate
     fields: dict[str, tuple[slice | torch.Tensor, torch.Size]]
 
-    def bind(self, values: torch.Tensor) -> torch.Tensor:
+    def bind(self, values: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         # DeepQuantum's update_matrix implements each gate's exact inverse and
         # phase convention. Give it private buffers and a per-call matrix cache.
         gate = copy(self.gate)
         gate._buffers = {}
         for name, (source, shape) in self.fields.items():
             value = values[source].reshape(shape) if isinstance(source, slice) else source.to(values.device)
+            if dtype == torch.complex128:
+                value = value.to(torch.complex128 if value.is_complex() else torch.float64)
             gate._buffers[name] = value if name in ('latent', 'ham_tsr') else _real_angle(value)
-        return gate.update_matrix().to(torch.complex64).contiguous()
+        return gate.update_matrix().to(dtype).contiguous()
 
 
 class EncodingPlan:
     """Compile encoder assignments in registration order and bind their current values."""
 
-    def __init__(self, circuit: QubitCircuit) -> None:
+    def __init__(self, circuit: QubitCircuit, dtype: torch.dtype = torch.complex64) -> None:
+        self.dtype = dtype
         self.ndata = circuit.ndata
         self.reupload = circuit.reupload
         self._data_error = None
@@ -170,4 +173,6 @@ class EncodingPlan:
             raise ValueError('GPU encoder binding needs one normalized data row and one packed parameter vector')
         values = torch.cat((data_row.to(parameters.device), parameters))
         native = values[: len(self._native_slots)] if self._ordered_slots else values[list(self._native_slots)]
-        return _real_angle(native).to(torch.float32).contiguous(), [matrix.bind(values) for matrix in self.matrices]
+        real_dtype = torch.float64 if self.dtype == torch.complex128 else torch.float32
+        angles = _real_angle(native).to(real_dtype).contiguous()
+        return angles, [matrix.bind(values, self.dtype) for matrix in self.matrices]

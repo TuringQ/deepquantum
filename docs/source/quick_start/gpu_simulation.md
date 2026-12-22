@@ -71,13 +71,17 @@ circuit.cnot(1, 2)
 
 executor = dq.custatevec.CircuitExecutor(circuit, backend='cuquantum', device='cuda:0')
 state = executor()
-expected = torch.zeros((8, 1), device=state.device, dtype=torch.complex64)
+expected = torch.zeros((8, 1), device=state.device, dtype=state.dtype)
 expected[[0, 7], 0] = 2**(-0.5)
 torch.testing.assert_close(state, expected)
 executor.close()
 ```
 
-The state is a `complex64` tensor, with qubit 0 as the most significant bit, matching `QubitCircuit`.
+The executor uses the dtype of the circuit's initial state by default, with qubit 0 as the most significant bit.
+Set `torch.set_default_dtype(torch.float64)` before building the circuit and its gates for double precision.
+Pass `dtype=torch.complex64` or `dtype=torch.complex128` to `CircuitExecutor` to override the statevector precision on one or more GPUs.
+The first use of each precision builds a separate cached extension.
+
 Treat the returned state as read-only.
 The executor reuses its storage, so use `state.clone()` to keep or modify a copy.
 `executor.close()` releases the executor's GPU resources.
@@ -176,7 +180,7 @@ With $p$ GPUs, an $n$-qubit circuit uses $n - \log_2 p$ local qubits per device.
 The limits for 1, 2, 4 and 8 GPUs are 30, 31, 32 and 33 qubits, respectively, subject to available memory.
 
 `executor.memory_report()` reports live buffers across devices and per-device statevector budgets in bytes.
-For one sample, `forward_state_bytes_per_device` is $8 \times 2^n / p$.
+For one sample, `forward_state_bytes_per_device` is $8 \times 2^n / p$ for `complex64` and $16 \times 2^n / p$ for `complex128`.
 `backward_state_bytes_per_device` is twice that amount while the adjoint is live.
 Allow extra space for initial-state snapshots, batch outputs, communication buffers and SDK workspace.
 

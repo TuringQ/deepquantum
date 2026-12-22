@@ -121,6 +121,7 @@ class CompiledCircuitPlan:
     """Host-side circuit plan consumed in one call by the native executor."""
 
     nqubit: int
+    dtype: torch.dtype
     initial_state: torch.Tensor | None
     opcodes: np.ndarray
     targets: tuple[tuple[int, ...], ...]
@@ -144,7 +145,7 @@ def _error(index: int, gate: Any, message: str) -> ValueError:
     return ValueError(f'CircuitExecutor rejected gate #{index} ({type(gate).__name__}): {message}')
 
 
-def _static_matrix(gate: Any, index: int) -> torch.Tensor:
+def _static_matrix(gate: Any, index: int, dtype: torch.dtype) -> torch.Tensor:
     try:
         update = gate.update_matrix
         matrix = update() if getattr(update, '__func__', None) is Gate.update_matrix else deepcopy(gate).update_matrix()
@@ -154,7 +155,7 @@ def _static_matrix(gate: Any, index: int) -> torch.Tensor:
         raise _error(index, gate, 'matrix is not a torch.Tensor')
     if matrix.requires_grad:
         raise _error(index, gate, 'matrix requires grad')
-    return matrix.detach().to(dtype=torch.complex64, device='cpu').resolve_conj().resolve_neg().contiguous()
+    return matrix.detach().to(dtype=dtype, device='cpu').resolve_conj().resolve_neg().contiguous()
 
 
 def _classify_fixed_matrix(
@@ -251,14 +252,20 @@ def compile_pauli_observables(
     return tuple(paulis), tuple(bits)
 
 
-def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
+def compile_circuit(circuit: QubitCircuit, *, dtype: torch.dtype | None = None) -> CompiledCircuitPlan:
     """Snapshot a pure-state circuit and bind its trainable parameters by tensor identity."""
     if circuit.den_mat or circuit.mps:
         raise ValueError('CircuitExecutor supports pure statevectors only (den_mat=False, mps=False)')
-    encoding = EncodingPlan(circuit)
+    init = circuit.init_state
+    lazy_zero = isinstance(init, ZeroState) and init._is_lazy_zero
+    if dtype is None:
+        dtype = init._buffers.spec.dtype if lazy_zero else init.state.dtype
+    if dtype not in (torch.complex64, torch.complex128):
+        raise ValueError('dtype must be torch.complex64 or torch.complex128')
+    encoding = EncodingPlan(circuit, dtype)
     initial_state = None
-    if not (isinstance(circuit.init_state, ZeroState) and circuit.init_state._is_lazy_zero):
-        initial = circuit.init_state.state.reshape(-1)
+    if not lazy_zero:
+        initial = init.state.reshape(-1)
         if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
             raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
         if initial.requires_grad:
@@ -267,7 +274,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
             if not torch.isfinite(initial).all() or initial.norm() == 0:
                 raise ValueError('CircuitExecutor initial state must be finite and nonzero')
             initial_state = initial.detach().to(
-                dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
+                dtype=dtype, device='cpu', copy=True, memory_format=torch.contiguous_format
             )
 
     opcodes: list[int] = []
@@ -389,11 +396,11 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
         dim = 1 << len(wires)
         dynamic = encoding.add_matrix(gate)
         if dynamic:
-            matrix = torch.eye(dim, dtype=torch.complex64)
+            matrix = torch.eye(dim, dtype=dtype)
         elif any(tensor.requires_grad for tensor in chain(gate.parameters(), gate.buffers())):
             raise _error(index, gate, 'trainable inputs are unsupported for generic matrix gates')
         else:
-            matrix = _static_matrix(gate, index)
+            matrix = _static_matrix(gate, index, dtype)
         if matrix.shape != (dim, dim):
             raise _error(index, gate, f'expected a {dim}x{dim} matrix, got {tuple(matrix.shape)}')
         permutation, diagonal = (), ()
@@ -421,6 +428,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     )
     return CompiledCircuitPlan(
         nqubit=circuit.nqubit,
+        dtype=dtype,
         initial_state=initial_state,
         opcodes=np.asarray(opcodes, dtype=np.int32),
         targets=tuple(targets),

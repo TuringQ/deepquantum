@@ -69,23 +69,27 @@ def resolve_sdk(backend: str) -> tuple[Path, Path]:
     return header.resolve().parent, library.resolve()
 
 
-def load_gpu_executor(backend: str = 'auto') -> ModuleType:
-    """Build the native executor on first use and cache it by backend and resolved SDK paths."""
+def load_gpu_executor(backend: str = 'auto', *, double_precision: bool = False) -> ModuleType:
+    """Build the native executor on first use and cache it by backend, precision and SDK paths."""
     backend = resolve_backend(backend)
-    return _load_gpu_executor(backend, *resolve_sdk(backend))
+    return _load_gpu_executor(backend, *resolve_sdk(backend), double_precision)
 
 
 @cache
-def _load_gpu_executor(backend: str, include: Path, library: Path) -> ModuleType:
+def _load_gpu_executor(backend: str, include: Path, library: Path, double_precision: bool) -> ModuleType:
     try:
         from torch.utils.cpp_extension import load
     except ImportError as exc:
         raise RuntimeError(f'Install the DeepQuantum build extra: pip install "deepquantum[{backend}]"') from exc
     source = Path(__file__).parent
     cflags = ['-O3', '-std=c++17'] if backend == 'ixquantum' else ['-O3']
+    name = f'deepquantum_gpu_executor_{backend}'
+    if double_precision:
+        name += '_fp64'
+        cflags.append('-DDQ_USE_FP64')
     try:
         return load(
-            name=f'deepquantum_gpu_executor_{backend}',
+            name=name,
             sources=[str(source / '_gpu_executor.cpp'), str(source / 'adjoint_kernels.cu')],
             extra_include_paths=[str(include)],
             extra_cflags=cflags,
