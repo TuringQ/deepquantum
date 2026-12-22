@@ -58,13 +58,18 @@ def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
     """Set the working-memory budget for automatic photonic readout chunks on a device.
 
     Ryser permanents size their subsets and Gaussian ``get_prob`` queries size their input
-    batches from the estimated bytes in an intermediate tensor. Other tensors, enclosing
-    ``vmap`` calls and autograd can use additional memory. An explicit ``set_perm_chunksize``
+    batches from the estimated bytes in an intermediate tensor. An explicit ``set_perm_chunksize``
     takes precedence for permanents of that device and dtype.
+
+    Bargmann Fock recurrences split batches and superposition terms. Their working-set limit
+    is 256 MiB or the requested budget, whichever is smaller. A single recurrence that
+    exceeds this limit raises ``MemoryError``. The returned tensors, CPU cache, enclosing
+    ``vmap`` calls and autograd can use additional memory.
 
     Args:
         device: Target device. An unindexed accelerator sets the default for that device type.
-        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited or 8 MiB default.
+        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited budget or the default
+            (256 MiB for Bargmann recurrences and 8 MiB otherwise).
     """
     device = torch.device(device)
     if device.type == 'cpu':
@@ -77,12 +82,17 @@ def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
     _chunk_budgets[device] = index(nbytes)
 
 
-def _chunk_capacity(device: torch.device, bytes_per_item: int) -> int:
-    """Return the number of work items that fit the device budget, with a minimum of one."""
+def _chunk_budget(device: torch.device, default: int) -> int:
+    """Resolve a device-specific budget before falling back to the device type and algorithm default."""
     budget = _chunk_budgets.get(device)
     if budget is None and device.index is not None:
         budget = _chunk_budgets.get(torch.device(device.type))
-    return max(1, (budget or _DEFAULT_CHUNK_BYTES) // bytes_per_item)
+    return budget or default
+
+
+def _chunk_capacity(device: torch.device, bytes_per_item: int) -> int:
+    """Return the number of work items that fit the device budget, with a minimum of one."""
+    return max(1, _chunk_budget(device, _DEFAULT_CHUNK_BYTES) // bytes_per_item)
 
 
 @cache

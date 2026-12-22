@@ -31,9 +31,13 @@ from .moments import (
     wick_moments,
 )
 from .qmath import fock_combinations, quadrature_to_ladder
+from .utils import _chunk_budget
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2
+# Bound the CPU index and weight tensors retained across calls independently of the active recurrence.
+_max_cache_bytes = 64 * 1024**2
+_cached_plans = 4
 
 
 class BargmannPolyExp:
@@ -275,8 +279,23 @@ class BargmannPolyExp:
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         aux_shape = self.aux_shape
         bounds = cutoffs + aux_shape
+        if not bounds:
+            return self.coeff_c.sum(1)
+        capacity = _recurrence_capacity(bounds, self.mat_a)
+        if batch * nlin > capacity:
+            # Contract auxiliary derivatives and sum terms before joining the output rows.
+            # A superposition wider than one chunk is evaluated a row at a time.
+            rows = max(1, capacity // nlin)
+            blocks = []
+            for i in range(0, batch, rows):
+                block = None
+                for j in range(0, nlin, capacity):
+                    idx = (slice(i, i + rows), slice(j, j + capacity))
+                    part = self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx]).to_fock(cutoffs)
+                    block = part if block is None else block + part
+                blocks.append(block)
+            return torch.cat(blocks)
         ones = self.mat_a.new_ones(batch * nlin)
-        # Explicit sizes: with no variables left (nvar == 0) a reshape with -1 would be ambiguous.
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
         g = _fock_coefficients(mat_a, vec_b, ones, bounds)
@@ -596,7 +615,12 @@ def _project_pnr(
     perm = remaining + list(range(source.nfree, source.nvar)) + measured
     idx = torch.tensor(perm, device=source.device)
     bounds = tuple(h + 1 for h in photons)
-    _check_work(source.aux_shape + bounds, source.batch_size * source.nlin, source.coeff_c.element_size())
+    orders = source.aux_shape + tuple(size for size in bounds if size > 1)
+    if orders:
+        _recurrence_capacity(orders, source.mat_a)
+    # The conditional kernel itself must fit even when its later evaluation can be split.
+    if math.prod(bounds) * source.coeff_c.numel() * source.coeff_c.element_size() > _max_work_bytes:
+        raise MemoryError('PNR conditioning exceeds the Bargmann working-set limit')
     selector = source.coeff_c.new_zeros(bounds)
     selector[photons] = 1
     coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
@@ -970,13 +994,11 @@ def conditional_fock(
     bounds = tuple(selected[i] + 1 if i in selected else cutoff for i in range(nmode))
     indices = tuple(selected.get(i, slice(None)) for i in range(nmode))
     if not den_mat:
-        values = _fock_coefficients(mat_a, vec_b, coeff_c, bounds)
-        state = values[(slice(None), *indices)]
+        state = _fock_coefficients(mat_a, vec_b, coeff_c, bounds, indices)
     elif nmode - len(wires) == 1:
         state = _single_mode_density(mat_a, vec_b, coeff_c, wires, herald, cutoff)
     else:
-        values = _fock_coefficients(mat_a, vec_b, coeff_c, bounds * 2)
-        state = values[(slice(None), *indices, *indices)]
+        state = _fock_coefficients(mat_a, vec_b, coeff_c, bounds * 2, indices * 2)
     if not wires:
         probability = torch.ones_like(coeff_c)
     else:
@@ -985,10 +1007,9 @@ def conditional_fock(
         mat_a_marginal, vec_b_marginal, coeff_c_marginal = gaussian_to_bargmann(
             cov[:, marginal][:, :, marginal], mean[:, marginal]
         )
-        coefficients = _fock_coefficients(
-            mat_a_marginal, vec_b_marginal, coeff_c_marginal, tuple(h + 1 for h in herald) * 2
-        )
-        probability = coefficients[(slice(None), *herald, *herald)].real
+        probability = _fock_coefficients(
+            mat_a_marginal, vec_b_marginal, coeff_c_marginal, tuple(h + 1 for h in herald) * 2, herald * 2
+        ).real
     return state, probability
 
 
@@ -1037,8 +1058,17 @@ def _single_mode_density(
     degree = sum(photons)
     bounds = tuple(h + 1 for h in photons)
     batch = mat_a.shape[0]
-    _check_work(bounds, batch, mat_a.element_size(), (degree + 1) ** 2)
-    _check_work((cutoff, cutoff), batch, mat_a.element_size())
+    capacity = min(
+        _recurrence_capacity(bounds, mat_a, (degree + 1) ** 2),
+        _recurrence_capacity((cutoff, cutoff), mat_a),
+    )
+    if batch > capacity:
+        return torch.cat(
+            [
+                _single_mode_density(a, b, c, wires, herald, cutoff)
+                for a, b, c in zip(mat_a.split(capacity), vec_b.split(capacity), coeff_c.split(capacity), strict=True)
+            ]
+        )
     mat_a_measured = mat_a[:, measured][:, :, measured]
     mat_a_cross = mat_a[:, measured][:, :, output]
     vec_b_measured = vec_b[:, measured]
@@ -1164,7 +1194,11 @@ def gaussian_contract(
 
 
 def _fock_coefficients(
-    mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, bounds: tuple[int, ...]
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    coeff_c: torch.Tensor,
+    bounds: tuple[int, ...],
+    indices: tuple[int | slice, ...] = (),
 ) -> torch.Tensor:
     r"""Evaluate normalized Taylor coefficients on a rectangular index set.
 
@@ -1200,34 +1234,52 @@ def _fock_coefficients(
     batch = mat_a.shape[0]
     if not bounds:
         return coeff_c.to(mat_a.dtype)
-    _check_work(bounds, batch, mat_a.element_size())
+    capacity = _recurrence_capacity(bounds, mat_a)
+    if batch > capacity:
+        blocks = []
+        for i in range(0, batch, capacity):
+            rows = slice(i, i + capacity)
+            part = _fock_coefficients(mat_a[rows], vec_b[rows], coeff_c[rows], bounds, indices)
+            # A heralded slice would otherwise retain the full grid from every block.
+            blocks.append(part.clone() if indices else part)
+        return torch.cat(blocks)
     values = torch.cat((coeff_c.to(mat_a.dtype)[:, None], mat_a.new_zeros(batch, math.prod(bounds) - 1)), dim=-1)
     for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, mat_a):
         terms = (mat_a[:, mode, :] * weights * values[:, lower]).sum(-1)
         terms = terms + vec_b[:, mode] * inverse_sqrt * values[:, previous]
         values = values.index_copy(1, ids, terms)
-    return values.reshape(batch, *bounds)
+    values = values.reshape(batch, *bounds)
+    return values[(slice(None), *indices)] if indices else values
 
 
-def _check_work(bounds: tuple[int, ...], batch: int, element_size: int, polynomial_size: int = 1) -> None:
+def _recurrence_capacity(bounds: tuple[int, ...], mat_a: torch.Tensor, polynomial_size: int = 1) -> int:
+    """Estimate how many independent kernels fit alongside one shared recurrence plan."""
     size = math.prod(bounds)
-    # Autograd and framework overhead may exceed this working-set estimate.
-    estimate = size * (80 * max(len(bounds), 1) + 4 * batch * element_size * polynomial_size)
-    if estimate > _max_work_bytes:
-        raise MemoryError('Bargmann recurrence exceeds the working-set limit; reduce cutoff or herald photon numbers')
+    # Allow for the CPU grid, layer indices and weights, including temporary arrays during construction.
+    shared = size * 80 * max(len(bounds), 1)
+    per_kernel = 4 * size * mat_a.element_size() * polynomial_size
+    budget = min(_max_work_bytes, _chunk_budget(mat_a.device, _max_work_bytes))
+    if shared + per_kernel > budget:
+        raise MemoryError(
+            f'A single Bargmann recurrence needs an estimated {shared + per_kernel} bytes, '
+            f'exceeding the working-set limit of {budget} bytes. Reduce the cutoff or herald photon numbers.'
+        )
+    return (budget - shared) // per_kernel
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=_cached_plans)
+@torch.inference_mode(False)
 def _recurrence_plan(bounds: tuple[int, ...]) -> tuple[tuple[torch.Tensor, ...], ...]:
-    """Cache only discrete CPU indices and constant weights, never an autograd graph.
+    """Cache constants that can also be saved for backward after an inference-only readout."""
+    return tuple(_recurrence_layers(bounds))
 
-    See https://arxiv.org/pdf/2504.10455v3 Section A.3.1, Eq.(57).
-    """
+
+def _recurrence_layers(bounds: tuple[int, ...]) -> Iterator[tuple[torch.Tensor, ...]]:
+    """Generate the CPU indices and constant weights for Eq.(57) of https://arxiv.org/pdf/2504.10455v3."""
     ranges = [torch.arange(bound, device='cpu') for bound in bounds]
     states = torch.cartesian_prod(*ranges).reshape(-1, len(bounds))
     strides = torch.tensor([math.prod(bounds[i + 1 :]) for i in range(len(bounds))], device='cpu')
     totals = states.sum(-1)
-    layers = []
     for degree in range(1, int(totals.max()) + 1):
         ids = torch.where(totals == degree)[0]
         selected = states[ids]
@@ -1243,13 +1295,15 @@ def _recurrence_plan(bounds: tuple[int, ...]) -> tuple[tuple[torch.Tensor, ...],
         number = selected[row, mode].double()
         # weights_j = sqrt((t_j - delta_ij) / t_i). Negative-index terms have zero weight.
         weights = (previous / number[:, None]).sqrt() * valid
-        layers.append((ids, mode, previous_ids, lower, weights, number.rsqrt()))
-    return tuple(layers)
+        yield ids, mode, previous_ids, lower, weights, number.rsqrt()
 
 
 def _device_layers(bounds: tuple[int, ...], mat_a: torch.Tensor) -> Iterator[tuple[torch.Tensor, ...]]:
-    """Place the cached recurrence indices and weights on the coefficient device."""
-    for layer in _recurrence_plan(bounds):
+    """Stream large plans without evicting the smaller reusable CPU plans."""
+    # Each nonzero target has three indices, an inverse square root and two vectors, all 64-bit.
+    plan_bytes = (math.prod(bounds) - 1) * (4 + 2 * len(bounds)) * 8
+    layers = _recurrence_plan(bounds) if plan_bytes <= _max_cache_bytes // _cached_plans else _recurrence_layers(bounds)
+    for layer in layers:
         yield tuple(
             t.to(device=mat_a.device, dtype=mat_a.real.dtype if t.is_floating_point() else t.dtype) for t in layer
         )

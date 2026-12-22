@@ -535,6 +535,39 @@ def test_memory_guard():
         post_select_tensor(cir, 0, 10000, cutoff=10000, normalize=False)
 
 
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_bargmann_pnr_budget_splits_samples_before_readout(monkeypatch, den_mat):
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
+    cir.s2([0, 1], 0.0, 0.0, encode=True)
+    data = torch.linspace(0.15, 0.45, 16, dtype=torch.double).reshape(8, 2).requires_grad_()
+    cir.double()(data)
+    # The two sides of the heralded norm need a 3 x 3 grid, shared by the input rows.
+    monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 3000)
+    state, prob = cir.post_select(0, 2)
+    q = data[:, 0].tanh().square()
+    expected = (1 - q) * q.square()
+    torch.testing.assert_close(prob, expected)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
+    torch.testing.assert_close(torch.autograd.grad(prob.sum(), data), torch.autograd.grad(expected.sum(), data))
+    monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 1600)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence.*working-set limit'):
+        cir.post_select(0, 2)
+
+
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_conditional_fock_budget_preserves_gradients(monkeypatch, den_mat):
+    cov, _ = moments_coherent([0.0, 0.0])
+    mean = torch.linspace(0.1, 0.9, 20, dtype=cov.dtype).reshape(5, 4, 1).requires_grad_()
+    expected = conditional_fock(cov, mean, (0,), (1,), 4, den_mat=den_mat)
+    monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 3600 if den_mat else 2000)
+    actual = conditional_fock(cov, mean, (0,), (1,), 4, den_mat=den_mat)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual[0].real.sum() + actual[1].sum(), mean),
+        torch.autograd.grad(expected[0].real.sum() + expected[1].sum(), mean),
+    )
+
+
 @pytest.mark.parametrize('device', ['cpu', 'cuda', 'mps'])
 @pytest.mark.parametrize('backend', ['fock', 'gaussian'])
 @pytest.mark.parametrize('den_mat', [False, True])

@@ -25,6 +25,7 @@ from .bargmann import (
     _project_pnr,
     _project_spatial_pnr,
     _project_threshold,
+    _recurrence_capacity,
     fock_to_bargmann,
     gaussian_to_bargmann,
     vacuum_bargmann,
@@ -643,6 +644,9 @@ class BargmannState(nn.Module):
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
         if not self.den_mat:
+            if polyexp.naux:
+                # A heralded ket needs derivatives on both sides. Check before allocating their outer product.
+                _recurrence_capacity(polyexp.aux_shape * 2, polyexp.mat_a)
             polyexp = polyexp.tensor_product(polyexp.conj())
         value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
         if not bool(torch.isfinite(value).all()):
@@ -909,6 +913,8 @@ class BargmannState(nn.Module):
         """Get the Fock state tensor.
 
         Axes follow local mode order. ``cutoff=C`` keeps photon numbers ``0, ..., C - 1``.
+        The recurrence can split batches and superpositions according to :func:`deepquantum.photonic.set_chunk_budget`.
+        A single term must fit the working-set limit, including its auxiliary derivatives.
 
         Args:
             cutoff: The Fock space truncation for readout. Default: ``None`` (which means ``self.cutoff``)

@@ -8,6 +8,7 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
+from deepquantum.photonic import bargmann
 from deepquantum.photonic.bargmann import BargmannPolyExp, _fock_coefficients, gaussian_contract, gaussian_to_bargmann
 from deepquantum.photonic.state import BargmannState
 
@@ -100,6 +101,47 @@ def test_bargmann_padding_across_batch(device):
     ket[0, 2, 0], ket[1, 0, 1], ket[1, 0, 2] = 1, 1j, 1e-18
     state = BargmannState(ket, nmode=2)
     torch.testing.assert_close(state.to_fock(4), ket, atol=0, rtol=1e-6)
+
+
+@pytest.mark.parametrize('budget', [3600, 7000])
+def test_bargmann_chunked_superposition_and_derivatives(monkeypatch, budget):
+    monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
+    # Each term represents a degree-two polynomial times exp(alpha*z).
+    # The smaller budget splits a single superposition, the larger one fits two complete rows.
+    alpha = torch.linspace(-0.5, 0.7, 15, dtype=dtype).reshape(5, 3).requires_grad_()
+    a = torch.tensor([[0, 1], [1, 0]], dtype=cdtype).expand(5, 3, 2, 2)
+    b = torch.stack([alpha, torch.zeros_like(alpha)], -1).to(cdtype)
+    c = torch.tensor([0.5j, 1.0, -0.2], dtype=cdtype).expand(5, 3, 3).requires_grad_()
+    state = BargmannState(BargmannPolyExp(a, b, c))
+    expected = state.to_fock(4)
+    dqp.set_chunk_budget('cpu', budget)
+    actual = state.to_fock(4)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.abs().square().sum(), (alpha, c)),
+        torch.autograd.grad(expected.abs().square().sum(), (alpha, c)),
+    )
+    dqp.set_chunk_budget('cpu', 2000)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence.*2000 bytes'):
+        state.to_fock(4)
+
+
+def test_bargmann_recurrence_cache_after_inference(monkeypatch):
+    # A six-level expansion has five nonzero targets with six 64-bit entries each.
+    monkeypatch.setattr(bargmann, '_max_cache_bytes', 240 * bargmann._cached_plans)
+    bargmann._recurrence_plan.cache_clear()
+    with torch.inference_mode():
+        BargmannState().to_fock(6)
+        BargmannState().to_fock(7)
+    assert bargmann._recurrence_plan.cache_info().currsize == 1
+    x = torch.tensor(0.3, dtype=dtype, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.d(0, x, 0.0)
+    state = cir()
+    for cutoff in (6, 7):
+        vacuum = state.to_fock(cutoff)[0, 0].real
+        torch.testing.assert_close(torch.autograd.grad(vacuum, x, retain_graph=True)[0], -x * (-x.square() / 2).exp())
+    assert bargmann._recurrence_plan.cache_info().hits == 1
 
 
 def test_zero_amplitude_is_differentiable():
