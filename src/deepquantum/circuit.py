@@ -73,7 +73,7 @@ from .qmath import (
 )
 from .qpd import SingleGateQPD
 from .state import DistributedQubitState, MatrixProductState, QubitState
-from .utils import _matmul, dtype_map
+from .utils import _copy_circuit, _matmul, dtype_map
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -105,6 +105,9 @@ class QubitCircuit(Operation):
     Note:
         Set ``torch.set_default_dtype(torch.float64)`` before constructing the circuit and its gates
         to use double precision for Python inputs. An explicit tensor retains its own precision.
+
+        ``copy.deepcopy(cir)`` preserves the latest output as an independent snapshot.
+        Run the copy again to differentiate its output with respect to new data or its own parameters.
     """
 
     def __init__(
@@ -155,6 +158,11 @@ class QubitCircuit(Operation):
                 self.chi = self.init_state.chi
             else:
                 self.init_state = QubitState(nqubit=self.nqubit, state=init_state, den_mat=self.den_mat)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'QubitCircuit':
+        """Copy the circuit, including MPS sites and tensor-valued Hamiltonian coefficients."""
+        terms = [gate.ham_lst for gate in self.operators if isinstance(gate, HamiltonianGate)]
+        return _copy_circuit(self, memo, self.state, terms)
 
     def __add__(self, rhs: 'QubitCircuit') -> 'QubitCircuit':
         """Addition of the ``QubitCircuit``.

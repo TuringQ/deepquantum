@@ -1,7 +1,50 @@
+from copy import deepcopy
+
 import pytest
 import torch
 
 import deepquantum as dq
+
+
+def test_qubit_deepcopy_encoded_batch():
+    cir = dq.QubitCircuit(1)
+    cir.ry(0, 0.0, encode=True)
+    cir.observable(0)
+    x = torch.tensor([[0.2], [0.4]], requires_grad=True)
+    cir(data=x)
+    original = cir.expectation()
+    other = deepcopy(cir)
+    snapshot = other.expectation()
+    torch.testing.assert_close(snapshot, original)
+    assert not snapshot.requires_grad
+    angle = other.encoders[0].theta
+    assert angle.is_leaf and angle.requires_grad
+
+    z = torch.tensor([[0.6], [0.8]], requires_grad=True)
+    other(data=z)
+    for value, data, unrelated in [(original, x, z), (other.expectation(), z, x)]:
+        torch.testing.assert_close(value.reshape_as(data), data.cos())
+        grad, unused = torch.autograd.grad(value.sum(), (data, unrelated), allow_unused=True)
+        torch.testing.assert_close(grad, -data.sin())
+        assert unused is None
+
+
+def test_qubit_deepcopy_trainable_mps():
+    cir = dq.QubitCircuit(1, mps=True)
+    cir.add(dq.Ry(0.35, requires_grad=True))
+    cir.observable(0)
+    cir()
+    other = deepcopy(cir)
+    assert not other.state[0].requires_grad
+    with torch.no_grad():
+        other.operators[0].theta.fill_(0.6)
+    torch.testing.assert_close(cir.operators[0].theta, torch.tensor(0.35))
+    other()
+    for circuit in (cir, other):
+        theta = circuit.operators[0].theta
+        z = circuit.expectation().sum()
+        torch.testing.assert_close(z, theta.cos())
+        torch.testing.assert_close(torch.autograd.grad(z, theta)[0], -theta.sin())
 
 
 def test_qubit_default_double_precision(request):
@@ -201,6 +244,18 @@ def test_qubit_expectation_and_differentiation_dist():
 
     assert torch.allclose(exp1, exp2)
     assert torch.allclose(data1.grad, data2.grad)
+
+
+def test_deepcopy_distributed_fock_amplitudes():
+    t = torch.tensor(0.35, requires_grad=True)
+    cir = dq.DistributedQumodeCircuit(1, [(t.cos(), [0]), (t.sin(), [1])], cutoff=2)
+    cir()
+    other = deepcopy(cir)
+    # Each run resets the distributed amplitudes from the stored input list.
+    with torch.no_grad():
+        other.init_state.state[0][0].zero_()
+    assert other().amps[0] == 0
+    torch.testing.assert_close(cir().amps[0].real, t.cos())
 
 
 def test_qumode_dist():

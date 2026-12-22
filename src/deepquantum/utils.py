@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
@@ -11,6 +12,7 @@ from torch.utils._pytree import tree_iter
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
+_Circuit = TypeVar('_Circuit', bound=torch.nn.Module)
 
 dtype_map = {torch.float: torch.cfloat, torch.double: torch.cdouble}
 
@@ -111,6 +113,28 @@ def _snapshot_tensor(tensor: torch.Tensor, memo: dict[int, Any], *, keep_grad: b
     """Let deepcopy reuse one independent leaf for every alias of a non-leaf tensor."""
     if not tensor.is_leaf and id(tensor) not in memo:
         memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad and tensor.requires_grad)
+
+
+def _copy_circuit(circuit: _Circuit, memo: dict[int, Any], *nested: Any) -> _Circuit:
+    """Copy circuit bindings and saved values without carrying over the original autograd graph."""
+    other = type(circuit).__new__(type(circuit))
+    memo[id(circuit)] = other
+    # Encoded controls can be views of input data. Keep them differentiable as independent leaves.
+    for buffer in circuit.buffers():
+        _snapshot_tensor(buffer, memo, keep_grad=True)
+    for module in circuit.modules():
+        for value in vars(module).values():
+            if isinstance(value, torch.Tensor):
+                _snapshot_tensor(value, memo)
+    # Only traverse known containers. User metadata may contain circular references.
+    for value in tree_iter(nested):
+        if isinstance(value, torch.Tensor):
+            _snapshot_tensor(value, memo)
+        elif isinstance(value, torch.nn.Module):
+            for buffer in value.buffers():
+                _snapshot_tensor(buffer, memo)
+    other.__setstate__(deepcopy(circuit.__getstate__(), memo))
+    return other
 
 
 def _wire_indices(indices: int | list[int], nwire: int) -> list[int]:

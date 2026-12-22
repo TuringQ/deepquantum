@@ -17,13 +17,12 @@ import torch
 from svgwrite import Drawing
 from torch import nn, vmap
 from torch.distributions.multivariate_normal import MultivariateNormal
-from torch.utils._pytree import tree_leaves
 
 import deepquantum.photonic as dqp
 
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
-from ..utils import _default_complex_dtype, _promote_pair, _snapshot_tensor
+from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -374,31 +373,17 @@ class QumodeCircuit(Operation):
 
     def __deepcopy__(self, memo: dict[int, Any]) -> 'QumodeCircuit':
         """Copy circuit bindings and saved values without carrying over the original autograd graph."""
-        other = type(self).__new__(type(self))
-        memo[id(self)] = other
-        state = self.__getstate__()
-
-        # Encoded controls can be views of input data. Preserve differentiable buffers as independent leaves.
-        for buffer in self.buffers():
-            _snapshot_tensor(buffer, memo, keep_grad=True)
         for module in self.modules():
             # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
             if fields := getattr(module, '_loss_fields', None):
                 memo.setdefault(id(fields), [])
-            # Measurements and TDM circuits save samples outside their registered buffers.
-            for value in vars(module).values():
-                if isinstance(value, torch.Tensor):
-                    _snapshot_tensor(value, memo)
-        # Only unpack the nested execution results. Other attributes may contain circular references.
-        outputs = state.get('state'), state.get('_state_raw'), state.get('state_measured')
-        for value in tree_leaves(outputs):
-            if isinstance(value, torch.Tensor):
-                _snapshot_tensor(value, memo)
-            elif isinstance(value, BargmannState):
-                for buffer in value.buffers():
-                    _snapshot_tensor(buffer, memo)
-        other.__setstate__(deepcopy(state, memo))
-        return other
+            if isinstance(module, DistributedFockState):
+                # Reset reads the original amplitude list in addition to the registered buffers.
+                for amplitude, _ in module.state:
+                    if isinstance(amplitude, torch.Tensor):
+                        _snapshot_tensor(amplitude, memo, keep_grad=True)
+        outputs = tuple(vars(self).get(name) for name in ('state', '_state_raw', 'state_measured'))
+        return _copy_circuit(self, memo, outputs)
 
     def __add__(self, rhs: 'QumodeCircuit') -> 'QumodeCircuit':
         """Addition of the ``QumodeCircuit``.
