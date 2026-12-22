@@ -63,7 +63,7 @@ def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
 
     Bargmann Fock and total-count recurrences split batches and superposition terms.
     Each chunk targets 8 MiB by default and can always contain at least one term, subject
-    to the separate :func:`deepquantum.photonic.set_bargmann_work_limit` safety check.
+    to the separate :func:`deepquantum.photonic.set_bargmann_memory_limit` safety check.
 
     Args:
         device: Target device. An unindexed accelerator sets the default for that device type.

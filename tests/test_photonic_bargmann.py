@@ -105,7 +105,7 @@ def test_bargmann_padding_across_batch(device):
 
 @pytest.mark.parametrize('budget', [3600, 7000])
 def test_bargmann_chunked_superposition_and_derivatives(monkeypatch, budget):
-    monkeypatch.setattr(bargmann, '_work_limits', {})
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
     # Each term represents a degree-two polynomial times exp(alpha*z).
     # The smaller budget splits a single superposition, the larger one fits two complete rows.
     alpha = torch.linspace(-0.5, 0.7, 15, dtype=dtype).reshape(5, 3).requires_grad_()
@@ -114,66 +114,66 @@ def test_bargmann_chunked_superposition_and_derivatives(monkeypatch, budget):
     c = torch.tensor([0.5j, 1.0, -0.2], dtype=cdtype).expand(5, 3, 3).requires_grad_()
     state = BargmannState(BargmannPolyExp(a, b, c))
     expected = state.to_fock(4)
-    dqp.set_bargmann_work_limit('cpu', budget)
+    dqp.set_bargmann_memory_limit('cpu', budget)
     actual = state.to_fock(4)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(
         torch.autograd.grad(actual.abs().square().sum(), (alpha, c)),
         torch.autograd.grad(expected.abs().square().sum(), (alpha, c)),
     )
-    dqp.set_bargmann_work_limit('cpu', 2000)
+    dqp.set_bargmann_memory_limit('cpu', 2000)
     with pytest.raises(MemoryError, match='single Bargmann recurrence.*2000 bytes'):
         state.to_fock(4)
 
 
-def test_bargmann_work_limit_is_independent_of_chunk_target(monkeypatch):
+def test_bargmann_memory_limit_is_independent_of_chunk_target(monkeypatch):
     monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
-    monkeypatch.setattr(bargmann, '_work_limits', {})
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
     state = BargmannState().to(torch.double)
     expected = state.to_fock(4)
     # Four entries require 320 bytes of shared storage and 256 bytes per complex128 term.
     dqp.set_chunk_budget('cpu', 1)
     torch.testing.assert_close(state.to_fock(4), expected)
-    dqp.set_bargmann_work_limit('cpu:0', 575)
+    dqp.set_bargmann_memory_limit('cpu:0', 575)
     dqp.set_chunk_budget('cpu', 1024**3)
-    with pytest.raises(MemoryError, match='576 bytes.*575 bytes.*set_bargmann_work_limit'):
+    with pytest.raises(MemoryError, match='576 bytes.*575 bytes.*set_bargmann_memory_limit'):
         state.to_fock(4)
-    dqp.set_bargmann_work_limit('cpu', 576)
+    dqp.set_bargmann_memory_limit('cpu', 576)
     torch.testing.assert_close(state.to_fock(4), expected)
-    dqp.set_bargmann_work_limit('cpu', None)
-    assert bargmann._work_limit(torch.device('cpu')) == 256 * 1024**2
+    dqp.set_bargmann_memory_limit('cpu', None)
+    assert bargmann._memory_limit(torch.device('cpu')) == 256 * 1024**2
     assert dqp.utils._chunk_capacity(torch.device('cpu'), 1024**2) == 1024
 
 
-def test_bargmann_work_limit_device_inheritance(monkeypatch):
-    monkeypatch.setattr(bargmann, '_work_limits', {})
+def test_bargmann_memory_limit_device_inheritance(monkeypatch):
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
     first, second = torch.device('cuda:0'), torch.device('cuda:1')
-    dqp.set_bargmann_work_limit('cuda', 512 * 1024**2)
-    dqp.set_bargmann_work_limit(first, 1024**3)
-    assert bargmann._work_limit(first) == 1024**3
-    assert bargmann._work_limit(second) == 512 * 1024**2
-    dqp.set_bargmann_work_limit(first, None)
-    assert bargmann._work_limit(first) == 512 * 1024**2
+    dqp.set_bargmann_memory_limit('cuda', 512 * 1024**2)
+    dqp.set_bargmann_memory_limit(first, 1024**3)
+    assert bargmann._memory_limit(first) == 1024**3
+    assert bargmann._memory_limit(second) == 512 * 1024**2
+    dqp.set_bargmann_memory_limit(first, None)
+    assert bargmann._memory_limit(first) == 512 * 1024**2
     for invalid in (0, -1, True):
         with pytest.raises(ValueError, match='positive'):
-            dqp.set_bargmann_work_limit(first, invalid)
+            dqp.set_bargmann_memory_limit(first, invalid)
     with pytest.raises(TypeError):
-        dqp.set_bargmann_work_limit(first, 1.5)
+        dqp.set_bargmann_memory_limit(first, 1.5)
 
 
 def test_bargmann_binary_density_grid_budget(monkeypatch):
     # The middle layer of eight binary axes gathers eight entries for each of 70 targets.
-    monkeypatch.setattr(bargmann, '_work_limits', {})
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
     cir = dq.QumodeCircuit(4, 'vac', backend='bargmann', den_mat=True)
     cir.d(0, 0.0, 0.0, encode=True)
     cir.double()
     data = torch.linspace(0.1, 0.6, 20, dtype=dtype).reshape(10, 2)
     state = cir(data)
-    dqp.set_bargmann_work_limit('cpu', 256 * 1024)
+    dqp.set_bargmann_memory_limit('cpu', 256 * 1024)
     rho = state.to_fock(2).reshape(10, 16, 16)
     number = data[:, 0].square()
     torch.testing.assert_close(rho.diagonal(dim1=-2, dim2=-1).sum(-1).real, (1 + number) * (-number).exp())
-    dqp.set_bargmann_work_limit('cpu', 185 * 1024)
+    dqp.set_bargmann_memory_limit('cpu', 185 * 1024)
     with pytest.raises(MemoryError, match='single Bargmann recurrence'):
         state.to_fock(2)
 

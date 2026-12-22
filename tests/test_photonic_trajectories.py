@@ -268,8 +268,8 @@ def test_spatial_pnr_vacuum_after_nonzero_count_and_joint_budget(monkeypatch):
     torch.testing.assert_close(probability, expected)
     torch.testing.assert_close(torch.autograd.grad(probability, r), torch.autograd.grad(expected, r))
     # The two one-port series fit separately. The joint triangular system does not.
-    monkeypatch.setattr(bargmann, '_work_limits', {})
-    dqp.set_bargmann_work_limit('cpu', 64 * 1024)
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
+    dqp.set_bargmann_memory_limit('cpu', 64 * 1024)
     cir.post_select(1, 9)
     with pytest.raises(MemoryError, match='single Bargmann recurrence.*65536 bytes'):
         cir.post_select([1, 2], [9, 9])

@@ -930,7 +930,7 @@ class BargmannState(nn.Module):
         Axes follow local mode order. ``cutoff=C`` keeps photon numbers ``0, ..., C - 1``.
         The recurrence can split batches and superpositions according to :func:`deepquantum.photonic.set_chunk_budget`.
         Shared indices and a single term, including its auxiliary derivatives, must fit the
-        limit set by :func:`deepquantum.photonic.set_bargmann_work_limit`.
+        limit set by :func:`deepquantum.photonic.set_bargmann_memory_limit`.
 
         Args:
             cutoff: The Fock space truncation for readout. Default: ``None`` (which means ``self.cutoff``)
