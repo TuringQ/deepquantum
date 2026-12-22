@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 from collections.abc import Iterator
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ from ..gate import (
 )
 from ..layer import Observable
 from ..operation import Gate
+from ..state import QubitState
+from ..utils import _default_complex_dtype, apply_complex_fix
 from ._encoding import EncodingPlan
 
 OP_MATRIX = 0
@@ -60,6 +63,57 @@ _OBSERVABLE_GATES = {
     PauliY: ('y', ((0, -1j), (1j, 0))),
     PauliZ: ('z', ((1, 0), (0, -1))),
 }
+
+
+class _ZeroStateBuffers(UserDict):
+    """Materialize the state on the first buffer read."""
+
+    def __init__(self, nqubit: int) -> None:
+        super().__init__()
+        self.nqubit = nqubit
+        self.spec = torch.empty(0, dtype=_default_complex_dtype())
+
+    def __getitem__(self, key: str) -> Any:
+        value = self.data[key]
+        if key == 'state' and value is None and self.spec is not None:
+            # Keep the buffer mutable after inference mode exits.
+            with torch.inference_mode(False):
+                value = self.spec.new_zeros((2**self.nqubit, 1))
+                value[0] = 1
+            self.data[key] = value
+            self.spec = None
+        return value
+
+
+class ZeroState(QubitState):
+    """Represent the all-zero pure state without allocating its dense amplitudes.
+
+    Pass this state as ``init_state`` to ``QubitCircuit`` so ``CircuitExecutor`` can initialize
+    amplitudes directly on the selected devices. Running the circuit in PyTorch,
+    reading ``state``, enumerating buffers or saving a checkpoint allocates the full
+    ``(2**nqubit, 1)`` tensor on the state's current device.
+
+    Args:
+        nqubit: Number of qubits in the circuit.
+    """
+
+    def __init__(self, nqubit: int) -> None:
+        # Skip the dense allocation in QubitState.__init__.
+        torch.nn.Module.__init__(self)
+        self.nqubit = nqubit
+        self.den_mat = False
+        self._buffers = _ZeroStateBuffers(nqubit)
+        self.register_buffer('state', None)
+
+    @property
+    def _is_lazy_zero(self) -> bool:
+        return self._buffers.spec is not None and self._buffers.data['state'] is None
+
+    def _apply(self, fn: Any) -> ZeroState:
+        if self._is_lazy_zero:
+            self._buffers.spec = apply_complex_fix(fn, {'state': self._buffers.spec})['state']
+            return self
+        return super()._apply(fn)
 
 
 @dataclass(frozen=True)
@@ -202,19 +256,19 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     if circuit.den_mat or circuit.mps:
         raise ValueError('CircuitExecutor supports pure statevectors only (den_mat=False, mps=False)')
     encoding = EncodingPlan(circuit)
-    initial = circuit.init_state.state.reshape(-1)
-    if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
-        raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
-    if initial.requires_grad:
-        raise ValueError('CircuitExecutor initial state must be non-differentiable')
-    if initial[0] == 1 and initial[1:].count_nonzero() == 0:
-        initial_state = None
-    else:
-        if not torch.isfinite(initial).all() or initial.norm() == 0:
-            raise ValueError('CircuitExecutor initial state must be finite and nonzero')
-        initial_state = initial.detach().to(
-            dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
-        )
+    initial_state = None
+    if not (isinstance(circuit.init_state, ZeroState) and circuit.init_state._is_lazy_zero):
+        initial = circuit.init_state.state.reshape(-1)
+        if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
+            raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
+        if initial.requires_grad:
+            raise ValueError('CircuitExecutor initial state must be non-differentiable')
+        if initial[0] != 1 or initial[1:].count_nonzero() != 0:
+            if not torch.isfinite(initial).all() or initial.norm() == 0:
+                raise ValueError('CircuitExecutor initial state must be finite and nonzero')
+            initial_state = initial.detach().to(
+                dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
+            )
 
     opcodes: list[int] = []
     targets: list[tuple[int, ...]] = []

@@ -10,6 +10,53 @@ import deepquantum as dq
 from deepquantum.custatevec.compiler import compile_circuit
 
 
+def test_zero_state_compilation_and_edits():
+    circuit = dq.QubitCircuit(4, init_state=dq.custatevec.ZeroState(4)).double()
+    circuit.h(0)
+    circuit.rx(1, encode=True)
+    circuit.ry(2)
+    plan = compile_circuit(circuit)
+    assert plan.initial_state is None
+    assert plan.parameter_sources[0] is next(circuit.parameters())
+    assert plan.encoding.ndata == 1
+    assert circuit.init_state._is_lazy_zero
+    clone = dq.QubitCircuit(4, init_state=deepcopy(circuit.init_state))
+    assert clone.init_state._is_lazy_zero
+    with torch.inference_mode():
+        initial = clone.init_state.state
+    assert initial.dtype == torch.cdouble
+    assert initial.shape == (16, 1)
+    assert initial[0] == 1 and initial.count_nonzero() == 1
+    initial[0], initial[3] = 0, 1
+    snapshot = compile_circuit(clone).initial_state
+    initial.zero_()
+    assert snapshot[3] == 1 and snapshot.count_nonzero() == 1
+    assert circuit.init_state._is_lazy_zero
+    assert dict(circuit.named_buffers())['init_state.state'] is circuit.init_state.state
+
+    source = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+    copied = deepcopy(source)
+    torch.testing.assert_close(copied.init_state.state, source.init_state.state)
+    assert copied.init_state.state.data_ptr() != source.init_state.state.data_ptr()
+
+
+def test_zero_state_native_forward_and_checkpoint():
+    circuit = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+    circuit.x(0)
+    expected = torch.tensor([[1], [0], [0], [0]], dtype=torch.cfloat)
+    torch.testing.assert_close(circuit(), expected.roll(2, 0))
+    checkpoint = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2)).state_dict()
+    torch.testing.assert_close(checkpoint['init_state.state'], expected)
+    with pytest.raises(RuntimeError, match='init_state.state'):
+        dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2)).load_state_dict({}, strict=True)
+    checkpoint['init_state.state'] = expected.roll(1, 0)
+    for assign in (False, True):
+        restored = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+        restored.load_state_dict(checkpoint, strict=True, assign=assign)
+        torch.testing.assert_close(restored(), checkpoint['init_state.state'])
+        torch.testing.assert_close(compile_circuit(restored).initial_state, checkpoint['init_state.state'].flatten())
+
+
 def test_independent_parameters_with_shared_storage():
     initial = torch.tensor(0.37)
     circuit = dq.QubitCircuit(1)
