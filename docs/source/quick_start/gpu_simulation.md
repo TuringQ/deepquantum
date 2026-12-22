@@ -1,7 +1,7 @@
-# Single-GPU simulation
+# GPU simulation
 
 `dq.custatevec.CircuitExecutor` maps a `QubitCircuit` to a reusable sequence of cuStateVec operations.
-It runs on a single NVIDIA GPU with cuQuantum or an Iluvatar GPU with ixquantum.
+It uses cuQuantum on NVIDIA GPUs and ixquantum on Iluvatar GPUs.
 The executor supports statevector simulation, measurement sampling, and adjoint gradients for Pauli expectation values.
 
 ## Installation
@@ -32,7 +32,8 @@ Obtain the CoreX PyTorch wheel and the ixquantum SDK files from Iluvatar as well
 - `libcustatevec.so.1.8.0` is the ixquantum shared library that DeepQuantum links to and calls at runtime.
 
 Please contact Iluvatar for the ixquantum SDK files using the contact details at the bottom of its [developer downloads page](https://developer.iluvatar.com/downloads).
-This backend has been tested on Linux x86_64 with a BI-V150 GPU, CoreX 5.0.0, CoreX PyTorch 2.10.0, and ixquantum 1.8.0.
+Single-GPU execution has been tested on Linux x86_64 with a BI-V150 GPU, CoreX 5.0.0, CoreX PyTorch 2.10.0, and ixquantum 1.8.0.
+Multi-GPU execution uses the same executor code and has yet to be tested on Iluvatar hardware.
 A C++17 compiler and Python development headers are also required.
 
 Set `IXQUANTUM_ROOT` to the directory containing the ixquantum SDK files.
@@ -82,6 +83,46 @@ The executor reuses its storage, so use `state.clone()` to keep or modify a copy
 `executor.close()` releases the executor's GPU resources.
 To run the circuit again after closing it, create a new executor.
 
+## Distribute a statevector across GPUs
+
+Pass `devices` to split each statevector across GPUs on one host.
+List distinct device IDs in shard order. The number of devices must be a power of two, up to 32.
+The executor uses one process and selects peer transfers when available, with pinned host memory for staging otherwise.
+A one-element list uses the single-GPU executor. Specify either `device` or `devices`.
+
+```python
+import deepquantum as dq
+import torch
+
+n = 3
+circuit = dq.QubitCircuit(n, init_state=dq.custatevec.ZeroState(n))
+circuit.h(0)
+circuit.cnot(0, 1)
+circuit.cnot(1, 2)
+circuit.observable([0, 2], 'zz')
+
+executor = dq.custatevec.CircuitExecutor(circuit, devices=[0, 1])
+state = executor()
+torch.testing.assert_close(executor.expectation(), torch.ones(1, device='cuda:0'))
+counts = executor.measure(shots=100)
+assert set(counts) <= {'000', '111'}
+assert sum(counts.values()) == 100
+assert state.gather().shape == (2**n, 1)
+executor.close()
+```
+
+On multiple GPUs, `executor()` returns a `DistributedGPUState`.
+Treat its `shards` as read-only. They follow the current physical bit layout in device order.
+A new forward pass, a backward pass or `close()` invalidates the borrowed state.
+`expectation()` and `measure()` read the shards directly.
+Call `gather()` only when you need the full tensor in logical wire order on the first device.
+Batched inputs add a leading batch dimension to each shard and the gathered tensor.
+
+`ZeroState(n)` lets the executor initialize the all-zero state directly on the selected GPUs.
+Running the original circuit in PyTorch, accessing `circuit.init_state.state`, listing buffers,
+saving a checkpoint or deep-copying the circuit allocates the dense initial state.
+For other initial states, pass the usual `init_state` to `QubitCircuit` before compiling.
+
 ## Train a circuit
 
 Use `encode=True` for angles supplied by the input data.
@@ -109,6 +150,9 @@ for x in samples:
 executor.close()
 ```
 
+For two GPUs, use at least two qubits and construct the executor with `devices=[0, 1]` in place of `device='cuda:0'`.
+The training loop stays the same. Each GPU computes its contribution to the gradient from its shard.
+
 Each forward reads the current input and circuit weights.
 `executor.expectation()` reads the resulting state.
 Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`.
@@ -124,6 +168,22 @@ Use PyTorch's allocator statistics to also track statevectors held by the caller
 If you omit `data`, the executor uses the most recent sample, which is the last row if you passed a batch.
 Before you pass any data, it uses the encoder values captured at compilation.
 Set `reupload=True` on the source circuit to cycle through each sample's features when the circuit needs more encoded angles than the sample provides.
+
+## Memory and communication
+
+Each GPU holds between 1 and 30 local qubits.
+With $p$ GPUs, an $n$-qubit circuit uses $n - \log_2 p$ local qubits per device.
+The limits for 1, 2, 4 and 8 GPUs are 30, 31, 32 and 33 qubits, respectively, subject to available memory.
+
+`executor.memory_report()` reports live buffers across devices and per-device statevector budgets in bytes.
+For one sample, `forward_state_bytes_per_device` is $8 \times 2^n / p$.
+`backward_state_bytes_per_device` is twice that amount while the adjoint is live.
+Allow extra space for initial-state snapshots, batch outputs, communication buffers and SDK workspace.
+
+On multiple GPUs, `executor.communication_stats()` reports whether peer access is enabled and counts
+forward and backward layout exchanges since compilation.
+`estimated_bytes_sent` counts amplitudes that change shards during these exchanges, in bytes.
+It excludes intermediate transfers through the host.
 
 ## Best practices
 
