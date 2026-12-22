@@ -9,6 +9,7 @@ import torch
 from .circuit import QubitCircuit
 from .gate import Rxx, Ryy, Rzz, U3Gate
 from .qmath import int_to_bitstring, is_unitary  # avoid circular import
+from .utils import _default_complex_dtype, _tensor_from_values
 
 
 class Ansatz(QubitCircuit):
@@ -644,7 +645,7 @@ class QuantumPhaseEstimation(Ansatz):
         show_barrier: bool = False,
     ) -> None:
         if not isinstance(unitary, torch.Tensor):
-            unitary = torch.tensor(unitary, dtype=torch.cfloat)
+            unitary = _tensor_from_values(unitary, _default_complex_dtype())
         assert is_unitary(unitary)
         nreg_i = int(np.log2(len(unitary)))
         if minmax is None:

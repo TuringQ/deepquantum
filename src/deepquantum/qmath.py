@@ -11,6 +11,8 @@ from torch import nn, vmap
 from torch.autograd.function import FunctionCtx
 from tqdm import tqdm
 
+from .utils import _matmul
+
 if TYPE_CHECKING:
     from .layer import Observable
 
@@ -784,6 +786,14 @@ def get_prob_mps(mps_lst: list[torch.Tensor], wire: int) -> torch.Tensor:
     return torch.clamp(probabilities, min=0)  # Returns [P(|0⟩), P(|1⟩)]
 
 
+def _promote_sites(a: list[torch.Tensor], b: list[torch.Tensor]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Match the precision of two MPS or MPO tensor lists before contraction."""
+    if a[0].dtype == b[0].dtype:
+        return a, b
+    dtype = torch.promote_types(a[0].dtype, b[0].dtype)
+    return [site.to(dtype) for site in a], [site.to(dtype) for site in b]
+
+
 def inner_product_mps(
     tensors0: list[torch.Tensor], tensors1: list[torch.Tensor], form: str = 'norm'
 ) -> torch.Tensor | list[torch.Tensor]:
@@ -810,6 +820,7 @@ def inner_product_mps(
     assert tensors1[0].shape[-3] == tensors1[-1].shape[-1]
     assert len(tensors0) == len(tensors1)
 
+    tensors0, tensors1 = _promote_sites(tensors0, tensors1)
     v0 = torch.eye(tensors0[0].shape[-3], dtype=tensors0[0].dtype, device=tensors0[0].device)
     v1 = torch.eye(tensors1[0].shape[-3], dtype=tensors0[0].dtype, device=tensors0[0].device)
     v = torch.kron(v0, v1).reshape(
@@ -865,9 +876,9 @@ def expectation(
         mps = MatrixProductState(nsite=len(state), state=state, chi=chi)
         return inner_product_mps(state, observable(mps).tensors).real
     if den_mat:
-        expval = (observable.get_unitary() @ state).diagonal(dim1=-2, dim2=-1).sum(-1).real
+        expval = _matmul(observable.get_unitary(), state).diagonal(dim1=-2, dim2=-1).sum(-1).real
     else:
-        expval = state.mH @ observable(state)
+        expval = _matmul(state.mH, observable(state))
         expval = expval.squeeze(-1).squeeze(-1).real
     return expval
 

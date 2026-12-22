@@ -73,6 +73,7 @@ from .qmath import (
 )
 from .qpd import SingleGateQPD
 from .state import DistributedQubitState, MatrixProductState, QubitState
+from .utils import _matmul, dtype_map
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -100,6 +101,10 @@ class QubitCircuit(Operation):
 
     Raises:
         AssertionError: If the type or dimension of ``init_state`` does not match ``nqubit`` or ``den_mat``.
+
+    Note:
+        Set ``torch.set_default_dtype(torch.float64)`` before constructing the circuit and its gates
+        to use double precision for Python inputs. An explicit tensor retains its own precision.
     """
 
     def __init__(
@@ -474,11 +479,12 @@ class QubitCircuit(Operation):
         for op in self.operators:
             if isinstance(op, Barrier):
                 continue
-            u = op.get_unitary() if u is None else op.get_unitary() @ u
+            u = op.get_unitary() if u is None else _matmul(op.get_unitary(), u)
         if u is None:
-            return torch.eye(2**self.nqubit, dtype=torch.cfloat)
-        else:
-            return u
+            initial = next(self.init_state.buffers())
+            dtype = dtype_map.get(initial.dtype, initial.dtype)
+            return torch.eye(2**self.nqubit, dtype=dtype, device=initial.device)
+        return u
 
     def get_amplitude(self, bits: str) -> torch.Tensor:
         """Get the amplitude for the given bit string.

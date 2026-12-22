@@ -41,7 +41,8 @@ class SingleLayer(Layer):
     def get_unitary(self) -> torch.Tensor:
         """Get the global unitary matrix."""
         assert len(self.gates) > 0, 'There is no quantum gate'
-        identity = torch.eye(2, dtype=torch.cfloat, device=self.gates[0].matrix.device)
+        matrix = self.gates[0].matrix
+        identity = torch.eye(2, dtype=matrix.dtype, device=matrix.device)
         lst = [identity] * self.nqubit
         for gate in self.gates:
             lst[gate.wires[0]] = gate.update_matrix()

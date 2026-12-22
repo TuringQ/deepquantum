@@ -6,11 +6,17 @@ import torch
 
 from .gate import Identity, PauliX, PauliY, PauliZ
 from .operation import Channel
+from .utils import _as_real_tensor, dtype_map
 
 mat_i = Identity().matrix
 mat_x = PauliX().matrix
 mat_y = PauliY().matrix
 mat_z = PauliZ().matrix
+
+
+def _weighted_pauli(prob: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    """Use the probability's precision independently of the default at import time."""
+    return prob.sqrt() * matrix.to(prob.device, dtype_map.get(prob.dtype, torch.cfloat))
 
 
 class BitFlip(Channel):
@@ -47,8 +53,8 @@ class BitFlip(Channel):
         """Get the local Kraus matrices acting on density matrices."""
         theta = self.inputs_to_tensor(theta).reshape(-1)
         prob = torch.sin(theta) ** 2
-        mat1 = torch.sqrt(1 - prob) * mat_i.to(prob.device)
-        mat2 = torch.sqrt(prob) * mat_x.to(prob.device)
+        mat1 = _weighted_pauli(1 - prob, mat_i)
+        mat2 = _weighted_pauli(prob, mat_x)
         return torch.stack([mat1, mat2])
 
     def _qasm(self) -> str:
@@ -89,8 +95,8 @@ class PhaseFlip(Channel):
         """Get the local Kraus matrices acting on density matrices."""
         theta = self.inputs_to_tensor(theta).reshape(-1)
         prob = torch.sin(theta) ** 2
-        mat1 = torch.sqrt(1 - prob) * mat_i.to(prob.device)
-        mat2 = torch.sqrt(prob) * mat_z.to(prob.device)
+        mat1 = _weighted_pauli(1 - prob, mat_i)
+        mat2 = _weighted_pauli(prob, mat_z)
         return torch.stack([mat1, mat2])
 
     def _qasm(self) -> str:
@@ -139,10 +145,10 @@ class Depolarizing(Channel):
         """Get the local Kraus matrices acting on density matrices."""
         theta = self.inputs_to_tensor(theta).reshape(-1)
         prob = torch.sin(theta) ** 2
-        mat1 = torch.sqrt(1 - prob) * mat_i.to(prob.device)
-        mat2 = torch.sqrt(prob / 3) * mat_x.to(prob.device)
-        mat3 = torch.sqrt(prob / 3) * mat_y.to(prob.device)
-        mat4 = torch.sqrt(prob / 3) * mat_z.to(prob.device)
+        mat1 = _weighted_pauli(1 - prob, mat_i)
+        mat2 = _weighted_pauli(prob / 3, mat_x)
+        mat3 = _weighted_pauli(prob / 3, mat_y)
+        mat4 = _weighted_pauli(prob / 3, mat_z)
         return torch.stack([mat1, mat2, mat3, mat4])
 
     def _qasm(self) -> str:
@@ -194,7 +200,7 @@ class Pauli(Channel):
         if inputs is None:
             inputs = torch.rand(4) * torch.pi
         elif not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float).reshape(-1)[:4]
+            inputs = _as_real_tensor(inputs).reshape(-1)[:4]
         return inputs
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
@@ -202,10 +208,10 @@ class Pauli(Channel):
         theta = self.inputs_to_tensor(theta).reshape(-1)
         prob = torch.sin(theta) ** 2
         prob = prob / prob.sum()
-        mat1 = torch.sqrt(prob[0:1]) * mat_i.to(prob.device)  # avoid scalar Tensor
-        mat2 = torch.sqrt(prob[1:2]) * mat_x.to(prob.device)
-        mat3 = torch.sqrt(prob[2:3]) * mat_y.to(prob.device)
-        mat4 = torch.sqrt(prob[3:4]) * mat_z.to(prob.device)
+        mat1 = _weighted_pauli(prob[0], mat_i)
+        mat2 = _weighted_pauli(prob[1], mat_x)
+        mat3 = _weighted_pauli(prob[2], mat_y)
+        mat4 = _weighted_pauli(prob[3], mat_z)
         return torch.stack([mat1, mat2, mat3, mat4])
 
     def extra_repr(self) -> str:
@@ -361,7 +367,7 @@ class GeneralizedAmplitudeDamping(Channel):
         if inputs is None:
             inputs = torch.rand(2) * torch.pi
         elif not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float).reshape(-1)[:2]
+            inputs = _as_real_tensor(inputs).reshape(-1)[:2]
         return inputs
 
     def get_matrix(self, theta: Any) -> torch.Tensor:

@@ -28,9 +28,13 @@ def _check_qubit_swaps():
     reference = dq.QubitCircuit(4)
     for cir in (circuit, reference):
         cir.h(0)
+        # Even ranks with an inactive control must promote their receive buffers before the swap.
+        cir.ry(3, torch.tensor(0.35, dtype=torch.double), controls=0)
         cir.swap([0, 1])  # Both targets are rank bits with four processes.
         cir.h(0)  # Another exchange exposes amps/buffer aliasing after SWAP.
-    _assert_state_matches(circuit(), reference())
+    state = circuit()
+    assert state.amps.dtype == state.buffer.dtype == torch.cdouble
+    _assert_state_matches(state, reference())
 
 
 def _check_qubit_gates():

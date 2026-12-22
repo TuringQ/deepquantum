@@ -8,7 +8,7 @@ from torch import nn
 from .bitmath import is_power_of_2, log_base2, power_of_2
 from .communication import comm_get_rank, comm_get_world_size
 from .qmath import amplitude_encoding, inner_product_mps, is_density_matrix, qr, svd
-from .utils import apply_complex_fix
+from .utils import _default_complex_dtype, _tensor_from_values, apply_complex_fix
 
 
 class QubitState(nn.Module):
@@ -28,19 +28,19 @@ class QubitState(nn.Module):
         self.nqubit = nqubit
         self.den_mat = den_mat
         if state == 'zeros':
-            state = torch.zeros((2**nqubit, 1), dtype=torch.cfloat)
+            state = torch.zeros((2**nqubit, 1), dtype=_default_complex_dtype())
             state[0] = 1
             if den_mat:
                 state = state @ state.mH
             self.register_buffer('state', state)
         elif state == 'equal':
-            state = torch.ones((2**nqubit, 1), dtype=torch.cfloat)
+            state = torch.ones((2**nqubit, 1), dtype=_default_complex_dtype())
             state = nn.functional.normalize(state, p=2, dim=-2)
             if den_mat:
                 state = state @ state.mH
             self.register_buffer('state', state)
         elif state in ('entangle', 'GHZ', 'ghz'):
-            state = torch.zeros((2**nqubit, 1), dtype=torch.cfloat)
+            state = torch.zeros((2**nqubit, 1), dtype=_default_complex_dtype())
             state[0] = 1 / 2**0.5
             state[-1] = 1 / 2**0.5
             if den_mat:
@@ -48,7 +48,7 @@ class QubitState(nn.Module):
             self.register_buffer('state', state)
         else:
             if not isinstance(state, torch.Tensor):
-                state = torch.tensor(state, dtype=torch.cfloat)
+                state = _tensor_from_values(state, _default_complex_dtype())
             ndim = state.ndim
             s = state.shape
             if den_mat and s[-1] == 2**nqubit and is_density_matrix(state):
@@ -153,7 +153,7 @@ class MatrixProductState(nn.Module):
                 self.register_buffer(f'tensor{i}', state[i])
             elif isinstance(state[i], int):
                 assert 0 <= state[i] < self.qudit, 'Invalid input'
-                tensor = torch.zeros(self.qudit, dtype=torch.cfloat)
+                tensor = torch.zeros(self.qudit, dtype=_default_complex_dtype())
                 tensor[state[i]] = 1.0
                 # the bond dimension is 1
                 self.register_buffer(f'tensor{i}', tensor.reshape(1, self.qudit, 1))

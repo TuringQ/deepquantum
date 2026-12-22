@@ -167,6 +167,9 @@ class QumodeCircuit(Operation):
         chi: The bond dimension for matrix product state representation. Default: ``None``
 
     Note:
+        Set ``torch.set_default_dtype(torch.float64)`` before constructing the circuit and its gates
+        to use double precision for Python inputs. An explicit control tensor retains its own precision.
+
         ``copy.deepcopy(cir)`` keeps the latest output readable as an independent snapshot.
         Run the copy again to differentiate its output with respect to new data or its own parameters.
         Parameters shared by several gates remain shared within the copy.
@@ -320,9 +323,6 @@ class QumodeCircuit(Operation):
                 self.init_state = MatrixProductState(
                     nsite=self.nmode, state=init_state, chi=self.chi, qudit=self.cutoff, normalize=False
                 )
-                # The shared MPS constructor uses complex64 for occupation numbers.
-                if isinstance(init_state, str) or all(isinstance(n, int) for n in init_state):
-                    self.init_state.to(torch.get_default_dtype())
             else:
                 if self.backend == 'fock':
                     self.init_state = FockState(

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch import nn, vmap
 
-from ..qmath import evolve_den_mat, evolve_state, state_to_tensors
+from ..qmath import _promote_sites, evolve_den_mat, evolve_state, state_to_tensors
 from ..state import MatrixProductState
 from ..utils import _check_wire_range, _promote_pair, _wire_indices
 from .bargmann import BargmannPolyExp, gaussian_channel_to_bargmann
@@ -135,8 +135,11 @@ class Gate(Operation):
         matrix = self.update_matrix_state().reshape(dim, dim)
         return torch.einsum('ik,jl->ijkl', matrix, matrix.conj()).reshape((self.cutoff,) * (4 * nwire))
 
-    def get_mpo(self) -> tuple[list[torch.Tensor], int]:
+    def get_mpo(self, dtype: torch.dtype | None = None) -> tuple[list[torch.Tensor], int]:
         r"""Convert gate to MPO form with identities at empty sites.
+
+        Args:
+            dtype: Optional state dtype. Promote the gate to the common precision before the QR decomposition.
 
         Note:
             If sites are not adjacent, insert identities in the middle, i.e.,
@@ -160,6 +163,8 @@ class Gate(Operation):
         nindex = len(index)
         index_sort = sorted(index)
         mat = self.update_matrix_state()
+        if dtype is not None and mat.dtype != dtype:
+            mat = mat.to(torch.promote_types(mat.dtype, dtype))
         # transform gate from (out1, out2, ..., in1, in2 ...) to (out1, in1, out2, in2, ...)
         order = list(np.arange(2 * nindex).reshape((2, nindex)).T.flatten())
         mat = mat.reshape([self.cutoff] * 2 * nindex).permute(order).reshape([self.cutoff**2] * nindex)
@@ -218,7 +223,8 @@ class Gate(Operation):
 
     def op_mps(self, mps: MatrixProductState) -> MatrixProductState:
         """Perform a forward pass for the ``MatrixProductState``."""
-        mpo_tensors, left = self.get_mpo()
+        sites = mps.tensors
+        mpo_tensors, left = self.get_mpo(sites[0].dtype)
         right = left + len(mpo_tensors) - 1
         diff_left = abs(left - mps.center)
         diff_right = abs(right - mps.center)
@@ -230,11 +236,7 @@ class Gate(Operation):
             end1 = right
             end2 = left
         wires = list(range(left, right + 1))
-        sites = mps.tensors
-        if sites[0].dtype != mpo_tensors[0].dtype:
-            dtype = torch.promote_types(sites[0].dtype, mpo_tensors[0].dtype)
-            sites = [site.to(dtype) for site in sites]
-            mpo_tensors = [tensor.to(dtype) for tensor in mpo_tensors]
+        sites, mpo_tensors = _promote_sites(sites, mpo_tensors)
         out = MatrixProductState(nsite=mps.nsite, state=sites, chi=mps.chi, normalize=mps.normalize)
         out.center_orthogonalization(end1, dc=-1, normalize=out.normalize)
         out.apply_mpo(mpo_tensors, wires)
@@ -246,10 +248,6 @@ class Gate(Operation):
         """Perform a forward pass for a distributed Fock state tensor."""
         nt = len(self.wires)
         matrix = self.update_matrix_state().reshape(self.cutoff**nt, self.cutoff**nt)
-        if matrix.dtype != x.amps.dtype:
-            # Collective exchanges require the communication buffer and the amplitudes to match.
-            matrix = matrix.to(torch.promote_types(x.amps.dtype, matrix.dtype))
-            x.to(matrix.real.dtype)
         targets = [self.nmode - wire - 1 for wire in self.wires]
         return dist_gate(x, targets, matrix)
 

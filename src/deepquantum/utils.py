@@ -7,11 +7,12 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 import torch
-
-import deepquantum as dq
+from torch.utils._pytree import tree_iter
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
+
+dtype_map = {torch.float: torch.cfloat, torch.double: torch.cdouble}
 
 
 def record_time(func: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -48,22 +49,48 @@ class Time:
 
 def apply_complex_fix(fn: Any, tensors_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Apply the function to the tensors in the dictionary and convert the result to complex dtype."""
-    if len(tensors_dict) == 0:
-        return tensors_dict
-    first_tensor = next(iter(tensors_dict.values()))
-    probe = fn(torch.empty(0, dtype=first_tensor.real.dtype, device=first_tensor.device))
-    target_dtype = dq.dtype_map.get(probe.dtype, probe.dtype)
-    return {name: tensor.to(probe.device, target_dtype) for name, tensor in tensors_dict.items()}
+    # A device-only move must preserve each buffer's precision, even in a mixed-precision module.
+    targets = {}
+    result = {}
+    for name, tensor in tensors_dict.items():
+        key = tensor.device, tensor.real.dtype
+        if key not in targets:
+            probe = fn(torch.empty(0, device=key[0], dtype=key[1]))
+            targets[key] = probe.device, dtype_map.get(probe.dtype, probe.dtype)
+        result[name] = tensor.to(*targets[key])
+    return result
+
+
+def _tensor_from_values(value: Any, dtype: torch.dtype) -> torch.Tensor:
+    """Convert Python values without detaching tensor entries in a sequence."""
+    device = None
+    if isinstance(value, (list, tuple)):
+        for entry in tree_iter(value):
+            if isinstance(entry, torch.Tensor):
+                device = entry.device
+                dtype = torch.promote_types(dtype, entry.dtype)
+    if device is None:
+        return torch.tensor(value, dtype=dtype)
+
+    def stack(item: Any) -> torch.Tensor:
+        if isinstance(item, (list, tuple)):
+            return torch.stack([stack(entry) for entry in item])
+        if isinstance(item, torch.Tensor):
+            return item
+        return torch.tensor(item, dtype=dtype, device=device)
+
+    tensor = stack(value)
+    return tensor + 0j if dtype.is_complex and not tensor.is_complex() else tensor
 
 
 def _as_real_tensor(value: Any) -> torch.Tensor:
     """Keep tensor inputs intact and construct real controls at the current default precision."""
-    return value if isinstance(value, torch.Tensor) else torch.tensor(value, dtype=torch.get_default_dtype())
+    return value if isinstance(value, torch.Tensor) else _tensor_from_values(value, torch.get_default_dtype())
 
 
 def _default_complex_dtype() -> torch.dtype:
     """Return the complex precision corresponding to the current default floating-point dtype."""
-    return dq.dtype_map.get(torch.get_default_dtype(), torch.cfloat)
+    return dtype_map.get(torch.get_default_dtype(), torch.cfloat)
 
 
 def _promote_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -72,6 +99,12 @@ def _promote_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch
         return a, b
     dtype = torch.promote_types(a.dtype, b.dtype)
     return a.to(dtype), b.to(dtype)
+
+
+def _matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Multiply matrices at their common precision."""
+    a, b = _promote_pair(a, b)
+    return a @ b
 
 
 def _snapshot_tensor(tensor: torch.Tensor, memo: dict[int, Any], *, keep_grad: bool = False) -> None:
