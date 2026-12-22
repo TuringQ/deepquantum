@@ -2446,6 +2446,7 @@ class QumodeCircuit(Operation):
             results = results[0]
         return results
 
+    @_loss_readout
     def _sample_count_records(
         self, shots: int, wires: int | list[int] | None, detector: str, with_state: bool, with_prob: bool
     ) -> tuple | dict | list[dict]:
@@ -2619,7 +2620,6 @@ class QumodeCircuit(Operation):
                 return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
 
-    @_loss_readout
     def _port_pnr_probabilities(self, marginal: BargmannState, width: int, weight: torch.Tensor) -> torch.Tensor:
         """Get the probabilities of total counts below the requested width for one sample at one port."""
         # For a polynomial ket, computing amplitudes first avoids squaring all its auxiliary axes.
@@ -3478,6 +3478,7 @@ class QumodeCircuit(Operation):
         means = extract_blocks(mean, indices).reshape(-1, 2, 1)
         return covs, means
 
+    @_loss_readout
     def post_select(
         self,
         wires: int | list[int] | tuple[int, ...] | torch.Tensor,

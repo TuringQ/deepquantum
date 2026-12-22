@@ -275,6 +275,39 @@ def test_spatial_pnr_vacuum_after_nonzero_count_and_joint_budget(monkeypatch):
         cir.post_select([1, 2], [9, 9])
 
 
+@pytest.mark.parametrize('backend', ['bargmann', 'gaussian'])
+@pytest.mark.parametrize('lost_port', [0, 1])
+def test_submode_pnr_conditional_loss_endpoint(monkeypatch, backend, lost_port):
+    r = torch.tensor(0.55, dtype=torch.double)
+    t = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend, den_mat=True)
+    cir.s2([0, 1], r, 0.0)
+    model = dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 3)
+    cir.set_hardware_model(model.output(lost_port).loss(t=t))
+    cir.double()
+    cir()
+    monkeypatch.setattr(torch, 'rand', lambda size, **kw: torch.full(size, 0.93, **kw))
+    counts, sampled, prob = cir.measure(1, wires=1, with_state=True, with_prob=True)
+    selected, weight = cir.post_select(1, counts.item())
+    q = r.tanh().square()
+    if lost_port == 0:
+        # Conditioning on three photons leaves three partners that can each be lost.
+        assert counts.item() == 3
+        expected = 10 * (1 - q) ** 3 * q**3 + 0 * t
+        vacuum = (1 - t) ** 3
+    else:
+        # Conditioning on no detection changes the weight of the vacuum through normalization.
+        assert counts.item() == 0
+        expected = (1 + t * r.sinh().square()) ** -3
+        vacuum = (1 - q) ** 3 / expected
+    for state, p in ((sampled, prob), (selected, weight)):
+        for actual, ref in ((p.squeeze(), expected), (state.to_fock(1).real.squeeze(), vacuum)):
+            torch.testing.assert_close(actual, ref)
+            torch.testing.assert_close(
+                torch.autograd.grad(actual, t, retain_graph=True), torch.autograd.grad(ref, t, retain_graph=True)
+            )
+
+
 def test_submode_pnr_terminal_weight_and_gradient(monkeypatch):
     # Four equally squeezed vacua contain k pairs with probability (k+1) (1-q)^2 q^k.
     r = torch.tensor(0.7, dtype=torch.double, requires_grad=True)

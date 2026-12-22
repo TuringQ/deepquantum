@@ -182,6 +182,12 @@ def _attach(value: Any, fields: _Fields) -> Any:
     if isinstance(value, torch.Tensor) and value.requires_grad:
         roots, curvatures = zip(*fields, strict=True)
         return _Readout.apply(value, roots, *curvatures)
+    if isinstance(value, torch.nn.Module):
+        from .state import BargmannState
+
+        # A conditional state needs the same field curvature when its next observable is evaluated.
+        if isinstance(value, BargmannState):
+            value._loss_fields = fields
     if isinstance(value, tuple):
         return tuple(_attach(item, fields) for item in value)
     if isinstance(value, list):
