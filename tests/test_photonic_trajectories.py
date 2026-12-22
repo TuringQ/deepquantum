@@ -7,6 +7,7 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
+from deepquantum.photonic.bargmann import BargmannPolyExp, _total_photon_probabilities
 
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
@@ -149,6 +150,77 @@ def test_pnr_gap_is_not_a_tail_cutoff(monkeypatch, with_state):
     cir = dq.QumodeCircuit(2, psi, backend='bargmann', cutoff=9)
     cir()
     assert _sample_pnr_count(cir, 0.995, with_state, monkeypatch) == 8
+
+
+def test_total_photon_probabilities_match_full_density(monkeypatch):
+    # A coherent superposition gives complex cross terms. Compare the unnormalized counts after loss.
+    a = torch.zeros(1, 2, 2, 2, dtype=torch.cdouble)
+    b = torch.tensor([[[0.3, 0.1j], [0.2j, -0.6]]], dtype=torch.cdouble)
+    c = torch.tensor([[0.4j, 0.7]], dtype=torch.cdouble)
+    initial = dq.BargmannState(BargmannPolyExp(a, b, c)).to_dm()
+    cir = dq.QumodeCircuit(2, initial, backend='bargmann', den_mat=True)
+    cir.s2([0, 1], 0.37, 0.5)
+    cir.bs([0, 1], [0.23, 0.75])
+    cir.loss_t(0, 0.7)
+    cir.double()
+    state = cir()
+    width = 5
+    diagonal = state.to_fock(width).reshape(width**2, width**2).diagonal().real.reshape(width, width)
+    expected = torch.stack([sum(diagonal[k, n - k] for k in range(n + 1)) for n in range(width)])
+    # Force separate blocks for the four density terms.
+    monkeypatch.setattr('deepquantum.photonic.bargmann._max_work_bytes', 5000)
+    actual = _total_photon_probabilities(state.polyexp, width)
+    torch.testing.assert_close(actual[0], expected, atol=1e-13, rtol=1e-12)
+
+
+@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.double), ('cpu', torch.float), ('mps', torch.float)])
+def test_four_submode_pnr_tail(monkeypatch, device, dtype):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True, cutoff=2)
+    cir.s2([0, 1], torch.tensor(0.7, dtype=dtype), 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
+    cir.to(dtype).to(device)
+    cir()
+    # Four independent thermal modes give P(n) = C(n+3, 3) (1-q)^4 q^n.
+    q = math.tanh(0.7) ** 2
+    for u in (0.995, 1 - torch.finfo(torch.float32).eps):
+        count = _sample_pnr_count(cir, u, False, monkeypatch)
+        below = sum(math.comb(n + 3, 3) * (1 - q) ** 4 * q**n for n in range(count))
+        assert below <= u < below + math.comb(count + 3, 3) * (1 - q) ** 4 * q**count
+
+
+def test_submode_pnr_terminal_weight_and_gradient(monkeypatch):
+    # Four equally squeezed vacua contain k pairs with probability (k+1) (1-q)^2 q^k.
+    r = torch.tensor(0.7, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.s(0, r, 0.31)
+    cir.set_hardware_model(dqp.HardwareModel().s().submodes(relative_r=[1.0] * 4))
+    cir.double()
+    cir()
+    monkeypatch.setattr(torch, 'rand', lambda size, **kw: torch.full(size, 1 - 2**-23, **kw))
+    records, remaining, probability = cir.measure(1, with_state=True, with_prob=True)
+    assert records.item() == 36 and remaining is None
+    q = r.tanh().square()
+    expected = 19 * (1 - q).square() * q**18
+    torch.testing.assert_close(probability.squeeze(), expected, rtol=1e-10, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(probability, r), torch.autograd.grad(expected, r), rtol=1e-10, atol=0
+    )
+
+
+def test_submode_pnr_gap_between_coherent_components(monkeypatch):
+    # Summing eight equally spaced coherent phases leaves only multiples of eight photons.
+    phases = torch.arange(8, dtype=torch.double) * (math.pi / 4)
+    a = torch.zeros(1, 8, 1, 1, dtype=torch.cdouble)
+    b = (1.5 * torch.exp(1j * phases)).reshape(1, 8, 1)
+    c = torch.full((1, 8), 1 / 8, dtype=torch.cdouble)
+    state = dq.BargmannState(BargmannPolyExp(a, b, c)).to_dm()
+    cir = dq.QumodeCircuit(1, state, backend='bargmann', den_mat=True)
+    cir.set_hardware_model(dqp.HardwareModel().input(0).submodes([0.6, 0.8j]))
+    cir.double()
+    cir()
+    assert _sample_pnr_count(cir, 0.995, False, monkeypatch) == 8
 
 
 def test_unresolved_pnr_tail_at_memory_limit(monkeypatch):

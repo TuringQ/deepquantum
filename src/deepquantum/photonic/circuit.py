@@ -23,7 +23,7 @@ import deepquantum.photonic as dqp
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
-from .bargmann import BargmannPolyExp
+from .bargmann import BargmannPolyExp, _total_photon_probabilities
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -2392,6 +2392,11 @@ class QumodeCircuit(Operation):
     ) -> dict | list[dict] | tuple | None:
         """Measure the final state.
 
+        Bargmann PNR sampling extends the count distribution beyond the Fock cutoff as needed.
+        For a port with several orthogonal modes, Gaussian kernels without auxiliary derivatives
+        give the total-count distribution directly. Returning a conditional state still requires
+        summing over compatible occupations and can exceed the working-set limit.
+
         Args:
             shots: The number of times to sample from the quantum state. Default: 1024
             with_prob: A flag that indicates whether to return the probabilities along with the number of occurrences.
@@ -2485,8 +2490,19 @@ class QumodeCircuit(Operation):
                 for state, weight, rows in branches:
                     counts = self._sample_port_counts(state, group, detector, uniform_values[b, rows, j], weight)
                     records[b, rows, j] = counts
-                    if last and probability is None and indices is None:
-                        continue
+                    if last and indices is None:
+                        if probability is None:
+                            continue
+                        if detector == 'pnrd' and len(group) > 1 and not state.polyexp.naux:
+                            # Recompute the sampled weights with gradients, without building discarded posteriors.
+                            # The branch still includes the probability of all previous counts.
+                            marginal = state._marginal(group)
+                            probs = self._port_pnr_probabilities(marginal, int(counts.max()) + 1, weights[b])
+                            event_probs = probs[counts]
+                            if not bool((event_probs > 0).all()):
+                                raise ValueError('Sampled a numerically unresolved event; use higher precision.')
+                            probability[b, rows] = event_probs
+                            continue
                     for count in counts.unique().tolist():
                         selected = rows[counts == count]
                         child = state._condition_on_counts([group], (count,), detector)
@@ -2584,13 +2600,12 @@ class QumodeCircuit(Operation):
             vacuum = self._event_weight(vacuum_state.norm()[0] / weight)
             click = self._event_weight(1 - vacuum)
             return (uniform < click).long()
-        # P(N < k) is fully contained in a local Fock box of width k. Extend the box
-        # until the CDF exceeds every uniform random number, without renormalizing the truncated distribution.
+        # Extend the CDF until it exceeds every draw, without renormalizing a truncated distribution.
         width = 2
         cdf = None
         while True:
             try:
-                tensor = marginal.to_fock(width)
+                mass = self._port_pnr_probabilities(marginal, width, weight)
             except MemoryError as exc:
                 # A gap in the distribution can span many widths. Only stop at the
                 # recurrence's pre-allocation guard, never assign missing mass to a bin.
@@ -2599,16 +2614,25 @@ class QumodeCircuit(Operation):
                         'PNR tail unresolved within the working-set limit. Check the state precision.'
                     ) from exc
                 raise
-            dim = width ** len(group)
-            diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
-            diagonal = self._event_weight(diagonal / weight)
-            flat = torch.arange(dim, device=diagonal.device)
-            total = sum((flat // width**j) % width for j in range(len(group)))
-            mass = diagonal.new_zeros(len(group) * (width - 1) + 1).scatter_add_(0, total, diagonal)
-            cdf = mass[:width].cumsum(0)
+            cdf = mass.cumsum(0)
             if bool((uniform < cdf[-1]).all()):
                 return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
+
+    @_loss_readout
+    def _port_pnr_probabilities(self, marginal: BargmannState, width: int, weight: torch.Tensor) -> torch.Tensor:
+        """Get the probabilities of total counts below the requested width for one sample at one port."""
+        if marginal.nmode > 1 and not marginal.polyexp.naux:
+            return self._event_weight(_total_photon_probabilities(marginal.to_dm().polyexp, width)[0] / weight)
+        # All occupations with total count below width fit in a local Fock box of this width.
+        tensor = marginal.to_fock(width)
+        dim = width**marginal.nmode
+        diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
+        diagonal = self._event_weight(diagonal / weight)
+        flat = torch.arange(dim, device=diagonal.device)
+        total = sum((flat // width**j) % width for j in range(marginal.nmode))
+        mass = diagonal.new_zeros(marginal.nmode * (width - 1) + 1).scatter_add_(0, total, diagonal)
+        return mass[:width]
 
     def _prob_dict_to_measure_result(self, prob_dict: dict, shots: int, with_prob: bool) -> dict:
         """Get the measurement result from the dictionary of probabilities."""

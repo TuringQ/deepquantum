@@ -9,7 +9,7 @@ before bra variables. Operator kernels use output variables before input variabl
 """
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 
 import torch
@@ -264,6 +264,20 @@ class BargmannPolyExp:
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c
         )
 
+    def _sum_chunks(self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor]) -> torch.Tensor:
+        """Evaluate independent rows in blocks, summing terms before concatenating the output rows."""
+        # A superposition wider than one chunk is evaluated a row at a time.
+        rows = max(1, capacity // self.nlin)
+        blocks = []
+        for i in range(0, self.batch_size, rows):
+            block = None
+            for j in range(0, self.nlin, capacity):
+                idx = (slice(i, i + rows), slice(j, j + capacity))
+                part = evaluate(self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx]))
+                block = part if block is None else block + part
+            blocks.append(block)
+        return torch.cat(blocks)
+
     def to_fock(self, cutoffs: tuple[int, ...]) -> torch.Tensor:
         r"""Fock coefficients :math:`\psi_n=\sum_k c_k G_{(n,k)}(A,b)`, summed over the superposition axis.
 
@@ -283,18 +297,7 @@ class BargmannPolyExp:
             return self.coeff_c.sum(1)
         capacity = _recurrence_capacity(bounds, self.mat_a)
         if batch * nlin > capacity:
-            # Contract auxiliary derivatives and sum terms before joining the output rows.
-            # A superposition wider than one chunk is evaluated a row at a time.
-            rows = max(1, capacity // nlin)
-            blocks = []
-            for i in range(0, batch, rows):
-                block = None
-                for j in range(0, nlin, capacity):
-                    idx = (slice(i, i + rows), slice(j, j + capacity))
-                    part = self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx]).to_fock(cutoffs)
-                    block = part if block is None else block + part
-                blocks.append(block)
-            return torch.cat(blocks)
+            return self._sum_chunks(capacity, lambda part: part.to_fock(cutoffs))
         ones = self.mat_a.new_ones(batch * nlin)
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
@@ -626,6 +629,50 @@ def _project_pnr(
     coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
     polyexp = BargmannPolyExp._from_tensors(source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c)
     return polyexp
+
+
+def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.Tensor:
+    r"""Compute the first ``width`` total-count weights of a sum of Gaussian density kernels.
+
+    Scale all ket and bra variables by :math:`\sqrt z` before tracing. Each diagonal
+    element acquires :math:`z^{\sum_j n_j}`. With :math:`J` swapping the two sides
+    and :math:`M=JA`, Gaussian integration gives the generating function of each term
+
+    .. math::
+
+        G(z) = \sum_{n\ge 0} p_n z^n =
+        c \frac{\exp(\tfrac z2 b^T (I-zM)^{-1} Jb)}{\sqrt{\det(I-zM)}}.
+
+    Matching powers in :math:`zG'(z)=G(z)\sum_{k\ge 1}g_k z^k` gives a triangular system
+    with :math:`p_0=c` and :math:`n p_n=\sum_{k=1}^n g_k p_{n-k}`, where
+    :math:`2g_k=\operatorname{tr}(M^k)+k b^T M^{k-1}Jb`. Sum the terms after solving.
+    """
+    a, b, c = polyexp.mat_a, polyexp.vec_b, polyexp.coeff_c
+    if width == 1:
+        return c.sum(1, keepdim=True).real
+    steps, dim = width - 1, polyexp.nvar
+    # Two int64 index grids, batched matrix powers and the triangular system.
+    shared = 2 * steps**2 * 8
+    per_kernel = 3 * steps * (dim**2 + steps) * a.element_size()
+    capacity = _kernel_capacity(a, shared, per_kernel)
+    if polyexp.batch_size * polyexp.nlin > capacity:
+        return polyexp._sum_chunks(capacity, lambda part: _total_photon_probabilities(part, width))
+
+    # Append M^(k+1), ..., M^(2k) in one multiplication when the first k powers are available.
+    powers = a.roll(dim // 2, dims=-2).unsqueeze(-3)
+    while (k := powers.shape[-3]) < steps:
+        powers = torch.cat((powers, powers[..., -1:, :, :] @ powers[..., : steps - k, :, :]), dim=-3)
+    trace = powers.diagonal(dim1=-2, dim2=-1).sum(-1)
+    jb = b.roll(dim // 2, dims=-1)
+    linear = jb.unsqueeze(-2)
+    if steps > 1:
+        linear = torch.cat((linear, (powers[..., :-1, :, :] @ jb[..., None, :, None]).squeeze(-1)), dim=-2)
+    n = torch.arange(1, width, device=a.device)
+    g = (trace + n * (b.unsqueeze(-2) * linear).sum(-1)) / 2
+    lower = functional.pad(g, (1, 0))[..., (n[:, None] - n).clamp_min(0)]
+    rhs = g * c.unsqueeze(-1)
+    probs = torch.linalg.solve_triangular(n.diag() - lower, rhs.unsqueeze(-1), upper=False)
+    return torch.cat((c.unsqueeze(-1), probs.squeeze(-1)), dim=-1).sum(1).real
 
 
 def _project_spatial_pnr(
@@ -1258,6 +1305,11 @@ def _recurrence_capacity(bounds: tuple[int, ...], mat_a: torch.Tensor, polynomia
     # Allow for the CPU grid, layer indices and weights, including temporary arrays during construction.
     shared = size * 80 * max(len(bounds), 1)
     per_kernel = 4 * size * mat_a.element_size() * polynomial_size
+    return _kernel_capacity(mat_a, shared, per_kernel)
+
+
+def _kernel_capacity(mat_a: torch.Tensor, shared: int, per_kernel: int) -> int:
+    """Reserve shared storage once, then check that a single recurrence fits before allocating it."""
     budget = min(_max_work_bytes, _chunk_budget(mat_a.device, _max_work_bytes))
     if shared + per_kernel > budget:
         raise MemoryError(
