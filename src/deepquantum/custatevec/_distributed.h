@@ -145,6 +145,22 @@ class DistributedGPUCircuitExecutor {
       rank->set_runtime_matrices(local);
     }
   }
+  void restore_forward(const State& states, const torch::Tensor& angles) {
+    check_state(states);
+    auto values = ranks_[0]->parameter_values(angles);
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+      auto& r = shard(i);
+      const c10::cuda::CUDAGuard guard(r.device_);
+      r.ready();
+      r.require_runtime_matrices();
+      r.bind_current_stream();
+      ++r.generation_;
+      r.last_parameter_values_ = values;
+      r.ensure_state();
+      r.state_.copy_(states[i]);
+      r.mark_forward_prepared();
+    }
+  }
   State execute(const torch::Tensor& angles) {
     auto values = ranks_[0]->parameter_values(angles);
     ++forward_count_;
@@ -178,6 +194,80 @@ class DistributedGPUCircuitExecutor {
   torch::Tensor expectation(const State& states) { return read(states, words_); }
   torch::Tensor expectation_from_state(const State& states, const Bits& paulis, const Bits& bits) {
     return read(states, compile_words(paulis, bits));
+  }
+
+  py::tuple adjoint(const torch::Tensor& angles, const torch::Tensor& weights, int64_t generation) {
+    ranks_[0]->validate_parameters(angles);
+    if (!weights.is_cuda() || weights.get_device() != ranks_[0]->device_ || !weights.is_contiguous() ||
+        weights.scalar_type() != torch::kFloat || weights.numel() != int64_t(words_.size()))
+      throw std::invalid_argument("invalid adjoint weights");
+    State states, lambdas, partials, gradients;
+    std::vector<State> matrix_grads(ranks_.size());
+    wait_for_state();
+    for (auto& rank : ranks_) {
+      auto& r = *rank;
+      r.require_prepared_state(generation);
+      const c10::cuda::CUDAGuard guard(r.device_);
+      states.push_back(r.state_);
+      lambdas.push_back(z_masks_.empty() ? torch::zeros_like(r.state_) : torch::empty_like(r.state_));
+      auto options = r.state_.options().dtype(torch::kFloat);
+      gradients.push_back(torch::zeros({r.parameter_count_}, options));
+      partials.push_back(torch::empty({1024}, options));
+    }
+    // The global X mask selects one source shard per destination.
+    peer_barrier(words_);
+    auto coefficients = weights.resolve_neg();
+    auto remote_weights = peer_access_ ? coefficients : coefficients.cpu();
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+      auto& r = shard(i);
+      const c10::cuda::CUDAGuard guard(r.device_);
+      r.state_ready_ = false;
+      r.prepared_generation_ = -1;
+      ++r.generation_;
+      auto w = i == 0 ? coefficients : remote_weights.to(r.state_.device());
+      if (!z_masks_.empty()) {
+        dq_z_observables(states[i].data_ptr(), lambdas[i].data_ptr(), states[i].numel(), i << local_, z_masks_.data(),
+                         z_masks_.size(), w.data_ptr<float>(), r.current_stream_);
+        check_cuda(cudaGetLastError(), "distributed Z adjoint");
+        continue;
+      }
+      for (size_t j = 0; j < words_.size(); ++j) {
+        auto p = words_[j];
+        const auto source = i ^ (p.x >> local_);
+        auto input = peer_access_ ? states[source] : transfer(states[source], states[i].device());
+        dq_pauli_action(input.data_ptr(), lambdas[i].data_ptr(), states[i].numel(), p.x & local_mask(),
+                        p.z & local_mask(), phase(p, source), w.data_ptr<float>() + j, r.current_stream_);
+      }
+      check_cuda(cudaGetLastError(), "distributed Pauli action");
+    }
+    peer_barrier(words_);
+    // Stop after the first differentiable gate to skip earlier layout exchanges.
+    const auto& ops = ranks_[0]->ops_;
+    size_t first = 0;
+    while (first < ops.size() && ops[first].parameter_index < 0 && ops[first].opcode != OpCode::RuntimeMatrix) ++first;
+    for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment) {
+      for (size_t i = 0; i < ranks_.size(); ++i) {
+        auto& r = shard(i);
+        const c10::cuda::CUDAGuard guard(r.device_);
+        for (size_t j = segment->end; j-- > std::max(segment->begin, first);) {
+          const auto& op = r.ops_[j];
+          if (active_[j] & (1u << i))
+            r.reverse_gate(op, lambdas[i], gradients[i], partials[i], &matrix_grads[i]);
+          else if (op.opcode == OpCode::RuntimeMatrix)
+            matrix_grads[i].push_back(torch::zeros_like(op.matrix));
+        }
+      }
+      if (segment->begin <= first) break;
+      swap(states, segment->swaps, true);
+      swap(lambdas, segment->swaps, true);
+    }
+    for (size_t i = 1; i < ranks_.size(); ++i) {
+      gradients[0].add_(transfer(gradients[i], gradients[0].device()));
+      for (size_t j = 0; j < matrix_grads[0].size(); ++j)
+        matrix_grads[0][j].add_(transfer(matrix_grads[i][j], gradients[0].device()));
+    }
+    std::reverse(matrix_grads[0].begin(), matrix_grads[0].end());
+    return py::make_tuple(gradients[0], matrix_grads[0]);
   }
 
   py::dict memory_report() const {
@@ -313,7 +403,7 @@ class DistributedGPUCircuitExecutor {
       auto partial = torch::empty({int64_t(words.size()), 1024}, states[i].options().dtype(torch::kFloat));
       if (&words == &words_ && !z_masks_.empty()) {
         dq_z_observables(states[i].data_ptr(), partial.data_ptr(), states[i].numel(), i << local_, z_masks_.data(),
-                         z_masks_.size(), r.current_stream_);
+                         z_masks_.size(), nullptr, r.current_stream_);
         check_cuda(cudaGetLastError(), "distributed Z expectations");
         values.push_back(partial.sum(1));
         continue;
@@ -435,10 +525,12 @@ void bind_distributed(py::module_& module) {
       .def("peer_access", &Executor::peer_access)
       .def("shard", &Executor::shard, py::return_value_policy::reference_internal)
       .def("set_runtime_matrices", &Executor::set_runtime_matrices)
+      .def("restore_forward", &Executor::restore_forward)
       .def("execute", &Executor::execute)
       .def("wait_for_state", &Executor::wait_for_state)
       .def("expectation", &Executor::expectation)
       .def("expectation_from_state", &Executor::expectation_from_state)
+      .def("adjoint_vjp_with_matrices", &Executor::adjoint)
       .def("memory_report", &Executor::memory_report)
       .def("stats", &Executor::stats)
       .def("sample", &Executor::sample)

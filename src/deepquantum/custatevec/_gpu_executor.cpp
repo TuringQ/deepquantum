@@ -23,7 +23,8 @@
 extern "C" void dq_pauli_action(const void*, void*, uint64_t, uint64_t, uint64_t, int, const float*, cudaStream_t);
 extern "C" void dq_pauli_contract(const void*, const void*, float*, uint64_t, uint64_t, uint64_t, int, uint64_t,
                                   cudaStream_t);
-extern "C" void dq_z_observables(const void*, void*, uint64_t, uint64_t, const uint64_t*, int, cudaStream_t);
+extern "C" void dq_z_observables(const void*, void*, uint64_t, uint64_t, const uint64_t*, int, const float*,
+                                 cudaStream_t);
 
 extern "C" void dq_apply_scalar(void*, uint64_t, uint64_t, float, float, cudaStream_t);
 

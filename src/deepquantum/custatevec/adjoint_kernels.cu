@@ -81,13 +81,30 @@ __global__ void z_expectations(const Complex* state, float* partial, uint64_t n,
   if (threadIdx.x < count) partial[threadIdx.x * gridDim.x + blockIdx.x] = scratch[threadIdx.x][0];
 }
 
+__global__ void z_adjoint(const Complex* state, Complex* adjoint, uint64_t n, uint64_t base, ZTile tile, int count,
+                          const float* weights, bool first) {
+  for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += uint64_t(gridDim.x) * blockDim.x) {
+    float value = 0;
+#pragma unroll
+    for (int j = 0; j < z_tile; ++j)
+      if (j < count) value += (__popcll((base | i) & tile.mask[j]) & 1) ? -weights[j] : weights[j];
+    Complex a = state[i];
+    Complex b = first ? make_cuFloatComplex(0.f, 0.f) : adjoint[i];
+    adjoint[i] = make_cuFloatComplex(b.x + value * a.x, b.y + value * a.y);
+  }
+}
+
 extern "C" void dq_z_observables(const void* state, void* out, uint64_t n, uint64_t base, const uint64_t* masks,
-                                 int count, cudaStream_t stream) {
+                                 int count, const float* weights, cudaStream_t stream) {
   for (int start = 0; start < count; start += z_tile) {
     ZTile tile{};
     int width = count - start < z_tile ? count - start : z_tile;
     for (int j = 0; j < width; ++j) tile.mask[j] = masks[start + j];
-    z_expectations<<<1024, 256, 0, stream>>>((const Complex*)state, (float*)out + 1024 * start, n, base, tile, width);
+    if (weights)
+      z_adjoint<<<1024, 256, 0, stream>>>((const Complex*)state, (Complex*)out, n, base, tile, width, weights + start,
+                                          start == 0);
+    else
+      z_expectations<<<1024, 256, 0, stream>>>((const Complex*)state, (float*)out + 1024 * start, n, base, tile, width);
   }
 }
 

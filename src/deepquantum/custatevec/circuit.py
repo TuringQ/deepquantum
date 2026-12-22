@@ -183,8 +183,6 @@ class CircuitExecutor:
             raise ValueError('There is no compiled observable')
         if self._state_version is not None and self.state._version != self._state_version:
             raise RuntimeError('prepared state was modified in place; execute forward again')
-        if self._distributed:
-            return self._read_expectations()
         if torch.is_grad_enabled() and any(t.requires_grad for t in self._forward_inputs):
             if self._expectations is None:
                 self._expectations = _GPUAdjointExpectation.apply(self, *self._forward_inputs)
@@ -353,8 +351,11 @@ class _GPUAdjointExpectation(torch.autograd.Function):
         ctx.generation = runner._executor.generation()
         ctx.reversed = False
         ctx.batched = runner.state.ndim == 3
+        ctx.distributed = runner._distributed
+        ctx.shard_count = len(runner.gpu_devices)
         if ctx.batched:
-            ctx.save_for_backward(runner.state, *inputs)
+            states = runner.state.shards if ctx.distributed else (runner.state,)
+            ctx.save_for_backward(*states, *inputs)
         else:
             ctx.save_for_backward(*inputs)
         return runner._read_expectations()
@@ -366,21 +367,24 @@ class _GPUAdjointExpectation(torch.autograd.Function):
         if executor.generation() != ctx.generation:
             raise RuntimeError('prepared adjoint state is stale; execute forward again')
         tensors = ctx.saved_tensors
-        stream = torch.cuda.current_stream(ctx.device)
         for tensor in tensors:
-            tensor.record_stream(stream)
+            tensor.record_stream(torch.cuda.current_stream(tensor.device))
         runner = ctx.runner()
         if runner is not None:
             runner._forget_forward()
         weights = grad_output.to(device=ctx.device, dtype=torch.float32).contiguous()
         if ctx.batched:
-            states, angles, *matrices = tensors
+            count = ctx.shard_count
+            angles, *matrices = tensors[count:]
+            states = zip(*tensors[:count], strict=True) if ctx.distributed else tensors[0]
             gradients = []
             for i, state in enumerate(states):
                 if matrices:
                     executor.set_runtime_matrices([m[i].detach() for m in matrices])
-                executor.restore_forward(state.reshape(-1), angles[i].detach())
-                gradients.append(_GPUAdjointExpectation._vjp(executor, angles[i], weights[i], bool(matrices)))
+                executor.restore_forward(state if ctx.distributed else state.reshape(-1), angles[i].detach())
+                gradients.append(
+                    _GPUAdjointExpectation._vjp(executor, angles[i], weights[i], ctx.distributed or bool(matrices))
+                )
             inputs_grad = tuple(torch.stack(column) for column in zip(*gradients, strict=True))
         else:
             angles, *matrices = tensors
@@ -390,14 +394,14 @@ class _GPUAdjointExpectation(torch.autograd.Function):
                 if matrices:
                     executor.set_runtime_matrices([m.detach() for m in matrices])
                 executor.execute(angles.detach())
-            inputs_grad = _GPUAdjointExpectation._vjp(executor, angles, weights, bool(matrices))
+            inputs_grad = _GPUAdjointExpectation._vjp(executor, angles, weights, ctx.distributed or bool(matrices))
         ctx.generation = executor.generation()
         ctx.reversed = True
         return (None, *inputs_grad)
 
     @staticmethod
-    def _vjp(executor: Any, angles: torch.Tensor, weights: torch.Tensor, has_matrices: bool) -> tuple:
-        if has_matrices:
+    def _vjp(executor: Any, angles: torch.Tensor, weights: torch.Tensor, with_matrix_outputs: bool) -> tuple:
+        if with_matrix_outputs:
             scalars, matrices = executor.adjoint_vjp_with_matrices(angles.detach(), weights, executor.generation())
             return scalars, *matrices
         return (executor.adjoint_vjp_prepared(angles.detach(), weights, executor.generation()),)
