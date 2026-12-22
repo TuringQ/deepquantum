@@ -14,6 +14,84 @@ def double_precision():
     torch.set_default_dtype(previous)
 
 
+@pytest.mark.parametrize(
+    'backend, batched',
+    [('bargmann', False), ('bargmann', True), ('gaussian', True), ('bosonic', False), ('fock', True)],
+)
+def test_deepcopy_after_differentiable_encoding(backend, batched):
+    def build():
+        cir = dqp.QumodeCircuit(1, 'vac', backend=backend, cutoff=8, basis=False)
+        cir.d(0, 1.0)
+        cir.ps(0, encode=True)
+        return cir
+
+    def run(cir, data):
+        cir(data=data)
+        return cir.quadrature_mean(0).real
+
+    x = torch.tensor([[0.2], [0.4]] if batched else [0.2], requires_grad=True)
+    z = torch.tensor([[0.6], [0.8]] if batched else [0.6], requires_grad=True)
+    cir = build()
+    y = run(cir, x)
+    other = deepcopy(cir)
+    snapshot = other.quadrature_mean(0).real
+    torch.testing.assert_close(snapshot, y)
+    assert not snapshot.requires_grad
+    angle = other.operators[1].theta
+    assert angle.is_leaf and angle.requires_grad
+    w = run(other, z)
+
+    # Use fresh circuits at the same cutoff, including the truncation of the Fock displacement.
+    for circuit, data, result in [(cir, x, y), (other, z, w)]:
+        inputs = data.detach().clone().requires_grad_()
+        expected = run(build(), inputs)
+        torch.testing.assert_close(circuit.quadrature_mean(0).real, expected)
+        expected_grad = torch.autograd.grad(expected.sum(), inputs)
+        torch.testing.assert_close(torch.autograd.grad(result.sum(), data), expected_grad)
+        # Both circuits must build fresh graphs after the first backward.
+        torch.testing.assert_close(torch.autograd.grad(run(circuit, data).sum(), data), expected_grad)
+
+
+def test_deepcopy_preserves_shared_parameters_and_gate_bindings():
+    cir = dqp.QumodeCircuit(1, 'vac', backend='gaussian', cutoff=3)
+    cir.d(0, 1.0)
+    cir.add(dqp.PhaseShift(0.2, requires_grad=True))
+    cir.add(dqp.PhaseShift(0.2, requires_grad=True))
+    theta = cir.operators[1].theta
+    cir.operators[2].theta = theta
+    cir.set_hardware_model(dqp.HardwareModel().on(cir.operators[1]).gaussian(mu=0.1, sigma=0))
+    cir(is_prob=True)
+    y = cir.quadrature_mean(0).sum()
+    other = deepcopy(cir)
+    torch.testing.assert_close(other.quadrature_mean(0).sum(), y)
+    copied = other.operators[1].theta
+    assert copied is other.operators[2].theta and copied is not theta
+    with torch.no_grad():
+        copied.fill_(0.4)
+    other()
+    for result, parameter, unrelated in [(y, theta, copied), (other.quadrature_mean(0).sum(), copied, theta)]:
+        phase = 2 * parameter + 0.1
+        torch.testing.assert_close(result, 2 * phase.cos())
+        grad, unused = torch.autograd.grad(result, (parameter, unrelated), allow_unused=True)
+        torch.testing.assert_close(grad, -4 * phase.sin())
+        assert unused is None
+
+
+def test_deepcopy_separates_loss_endpoint_from_new_readout():
+    cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True)
+    cir.d(0, 0.5)
+    cir.loss_t(0, encode=True)
+    cir.d(1, 1.0)
+    t = torch.tensor([0.0], requires_grad=True)
+    cir(data=t)
+    other = deepcopy(cir)
+    phi = torch.tensor(0.35, requires_grad=True)
+    mean = other.quadrature_mean(1, phi=phi).sum()
+    torch.testing.assert_close(torch.autograd.grad(mean, phi)[0], -2 * phi.sin())
+    photons = cir.photon_number_mean_var(0)[0].sum()
+    torch.testing.assert_close(torch.autograd.grad(photons, t)[0], torch.tensor([0.25]))
+
+
 @pytest.mark.parametrize('mcmc', [True, False])
 def test_gaussian_measure_detector_override(mcmc):
     alpha = torch.tensor(0.9)

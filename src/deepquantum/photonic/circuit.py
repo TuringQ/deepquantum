@@ -22,6 +22,7 @@ import deepquantum.photonic as dqp
 
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
+from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -163,6 +164,14 @@ class QumodeCircuit(Operation):
         name: The name of the circuit. Default: ``None``
         mps: Whether to use matrix product state representation. Default: ``False``
         chi: The bond dimension for matrix product state representation. Default: ``None``
+
+    Note:
+        Set ``torch.set_default_dtype(torch.float64)`` before constructing the circuit and its gates
+        to use double precision for Python inputs. An explicit control tensor retains its own precision.
+
+        ``copy.deepcopy(cir)`` keeps the latest output readable as an independent snapshot.
+        Run the copy again to differentiate its output with respect to new data or its own parameters.
+        Parameters shared by several gates remain shared within the copy.
     """
 
     wires: list[int]
@@ -361,6 +370,20 @@ class QumodeCircuit(Operation):
     def _apply(self, fn: Any, recurse: bool = True) -> 'QumodeCircuit':
         self._invalidate_state()
         return super()._apply(fn, recurse=recurse)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'QumodeCircuit':
+        """Copy circuit bindings and saved values without carrying over the original autograd graph."""
+        for module in self.modules():
+            # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
+            if fields := getattr(module, '_loss_fields', None):
+                memo.setdefault(id(fields), [])
+            if isinstance(module, DistributedFockState):
+                # Reset reads the original amplitude list in addition to the registered buffers.
+                for amplitude, _ in module.state:
+                    if isinstance(amplitude, torch.Tensor):
+                        _snapshot_tensor(amplitude, memo, keep_grad=True)
+        outputs = tuple(vars(self).get(name) for name in ('state', '_state_raw', 'state_measured'))
+        return _copy_circuit(self, memo, outputs)
 
     def __add__(self, rhs: 'QumodeCircuit') -> 'QumodeCircuit':
         """Addition of the ``QumodeCircuit``.
@@ -812,7 +835,7 @@ class QumodeCircuit(Operation):
         elif stepwise:
             cov, mean = operators([cov, mean])
         else:
-            sp_mat = self._get_symplectic(operators, cov)
+            sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
             cov = sp_mat @ cov @ sp_mat.mT
             mean = self._get_displacement(mean, operators)
         return [cov.squeeze(0), mean.squeeze(0)]
@@ -1595,6 +1618,8 @@ class QumodeCircuit(Operation):
 
         Note:
             The initial state of the global circuit is always the vacuum state.
+            Homodyne angles are shared by default. With ``use_deepcopy=True``, each step has
+            an independent angle and starts without previous measurement samples.
             Hardware plugins are copied once with ``use_deepcopy`` and remain shared across time steps.
         """
         if self.hardware_model is not None:
@@ -1636,7 +1661,15 @@ class QumodeCircuit(Operation):
                 cir.add(op_tdm, encode=encode)
                 operation_map[op_location].append(op_tdm)
             for j, op_m in enumerate(self.measurements):
-                op_m_tdm = deepcopy(op_m) if use_deepcopy else copy(op_m)
+                if use_deepcopy:
+                    memo = {}
+                    for buffer in op_m.buffers():
+                        _snapshot_tensor(buffer, memo, keep_grad=True)
+                    if op_m.samples is not None:
+                        memo[id(op_m.samples)] = None
+                    op_m_tdm = deepcopy(op_m, memo)
+                else:
+                    op_m_tdm = copy(op_m)
                 op_m_tdm.nmode = nmode
                 op_m_tdm.wires = [spatial_wires[wire] for wire in op_m.wires]
                 cir.add(op_m_tdm)
@@ -1753,7 +1786,7 @@ class QumodeCircuit(Operation):
         if model is not None:
             u = model._apply_io_plugins(u, run, 'output')
         if u is None:
-            return torch.eye(self.nmode, dtype=torch.cfloat)
+            return torch.eye(self.nmode, dtype=_default_complex_dtype())
         else:
             return u
 
@@ -1772,11 +1805,16 @@ class QumodeCircuit(Operation):
                 raise ValueError(
                     'A circuit containing channels has no symplectic-only representation; call the circuit.'
                 )
-            s = op.get_symplectic() if s is None else op.get_symplectic() @ s
+            matrix = op.get_symplectic()
+            if s is None:
+                s = matrix
+            else:
+                matrix, s = _promote_pair(matrix, s)
+                s = matrix @ s
         if s is None:
             nquad = 2 * self._nmode_tdm
             if cov is None:
-                return torch.eye(nquad, dtype=torch.float)
+                return torch.eye(nquad)
             return torch.eye(nquad, dtype=cov.dtype, device=cov.device)
         return s
 
@@ -1806,10 +1844,12 @@ class QumodeCircuit(Operation):
                 continue
             if isinstance(op, Channel):
                 matrix_x, _ = op.update_transform_xy()
+                matrix_x, mean = _promote_pair(matrix_x, mean)
                 indices = torch.tensor(op.wires + [wire + nmode for wire in op.wires], device=mean.device)
-                mean = mean.index_copy(-2, indices, matrix_x.to(mean.dtype) @ mean.index_select(-2, indices))
+                mean = mean.index_copy(-2, indices, matrix_x @ mean.index_select(-2, indices))
             else:
-                mean = op.get_symplectic().to(mean.dtype) @ mean + op.get_displacement()
+                matrix, mean = _promote_pair(op.get_symplectic(), mean)
+                mean = matrix @ mean + op.get_displacement()
         return mean
 
     def _get_permanent_norms(self, init_state: torch.Tensor, final_state: torch.Tensor) -> torch.Tensor:

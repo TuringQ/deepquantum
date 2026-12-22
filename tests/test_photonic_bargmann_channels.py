@@ -160,8 +160,16 @@ def test_bargmann_loop_join_preserves_interleaved_density_axes_and_gradients():
     torch.testing.assert_close(actual_grad, expected_grad)
 
 
-@pytest.mark.parametrize('density, detector', [(False, 'pnrd'), (True, 'pnrd'), (True, 'threshold')])
-def test_bargmann_loop_conditioning_matches_unrolled(density, detector):
+@pytest.mark.parametrize(
+    'density, detector, vacuum_dtype',
+    [
+        (False, 'pnrd', torch.double),
+        (True, 'pnrd', torch.double),
+        (True, 'threshold', torch.double),
+        (True, 'threshold', torch.float),
+    ],
+)
+def test_bargmann_loop_conditioning_matches_unrolled(density, detector, vacuum_dtype):
     cir = dq.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=density)
     cir.s(0, encode=True)
     cir.delay(0, ntau=2, inputs=[0.4, 0.1])
@@ -169,6 +177,8 @@ def test_bargmann_loop_conditioning_matches_unrolled(density, detector):
         cir.opa(0, r=0.15, theta=0.2, loss=0.3)
         cir.set_hardware_model(dqp.HardwareModel().delay().bs_theta().after.loss(t=0.9))
     cir.double()
+    # Each step can inject a single-precision vacuum alongside double-precision loop memory.
+    cir.init_state.to(vacuum_dtype)
     data = torch.tensor([[0.3, 0.2], [0.25, -0.1], [0.2, 0.4]], dtype=torch.double, requires_grad=True)
     memory = None
     outcomes = [1, 0, 1]

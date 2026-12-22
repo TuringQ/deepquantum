@@ -9,6 +9,36 @@ from deepquantum.photonic.qmath import product_factorial, sample_homodyne_fock
 from deepquantum.qmath import evolve_state
 
 
+@pytest.mark.parametrize('backend', ['fock', 'bargmann'])
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_fock_amplitude_list_precision_and_gradient(backend, den_mat, request):
+    previous = torch.get_default_dtype()
+    request.addfinalizer(lambda: torch.set_default_dtype(previous))
+    torch.set_default_dtype(torch.float32)
+    t = torch.tensor(0.35, dtype=torch.double, requires_grad=True)
+    state = [(t.cos(), [0]), (t.sin(), [1])]
+    cir = dq.QumodeCircuit(1, state, backend=backend, basis=False, cutoff=2, den_mat=den_mat)
+    cir()
+    mean = cir.quadrature_mean(0).real.squeeze()
+    torch.testing.assert_close(mean, (2 * t).sin(), atol=1e-12, rtol=0)
+    torch.testing.assert_close(torch.autograd.grad(mean, t)[0], 2 * (2 * t).cos(), atol=1e-12, rtol=0)
+
+
+def test_fock_amplitude_list_device_and_promotion(request):
+    previous = torch.get_default_dtype()
+    request.addfinalizer(lambda: torch.set_default_dtype(previous))
+    torch.set_default_dtype(torch.double)
+    a = torch.tensor(0.6, dtype=torch.float32)
+    b = torch.tensor(0.8j, dtype=torch.cfloat)
+    with torch.device('meta'):
+        state = dq.FockState([(a, [0]), (b, [1])], basis=False)
+    torch.testing.assert_close(state.state[0], torch.stack([a, b]))
+    mixed = dq.FockState([(a, [0]), (0.8j, [1])], basis=False)
+    torch.testing.assert_close(mixed.state[0], torch.stack([a, torch.tensor(0.8j)]), atol=1e-12, rtol=0)
+    with pytest.raises(ValueError, match='same device'):
+        dq.FockState([(a, [0]), (b.to('meta'), [1])], basis=False)
+
+
 @pytest.mark.parametrize('convention,value', [('t', 0.64), ('theta', 4.0), ('theta', -0.72), ('theta', 0.0)])
 def test_photon_loss_density_coherences_match_kraus(convention, value):
     cutoff = 4

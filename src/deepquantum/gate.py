@@ -11,7 +11,7 @@ from .distributed import dist_many_ctrl_one_targ_gate, dist_one_targ_gate, dist_
 from .operation import Gate
 from .qmath import evolve_state, inverse_permutation, is_unitary, multi_kron, svd
 from .state import DistributedQubitState
-from .utils import apply_complex_fix
+from .utils import _as_real_tensor, _default_complex_dtype, _matmul, _tensor_from_values, apply_complex_fix
 
 if TYPE_CHECKING:
     from .qpd import MoveQPD
@@ -388,9 +388,7 @@ class ParametricSingleGate(SingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 4 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local unitary matrix."""
@@ -479,9 +477,7 @@ class ParametricDoubleGate(DoubleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 4 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local unitary matrix."""
@@ -583,17 +579,13 @@ class U3Gate(ParametricSingleGate):
             theta = inputs[0]
             phi = inputs[1]
             lambd = inputs[2]
-        if not isinstance(theta, (torch.Tensor, nn.Parameter)):
-            theta = torch.tensor(theta, dtype=torch.float)
-        if not isinstance(phi, (torch.Tensor, nn.Parameter)):
-            phi = torch.tensor(phi, dtype=torch.float)
-        if not isinstance(lambd, (torch.Tensor, nn.Parameter)):
-            lambd = torch.tensor(lambd, dtype=torch.float)
-        return theta, phi, lambd
+        return _as_real_tensor(theta), _as_real_tensor(phi), _as_real_tensor(lambd)
 
     def get_matrix(self, theta: Any, phi: Any, lambd: Any) -> torch.Tensor:
         """Get the local unitary matrix."""
         theta, phi, lambd = self.inputs_to_tensor([theta, phi, lambd])
+        if not theta.dtype == phi.dtype == lambd.dtype:
+            theta, phi, lambd = torch.stack([theta, phi, lambd]).unbind()
         cos_t = torch.cos(theta / 2) + 0j
         sin_t = torch.sin(theta / 2) + 0j
         e_il = torch.exp(1j * lambd)
@@ -621,9 +613,7 @@ class U3Gate(ParametricSingleGate):
 
     def get_derivative(self, inputs: Any) -> torch.Tensor:
         """Get the derivatives of the local unitary matrix."""
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        inputs = inputs.reshape(self.npara)
+        inputs = _as_real_tensor(inputs).reshape(self.npara)
         du_dx = jacobian(self._real_wrapper, inputs).permute(3, 0, 1, 2)
         return du_dx[..., 0] + du_dx[..., 1] * 1j
 
@@ -730,9 +720,7 @@ class PhaseShift(ParametricSingleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Get the local unitary matrix."""
@@ -786,7 +774,7 @@ class Identity(Gate):
             den_mat=den_mat,
             tsr_mode=tsr_mode,
         )
-        self.register_buffer('matrix', torch.eye(2**self.nqubit, dtype=torch.cfloat))
+        self.register_buffer('matrix', torch.eye(2**self.nqubit, dtype=_default_complex_dtype()))
 
     def get_unitary(self) -> torch.Tensor:
         """Get the global unitary matrix."""
@@ -838,7 +826,7 @@ class PauliX(SingleGate):
             den_mat=den_mat,
             tsr_mode=tsr_mode,
         )
-        self.register_buffer('matrix', torch.tensor([[0, 1], [1, 0]], dtype=torch.cfloat))
+        self.register_buffer('matrix', torch.tensor([[0, 1], [1, 0]], dtype=_default_complex_dtype()))
 
     def _qasm(self) -> str:
         if self.condition:
@@ -992,7 +980,7 @@ class PauliZ(SingleGate):
             den_mat=den_mat,
             tsr_mode=tsr_mode,
         )
-        self.register_buffer('matrix', torch.tensor([[1, 0], [0, -1]], dtype=torch.cfloat))
+        self.register_buffer('matrix', torch.tensor([[1, 0], [0, -1]], dtype=_default_complex_dtype()))
 
     def _qasm(self) -> str:
         if self.condition:
@@ -1066,7 +1054,7 @@ class Hadamard(SingleGate):
             den_mat=den_mat,
             tsr_mode=tsr_mode,
         )
-        self.register_buffer('matrix', torch.tensor([[1, 1], [1, -1]], dtype=torch.cfloat) / 2**0.5)
+        self.register_buffer('matrix', torch.tensor([[1, 1], [1, -1]], dtype=_default_complex_dtype()) / 2**0.5)
         # MBQC
         self.nancilla = 1
 
@@ -1838,7 +1826,7 @@ class CombinedSingleGate(SingleGate):
         """Get the local unitary matrix."""
         matrix = None
         for gate in self.gates:
-            matrix = gate.update_matrix() if matrix is None else gate.update_matrix() @ matrix
+            matrix = gate.update_matrix() if matrix is None else _matmul(gate.update_matrix(), matrix)
         return matrix
 
     def update_matrix(self) -> torch.Tensor:
@@ -1849,9 +1837,7 @@ class CombinedSingleGate(SingleGate):
 
     def get_derivative(self, inputs: Any) -> torch.Tensor:
         """Get the derivatives of the local unitary matrix."""
-        if not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        inputs = inputs.reshape(self.npara)
+        inputs = _as_real_tensor(inputs).reshape(self.npara)
         derivatives = []
         count = 0
         for gate in self.gates:
@@ -1877,7 +1863,7 @@ class CombinedSingleGate(SingleGate):
         gate.den_mat = self.den_mat
         gate.tsr_mode = self.tsr_mode
         self.gates.append(gate)
-        self.matrix = gate.matrix @ self.matrix
+        self.matrix = _matmul(gate.matrix, self.matrix)
         self.npara += gate.npara
 
     def inverse(self) -> 'CombinedSingleGate':
@@ -2448,9 +2434,7 @@ class ReconfigurableBeamSplitter(ParametricDoubleGate):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Get the local unitary matrix."""
@@ -2774,7 +2758,7 @@ class UAnyGate(ArbitraryGate):
             name=name, nqubit=nqubit, wires=wires, minmax=minmax, controls=controls, den_mat=den_mat, tsr_mode=tsr_mode
         )
         if not isinstance(unitary, torch.Tensor):
-            unitary = torch.tensor(unitary, dtype=torch.cfloat).reshape(-1, 2 ** len(self.wires))
+            unitary = _tensor_from_values(unitary, _default_complex_dtype()).reshape(-1, 2 ** len(self.wires))
         assert unitary.dtype in (torch.cfloat, torch.cdouble)
         assert unitary.shape[-1] == unitary.shape[-2] == 2 ** len(self.wires)
         assert is_unitary(unitary)
@@ -2829,9 +2813,7 @@ class LatentGate(ArbitraryGate):
         """Convert inputs to torch.Tensor."""
         if inputs is None:
             inputs = torch.randn(2 ** len(self.wires), 2 ** len(self.wires))
-        elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs.reshape(2 ** len(self.wires), 2 ** len(self.wires))
+        return _as_real_tensor(inputs).reshape(2 ** len(self.wires), 2 ** len(self.wires))
 
     def get_matrix(self, inputs: Any) -> torch.Tensor:
         """Get the local unitary matrix."""
@@ -2972,10 +2954,10 @@ class HamiltonianGate(ArbitraryGate):
                     wire = int(wire)
                     key = key.lower()
                     lst[wire] = pauli_dict[key]
-                if ham_tsr is None:
-                    ham_tsr = multi_kron(lst[minmax[0] : minmax[1] + 1]) * coeff
-                else:
-                    ham_tsr += multi_kron(lst[minmax[0] : minmax[1] + 1]) * coeff
+                if isinstance(coeff, torch.Tensor):
+                    coeff = coeff.reshape(1)
+                term = multi_kron(lst[minmax[0] : minmax[1] + 1]) * coeff
+                ham_tsr = term if ham_tsr is None else ham_tsr + term
         elif not isinstance(ham, torch.Tensor):
             ham_tsr = torch.tensor(ham, dtype=self.x.dtype, device=self.x.device)
         else:
@@ -2983,14 +2965,13 @@ class HamiltonianGate(ArbitraryGate):
         assert torch.allclose(ham_tsr, ham_tsr.mH)
         if t is None:
             t = torch.rand(1)[0]
-        elif not isinstance(t, (torch.Tensor, nn.Parameter)):
-            t = torch.tensor(t, dtype=torch.float)
-        return ham_tsr, t
+        return ham_tsr, _as_real_tensor(t)
 
     def get_matrix(self, hamiltonian: Any, t: Any) -> torch.Tensor:
         """Get the local unitary matrix."""
         ham, t = self.inputs_to_tensor([hamiltonian, t])
-        matrix = torch.linalg.matrix_exp(-1j * ham * t)
+        # A zero-dimensional time would be cast to the precision of the Hamiltonian.
+        matrix = torch.linalg.matrix_exp(-1j * ham * t.reshape(1))
         return matrix
 
     def update_matrix(self) -> torch.Tensor:
@@ -3007,9 +2988,7 @@ class HamiltonianGate(ArbitraryGate):
 
     def get_derivative(self, t: Any) -> torch.Tensor:
         """Get the derivative of the local unitary matrix."""
-        if not isinstance(t, torch.Tensor):
-            t = torch.tensor(t, dtype=torch.float)
-        t = t.squeeze()
+        t = _as_real_tensor(t).squeeze()
         du_dx = jacobian(self._real_wrapper, t)
         return du_dx[..., 0] + du_dx[..., 1] * 1j
 

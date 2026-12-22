@@ -14,6 +14,7 @@ from torch.utils._pytree import register_pytree_node
 
 import deepquantum.photonic as dqp
 
+from ..utils import _default_complex_dtype
 from .bargmann import BargmannPolyExp
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import QumodeCircuit
@@ -891,7 +892,7 @@ class _SubmodeCircuit(QumodeCircuit):
         gates = ((op, op) for op in self.parent.operators)
         state = self._apply_optics(state, run, self.parent.wires, gates)
         if state is None:
-            state = torch.eye(self.nmode, dtype=torch.cfloat)
+            state = torch.eye(self.nmode, dtype=_default_complex_dtype())
         return state
 
     def _prepare_photons(self, state: _OpticalState | None, run: _HardwareRun) -> _OpticalState | None:

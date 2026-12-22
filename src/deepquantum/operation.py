@@ -8,9 +8,9 @@ import torch
 from torch import nn, vmap
 
 from .distributed import dist_many_targ_gate
-from .qmath import evolve_den_mat, evolve_state, inverse_permutation, state_to_tensors
+from .qmath import _promote_sites, evolve_den_mat, evolve_state, inverse_permutation, state_to_tensors
 from .state import DistributedQubitState, MatrixProductState
-from .utils import _check_wire_range, _wire_indices, apply_complex_fix
+from .utils import _as_real_tensor, _check_wire_range, _matmul, _promote_pair, _wire_indices, apply_complex_fix
 
 
 class Operation(nn.Module):
@@ -178,7 +178,7 @@ class Gate(Operation):
 
     def op_state(self, x: torch.Tensor) -> torch.Tensor:
         """Perform a forward pass for state vectors."""
-        matrix = self.update_matrix()
+        x, matrix = _promote_pair(x, self.update_matrix())
         x = self.op_state_base(x, matrix) if self.controls == [] else self.op_state_control(x, matrix)
         if not self.tsr_mode:
             x = self.vector_rep(x).squeeze(0)
@@ -208,7 +208,7 @@ class Gate(Operation):
 
     def op_den_mat(self, x: torch.Tensor) -> torch.Tensor:
         """Perform a forward pass for density matrices."""
-        matrix = self.update_matrix()
+        x, matrix = _promote_pair(x, self.update_matrix())
         x = self.op_den_mat_base(x, matrix) if self.controls == [] else self.op_den_mat_control(x, matrix)
         if not self.tsr_mode:
             x = self.matrix_rep(x).squeeze(0)
@@ -322,8 +322,11 @@ class Gate(Operation):
     def _qasm(self) -> str:
         return self._qasm_customized(self.name)
 
-    def get_mpo(self) -> tuple[list[torch.Tensor], int]:
+    def get_mpo(self, dtype: torch.dtype | None = None) -> tuple[list[torch.Tensor], int]:
         r"""Convert gate to MPO form with identities at empty sites.
+
+        Args:
+            dtype: Optional state dtype. Promote the gate to the common precision before the QR decomposition.
 
         Note:
             If sites are not adjacent, insert identities in the middle, i.e.,
@@ -355,6 +358,8 @@ class Gate(Operation):
         gate_copy.wires = index_local[: len(gate_copy.wires)]
         gate_copy.controls = index_local[len(gate_copy.wires) :]
         u = gate_copy.get_unitary()
+        if dtype is not None and u.dtype != dtype:
+            u = u.to(torch.promote_types(u.dtype, dtype))
         # transform gate from (out1, out2, ..., in1, in2 ...) to (out1, in1, out2, in2, ...)
         order = list(np.arange(2 * nindex).reshape((2, nindex)).T.flatten())
         u = u.reshape([2] * 2 * nindex).permute(order).reshape([4] * nindex)
@@ -376,7 +381,8 @@ class Gate(Operation):
 
     def op_mps(self, mps: MatrixProductState) -> MatrixProductState:
         """Perform a forward pass for the ``MatrixProductState``."""
-        mpo_tensors, left = self.get_mpo()
+        sites = mps.tensors
+        mpo_tensors, left = self.get_mpo(sites[0].dtype)
         right = left + len(mpo_tensors) - 1
         diff_left = abs(left - mps.center)
         diff_right = abs(right - mps.center)
@@ -388,7 +394,8 @@ class Gate(Operation):
             end1 = right
             end2 = left
         wires = list(range(left, right + 1))
-        out = MatrixProductState(nsite=mps.nsite, state=mps.tensors, chi=mps.chi, normalize=mps.normalize)
+        sites, mpo_tensors = _promote_sites(sites, mpo_tensors)
+        out = MatrixProductState(nsite=mps.nsite, state=sites, chi=mps.chi, normalize=mps.normalize)
         out.center = mps.center
         out.center_orthogonalization(end1, dc=-1, normalize=out.normalize)
         out.apply_mpo(mpo_tensors, wires)
@@ -430,7 +437,7 @@ class Layer(Operation):
         """Get the global unitary matrix."""
         u = None
         for gate in self.gates:
-            u = gate.get_unitary() if u is None else gate.get_unitary() @ u
+            u = gate.get_unitary() if u is None else _matmul(gate.get_unitary(), u)
         return u
 
     def init_para(self, inputs: Any = None) -> None:
@@ -556,9 +563,7 @@ class Channel(Operation):
             inputs = inputs[0]
         if inputs is None:
             inputs = torch.rand(1)[0] * torch.pi
-        elif not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        return inputs
+        return _as_real_tensor(inputs)
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Update the local Kraus matrices acting on density matrices."""
@@ -581,7 +586,7 @@ class Channel(Operation):
 
     def op_den_mat(self, x: torch.Tensor) -> torch.Tensor:
         """Perform a forward pass for density matrices."""
-        matrix = self.update_matrix()
+        x, matrix = _promote_pair(x, self.update_matrix())
         x = vmap(evolve_den_mat, in_dims=(None, 0, None, None))(x, matrix, self.nqubit, self.wires).sum(0)
         if not self.tsr_mode:
             x = self.matrix_rep(x).squeeze(0)

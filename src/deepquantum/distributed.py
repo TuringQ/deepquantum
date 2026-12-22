@@ -1,6 +1,7 @@
 """Distributed operations"""
 
 from collections import Counter
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -9,6 +10,20 @@ from .bitmath import all_bits_are_one, flip_bit, flip_bits, get_bit, get_bit_mas
 from .communication import comm_exchange_arrays, comm_get_world_size
 from .qmath import block_sample, evolve_state, measure
 from .state import DistributedQubitState
+from .utils import _matmul
+
+if TYPE_CHECKING:
+    from .photonic.state import DistributedFockState
+
+
+def _promote_distributed(state: 'DistributedQubitState | DistributedFockState', matrix: torch.Tensor) -> torch.Tensor:
+    """Match amplitudes, receive buffer and gate on every rank, including inactive controls."""
+    if matrix.dtype != state.amps.dtype:
+        dtype = torch.promote_types(state.amps.dtype, matrix.dtype)
+        matrix = matrix.to(dtype)
+        if state.amps.dtype != dtype:
+            state.to(matrix.real.dtype)
+    return matrix
 
 
 # The 0-th qubit is the rightmost in a ket for the `target`
@@ -59,6 +74,7 @@ def dist_one_targ_gate(state: DistributedQubitState, target: int, matrix: torch.
 
     See https://arxiv.org/abs/2311.01512 Alg.6
     """
+    matrix = _promote_distributed(state, matrix)
     nqubit_local = state.log_num_amps_per_node
     if target < nqubit_local:
         state.amps = local_gate(state.amps, [target], matrix)
@@ -78,6 +94,7 @@ def dist_many_ctrl_one_targ_gate(
 
     See https://arxiv.org/abs/2311.01512 Alg.7
     """
+    matrix = _promote_distributed(state, matrix)
     prefix_ctrls = []
     suffix_ctrls = []
     nqubit_local = state.log_num_amps_per_node
@@ -190,6 +207,7 @@ def dist_many_targ_gate(
     nqubit_local = state.log_num_amps_per_node
     nt = len(targets)
     assert nt <= nqubit_local
+    matrix = _promote_distributed(state, matrix)
     if max(targets) < nqubit_local:
         state.amps = local_gate(state.amps, targets, matrix)
         # comm_exchange_arrays(state.amps, state.buffer, None)
@@ -312,7 +330,7 @@ def measure_dist(
 def inner_product_dist(bra: DistributedQubitState, ket: DistributedQubitState) -> torch.Tensor:
     """Get the inner product of two distributed state vectors."""
     world_size = comm_get_world_size()
-    value = bra.amps.conj() @ ket.amps
+    value = _matmul(bra.amps.conj(), ket.amps)
     if world_size > 1:
         dist.all_reduce(value, dist.ReduceOp.SUM)
     return value

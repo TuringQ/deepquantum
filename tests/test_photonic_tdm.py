@@ -17,6 +17,54 @@ def test_tdm_output_wires():
     assert torch.equal(output_wires, torch.tensor([[2, 6], [7, 8], [9, 10]]))
 
 
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_global_circuit_copies_differentiable_homodyne_angles(dtype):
+    phi = torch.tensor(0.3, dtype=dtype, requires_grad=True)
+    circuit = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    circuit.s(0, 0.45, 0.1)
+    circuit.delay(0, ntau=1, inputs=[0.4, 0.2])
+    circuit.homodyne(0, phi)
+    circuit.to(dtype)
+
+    def condition(unrolled):
+        state = unrolled()
+        for measurement, sample in zip(unrolled.measurements, [0.12, -0.17], strict=True):
+            state = measurement(state, samples=sample)
+        return state
+
+    shared = circuit.global_circuit(2)
+    copied = circuit.global_circuit(2, use_deepcopy=True)
+    expected = condition(shared)
+    actual = condition(copied)
+    torch.testing.assert_close(actual, expected)
+    first, second = (m.phi for m in copied.measurements)
+    assert first.is_leaf and second.is_leaf
+    original, g1, g2 = torch.autograd.grad(actual[0].sum() + actual[1].sum(), (phi, first, second), allow_unused=True)
+    assert original is None
+    (grad,) = torch.autograd.grad(expected[0].sum() + expected[1].sum(), phi)
+    assert grad.abs() > 1e-6
+    torch.testing.assert_close((g1 + g2).squeeze(), grad)
+    with torch.no_grad():
+        first.fill_(0.9)
+    torch.testing.assert_close(second.squeeze(), phi)
+    torch.testing.assert_close(phi, phi.new_tensor(0.3))
+
+
+def test_homodyne_samples_on_copy_and_unroll():
+    circuit = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    circuit.s2([0, 1], 0.45, 0.1)
+    circuit.homodyne(0, 0.3)
+    sample = torch.tensor(0.12, requires_grad=True)
+    _, mean = circuit.measurements[0](circuit(), samples=sample)
+    saved = deepcopy(circuit).measurements[0].samples
+    torch.testing.assert_close(saved.squeeze(), sample)
+    assert not saved.requires_grad
+    copied = circuit.global_circuit(2, use_deepcopy=True)
+    assert all(m.samples is None for m in copied.measurements)
+    torch.testing.assert_close(circuit.measurements[0].samples.squeeze(), sample)
+    assert torch.autograd.grad(mean.sum(), sample)[0].abs() > 1e-6
+
+
 def test_tdm_substate_matches_global_circuit():
     circuit = dq.QumodeCircuit(2, init_state='vac', backend='gaussian')
     circuit.s(0, r=0.2)

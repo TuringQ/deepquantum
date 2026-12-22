@@ -127,6 +127,20 @@ def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
     torch.testing.assert_close(actual, expected.reshape_as(actual) if backend == 'fock' else expected)
 
 
+def test_gkp_mixed_angle_precision_and_gradient():
+    def mean(theta):
+        cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+        cir.gkp(0, theta=theta, phi=0.3, epsilon=0.3, amp_cutoff=0.025)
+        cir()
+        return cir.photon_number_mean_var()[0].sum()
+
+    theta = torch.tensor(0.35, dtype=torch.float32, requires_grad=True)
+    value = mean(theta)
+    torch.testing.assert_close(value, mean(theta.item()), atol=1e-12, rtol=0)
+    slope = (mean(theta.item() + 1e-6) - mean(theta.item() - 1e-6)) / 2e-6
+    torch.testing.assert_close(torch.autograd.grad(value, theta)[0], slope.float())
+
+
 @pytest.mark.parametrize('state', ['cat', 'gkp'])
 @pytest.mark.parametrize('backend', ['gaussian', 'fock', 'bargmann', 'bosonic'])
 def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):

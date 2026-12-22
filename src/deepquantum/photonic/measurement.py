@@ -10,6 +10,7 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 
 import deepquantum.photonic as dqp
 
+from ..utils import _as_real_tensor, _default_complex_dtype
 from .channel import PhotonLoss
 from .gate import Displacement, PhaseShift
 from .operation import Operation, evolve_den_mat, evolve_state
@@ -52,7 +53,7 @@ class Generaldyne(Operation):
         super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         if cov_m is not None:
             if not isinstance(cov_m, torch.Tensor):
-                cov_m = torch.tensor(cov_m, dtype=torch.float).reshape(2 * nwire, 2 * nwire)
+                cov_m = _as_real_tensor(cov_m).reshape(2 * nwire, 2 * nwire)
             assert cov_m.shape[-2] == cov_m.shape[-1] == 2 * nwire, 'The size of cov_m does not match the wires'
         self.register_buffer('cov_m', cov_m)
         self.samples = None
@@ -189,9 +190,7 @@ class Homodyne(Generaldyne):
         """Convert inputs to torch.Tensor."""
         if inputs is None:
             inputs = torch.rand(len(self.wires)) * 2 * torch.pi
-        elif not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float)
-        inputs = inputs.reshape(-1)
+        inputs = _as_real_tensor(inputs).reshape(-1)
         assert len(inputs) == len(self.wires)
         return inputs
 
@@ -313,10 +312,9 @@ class GeneralBosonic(Operation):
         if cutoff is None:
             cutoff = 2
         super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff)
-        if not isinstance(cov, torch.Tensor):
-            cov = torch.tensor(cov, dtype=torch.float)
+        cov = _as_real_tensor(cov)
         if not isinstance(weight, torch.Tensor):
-            weight = torch.tensor(weight, dtype=torch.cfloat)
+            weight = torch.tensor(weight, dtype=_default_complex_dtype())
         cov = cov.reshape(-1, 2 * nwire, 2 * nwire)
         weight = weight.reshape(-1)
         ncomb = weight.shape[-1]

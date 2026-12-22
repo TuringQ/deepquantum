@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from ..communication import comm_exchange_arrays
-from ..distributed import get_local_targets
+from ..distributed import _promote_distributed, get_local_targets
 from ..qmath import block_sample, decimal_to_list, evolve_state, inverse_permutation, list_to_decimal
 from .state import DistributedFockState, FockState
 
@@ -87,6 +87,7 @@ def dist_gate(state: DistributedFockState, targets: list[int], matrix: torch.Ten
     """Apply a gate to a distributed Fock state tensor."""
     nt = len(targets)
     assert nt <= state.nmode_local
+    matrix = _promote_distributed(state, matrix)
     if max(targets) < state.nmode_local:
         state.amps = local_gate(state.amps, targets, matrix)
     else:

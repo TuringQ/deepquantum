@@ -73,6 +73,7 @@ from .qmath import (
 )
 from .qpd import SingleGateQPD
 from .state import DistributedQubitState, MatrixProductState, QubitState
+from .utils import _copy_circuit, _matmul, dtype_map
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -100,6 +101,13 @@ class QubitCircuit(Operation):
 
     Raises:
         AssertionError: If the type or dimension of ``init_state`` does not match ``nqubit`` or ``den_mat``.
+
+    Note:
+        Set ``torch.set_default_dtype(torch.float64)`` before constructing the circuit and its gates
+        to use double precision for Python inputs. An explicit tensor retains its own precision.
+
+        ``copy.deepcopy(cir)`` preserves the latest output as an independent snapshot.
+        Run the copy again to differentiate its output with respect to new data or its own parameters.
     """
 
     def __init__(
@@ -150,6 +158,11 @@ class QubitCircuit(Operation):
                 self.chi = self.init_state.chi
             else:
                 self.init_state = QubitState(nqubit=self.nqubit, state=init_state, den_mat=self.den_mat)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'QubitCircuit':
+        """Copy the circuit, including MPS sites and tensor-valued Hamiltonian coefficients."""
+        terms = [gate.ham_lst for gate in self.operators if isinstance(gate, HamiltonianGate)]
+        return _copy_circuit(self, memo, self.state, terms)
 
     def __add__(self, rhs: 'QubitCircuit') -> 'QubitCircuit':
         """Addition of the ``QubitCircuit``.
@@ -474,11 +487,12 @@ class QubitCircuit(Operation):
         for op in self.operators:
             if isinstance(op, Barrier):
                 continue
-            u = op.get_unitary() if u is None else op.get_unitary() @ u
+            u = op.get_unitary() if u is None else _matmul(op.get_unitary(), u)
         if u is None:
-            return torch.eye(2**self.nqubit, dtype=torch.cfloat)
-        else:
-            return u
+            initial = next(self.init_state.buffers())
+            dtype = dtype_map.get(initial.dtype, initial.dtype)
+            return torch.eye(2**self.nqubit, dtype=dtype, device=initial.device)
+        return u
 
     def get_amplitude(self, bits: str) -> torch.Tensor:
         """Get the amplitude for the given bit string.
