@@ -15,7 +15,6 @@ from torch.utils._pytree import register_pytree_node
 import deepquantum.photonic as dqp
 
 from ..utils import _default_complex_dtype
-from .bargmann import BargmannPolyExp
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
 from .gate import Barrier, UAnyGate
@@ -408,7 +407,7 @@ def _bargmann_lo_state(result: SubmodeResult, wires: list[int], lo: Any) -> Barg
         state = state.to_dm()
         poly = state.polyexp.expand_batch(max(len(weight), state.polyexp.batch_size))
         coeff = poly.coeff_c * weight.reshape(-1, *([1] * (poly.coeff_c.ndim - 1)))
-        state = state._new(BargmannPolyExp._from_tensors(poly.mat_a, poly.vec_b, coeff))
+        state = state._with_tensors(poly.mat_a, poly.vec_b, coeff)
     return state
 
 

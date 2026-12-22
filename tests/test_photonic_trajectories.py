@@ -190,6 +190,91 @@ def test_four_submode_pnr_tail(monkeypatch, device, dtype):
         assert below <= u < below + math.comb(count + 3, 3) * (1 - q) ** 4 * q**count
 
 
+@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.double), ('cpu', torch.float), ('mps', torch.float)])
+def test_four_submode_pnr_conditional_state_and_next_count(monkeypatch, device, dtype):
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    r = torch.tensor(0.7, dtype=dtype, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True, cutoff=2)
+    cir.s2([0, 1], r, 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
+    cir.to(dtype).to(device)
+    cir()
+    monkeypatch.setattr(torch, 'rand', lambda size, **kw: torch.full(size, 0.995, **kw))
+    records, state, prob = cir.measure(1, wires=1, with_state=True, with_prob=True)
+    assert records.item() == 9
+    assert state.nmode == 4 and state.den_mat
+    selected, weight = cir.post_select(1, 9)
+    both, empty, joint = cir.measure(1, wires=[1, 0], with_state=True, with_prob=True)
+    assert both.tolist() == [[[9, 9]]] and empty is None
+    # All C(12, 3) occupations of the retained modes have equal weights and sum to nine.
+    q = r.tanh().square()
+    expected = math.comb(12, 3) * (1 - q) ** 4 * q**9
+    diagonal = r.new_tensor([math.comb(11 - k, 2) / math.comb(12, 3) for k in range(10)])
+    for branch in (selected, state):
+        torch.testing.assert_close(branch.norm(), torch.ones_like(weight))
+        rho = branch.partial_trace([1, 2, 3]).to_fock(10)[0]
+        torch.testing.assert_close(rho, diagonal.diag().to(rho.dtype))
+    for p in (prob, weight, joint):
+        torch.testing.assert_close(p.squeeze(), expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(p, r, retain_graph=True), torch.autograd.grad(expected, r, retain_graph=True)
+        )
+
+
+def test_spatial_pnr_conditional_matrix_and_evolution():
+    # Interference and loss leave off-diagonal elements on the two unmeasured modes.
+    r = torch.tensor(0.41, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True, cutoff=3)
+    cir.s2([0, 1], r, 0.31)
+    cir.bs([0, 1], [0.21, 0.45])
+    cir.d(0, 0.32, 0.27)
+    cir.loss_t(1, 0.8)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0, 0.6]))
+    cir.double()
+    full = cir().to_joint().to_fock(3)
+    state, _ = cir.post_select(1, 2, normalize=False)
+    ref = sum(full[:, :, :, j, 2 - j, :, :, j, 2 - j] for j in range(3))
+    torch.testing.assert_close(state.to_fock(3), ref)
+    # Send the unnormalized posterior through an encoded phase shift and differentiate a coherence.
+    phase = torch.tensor([[0.12], [0.74]], dtype=torch.double, requires_grad=True)
+    follow = dq.QumodeCircuit(2, state, backend='bargmann', den_mat=True)
+    follow.ps(0, encode=True)
+    follow.double()
+    actual = follow(phase).to_fock(3)
+    n = torch.arange(3)
+    rotation = torch.exp(1j * phase * n)
+    expected = ref * rotation[:, :, None, None, None] * rotation[:, None, None, :, None].conj()
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-13)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.real.sum(), (r, phase), retain_graph=True),
+        torch.autograd.grad(expected.real.sum(), (r, phase)),
+    )
+
+
+def test_spatial_pnr_vacuum_after_nonzero_count_and_joint_budget(monkeypatch):
+    # The last port is vacuum. Its only bin must retain the probability of the first event.
+    r = torch.tensor(0.55, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(3, 'vac', backend='bargmann', den_mat=True)
+    cir.s2([0, 1], r, 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0, 1.0]))
+    cir.double()
+    cir()
+    monkeypatch.setattr(torch, 'rand', lambda size, **kw: torch.full(size, 0.9, **kw))
+    ((event, (_, probability)),) = cir.measure(1, wires=[1, 2], with_prob=True).items()
+    assert event.state.tolist() == [2, 0]
+    q = r.tanh().square()
+    expected = 3 * (1 - q).square() * q.square()
+    torch.testing.assert_close(probability, expected)
+    torch.testing.assert_close(torch.autograd.grad(probability, r), torch.autograd.grad(expected, r))
+    # The two one-port series fit separately. The joint triangular system does not.
+    monkeypatch.setattr(bargmann, '_work_limits', {})
+    dqp.set_bargmann_work_limit('cpu', 64 * 1024)
+    cir.post_select(1, 9)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence.*65536 bytes'):
+        cir.post_select([1, 2], [9, 9])
+
+
 def test_submode_pnr_terminal_weight_and_gradient(monkeypatch):
     # Four equally squeezed vacua contain k pairs with probability (k+1) (1-q)^2 q^k.
     r = torch.tensor(0.7, dtype=torch.double, requires_grad=True)

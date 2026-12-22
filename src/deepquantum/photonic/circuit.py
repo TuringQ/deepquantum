@@ -23,7 +23,7 @@ import deepquantum.photonic as dqp
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
-from .bargmann import BargmannPolyExp, _total_photon_probabilities
+from .bargmann import _total_photon_probabilities
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -1615,7 +1615,7 @@ class QumodeCircuit(Operation):
             def evolve_kernel(
                 controls: torch.Tensor, tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                sample = state._new(BargmannPolyExp._from_tensors(*tensors))
+                sample = state._with_tensors(*tensors)
                 output = evolve(controls, sample)
                 return output.mat_a[0], output.vec_b[0], output.coeff_c[0]
 
@@ -1626,7 +1626,7 @@ class QumodeCircuit(Operation):
             with self._preserve_encoders():
                 result = vmap(evolve_kernel, in_dims=(0, None if batch == 1 else 0), randomness='same')(data, inputs)
             self.encode(data[-1])
-            return state._new(BargmannPolyExp._from_tensors(*result))
+            return state._with_tensors(*result)
         moments = [x.expand(len(data), -1, -1) for x in state]
         return vmap(evolve, randomness='same')(data, moments)
 
@@ -2393,9 +2393,9 @@ class QumodeCircuit(Operation):
         """Measure the final state.
 
         Bargmann PNR sampling extends the count distribution beyond the Fock cutoff as needed.
-        For a port with several orthogonal modes, Gaussian kernels without auxiliary derivatives
-        give the total-count distribution directly. Returning a conditional state still requires
-        summing over compatible occupations and can exceed the working-set limit.
+        For a port with several orthogonal modes the detector reports their total photon count.
+        A conditional Bargmann state retains this total in a single coefficient axis per port.
+        The number of count combinations can grow when measuring several ports in sequence.
 
         Args:
             shots: The number of times to sample from the quantum state. Default: 1024
@@ -2493,7 +2493,7 @@ class QumodeCircuit(Operation):
                     if last and indices is None:
                         if probability is None:
                             continue
-                        if detector == 'pnrd' and len(group) > 1 and not state.polyexp.naux:
+                        if detector == 'pnrd' and len(group) > 1:
                             # Recompute the sampled weights with gradients, without building discarded posteriors.
                             # The branch still includes the probability of all previous counts.
                             marginal = state._marginal(group)
@@ -2622,7 +2622,8 @@ class QumodeCircuit(Operation):
     @_loss_readout
     def _port_pnr_probabilities(self, marginal: BargmannState, width: int, weight: torch.Tensor) -> torch.Tensor:
         """Get the probabilities of total counts below the requested width for one sample at one port."""
-        if marginal.nmode > 1 and not marginal.polyexp.naux:
+        # For a polynomial ket, computing amplitudes first avoids squaring all its auxiliary axes.
+        if marginal.nmode > 1 and (marginal.den_mat or not marginal.polyexp.naux):
             return self._event_weight(_total_photon_probabilities(marginal.to_dm().polyexp, width)[0] / weight)
         # All occupations with total count below width fit in a local Fock box of this width.
         tensor = marginal.to_fock(width)

@@ -30,7 +30,7 @@ from .moments import (
     weighted_photon_wick,
     wick_moments,
 )
-from .qmath import fock_combinations, quadrature_to_ladder
+from .qmath import quadrature_to_ladder
 from .utils import _chunk_capacity, _device_budget, _set_device_budget
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
@@ -88,10 +88,16 @@ class BargmannPolyExp:
     Thus ``coeff_c`` pairs directly with Fock coefficients. A Gaussian kernel is the special
     case with no auxiliary variables.
 
-    Each auxiliary axis of ``coeff_c`` specifies the derivative order for one variable.
+    By default each auxiliary axis of ``coeff_c`` specifies the derivative order for one variable.
     Entry ``coeff_c[batch, term, k0, k1, ...]`` multiplies
     :math:`\prod_j \partial_{y_j}^{k_j}/\sqrt{k_j!}`, evaluated at :math:`y=0`.
     Variable :math:`y_j` occupies index ``nfree + j`` in ``mat_a`` and ``vec_b``.
+
+    A photon counter can also select a total over several modes. An axis with
+    ``aux_sizes[j] = 2*m`` acts on a block of ``m`` ket variables followed by their bra partners.
+    Its entry at order :math:`h` selects the sum of normalized derivatives with matching
+    ket and bra occupations :math:`(n_1,\ldots,n_m)` and :math:`\sum_i n_i=h`.
+    The blocks follow the order of the coefficient axes.
 
     Conventions:
 
@@ -110,10 +116,19 @@ class BargmannPolyExp:
     Args:
         mat_a: Complex symmetric tensor of shape ``(B, L, N, N)``.
         vec_b: Complex tensor of shape ``(B, L, N)``.
-        coeff_c: Complex tensor of shape ``(B, L, *aux_shape)`` with one axis per auxiliary variable.
+        coeff_c: Complex tensor of shape ``(B, L, *aux_shape)`` with one axis per derivative or total count.
+        aux_sizes: Number of variables for each auxiliary axis. Use 1 for a derivative or twice the
+            number of modes for a total count. By default each axis uses one variable.
     """
 
-    def __init__(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> None:
+    def __init__(
+        self,
+        mat_a: torch.Tensor,
+        vec_b: torch.Tensor,
+        coeff_c: torch.Tensor,
+        *,
+        aux_sizes: tuple[int, ...] | None = None,
+    ) -> None:
         if mat_a.ndim != 4 or mat_a.shape[-1] != mat_a.shape[-2]:
             raise ValueError('mat_a must have shape (B, L, N, N)')
         nvar = mat_a.shape[-1]
@@ -123,6 +138,13 @@ class BargmannPolyExp:
             raise ValueError('coeff_c must have shape (B, L, *aux_shape), matching mat_a')
         if coeff_c.ndim - 2 > nvar or any(size == 0 for size in coeff_c.shape):
             raise ValueError('coeff_c must have nonempty axes, with at most one auxiliary axis per variable')
+        if aux_sizes is not None:
+            if len(aux_sizes) != coeff_c.ndim - 2 or any(
+                type(s) is not int or s < 1 or (s != 1 and s % 2) for s in aux_sizes
+            ):
+                raise ValueError('aux_sizes requires one entry per auxiliary axis, each 1 or a positive even integer')
+            if sum(aux_sizes) > nvar:
+                raise ValueError('aux_sizes requires more variables than mat_a provides')
         if not (mat_a.is_complex() and mat_a.dtype == vec_b.dtype == coeff_c.dtype):
             raise ValueError('mat_a, vec_b and coeff_c must share one complex dtype')
         if not mat_a.device == vec_b.device == coeff_c.device:
@@ -133,21 +155,31 @@ class BargmannPolyExp:
         tolerance = 100 * torch.finfo(mat_a.real.dtype).eps
         if not torch.allclose(mat_a, mat_a.mT, atol=tolerance, rtol=tolerance):
             raise ValueError('mat_a must be complex symmetric (mat_a == mat_a.T), not necessarily Hermitian')
-        self._set_tensors(mat_a, vec_b, coeff_c)
+        self._set_tensors(mat_a, vec_b, coeff_c, aux_sizes)
 
     @classmethod
-    def _from_tensors(cls, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannPolyExp':
+    def _from_tensors(
+        cls, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, aux_sizes: tuple[int, ...] | None = None
+    ) -> 'BargmannPolyExp':
         """Construct an internal result whose tensor layout and dtype are already established."""
         result = cls.__new__(cls)
-        result._set_tensors(mat_a, vec_b, coeff_c)
+        result._set_tensors(mat_a, vec_b, coeff_c, aux_sizes)
         return result
 
-    def _set_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> None:
+    def _set_tensors(
+        self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, aux_sizes: tuple[int, ...] | None
+    ) -> None:
         """Store coefficients, eliminating auxiliary variables with only a zeroth derivative."""
         aux_shape = coeff_c.shape[2:]
+        self.aux_sizes = (1,) * len(aux_shape) if aux_sizes is None else tuple(aux_sizes)
         if 1 in aux_shape:
-            nfree = mat_a.shape[-1] - len(aux_shape)
-            keep = list(range(nfree)) + [nfree + i for i, size in enumerate(aux_shape) if size > 1]
+            offset = mat_a.shape[-1] - self.naux
+            keep = list(range(offset))
+            for order, size in zip(aux_shape, self.aux_sizes, strict=True):
+                if order > 1:
+                    keep.extend(range(offset, offset + size))
+                offset += size
+            self.aux_sizes = tuple(size for order, size in zip(aux_shape, self.aux_sizes, strict=True) if order > 1)
             mat_a = mat_a[..., keep, :][..., keep]
             vec_b = vec_b[..., keep]
             coeff_c = coeff_c[(slice(None), slice(None), *(0 if size == 1 else slice(None) for size in aux_shape))]
@@ -176,7 +208,7 @@ class BargmannPolyExp:
     @property
     def naux(self) -> int:
         """Number of auxiliary variables."""
-        return self.coeff_c.ndim - 2
+        return sum(self.aux_sizes)
 
     @property
     def aux_shape(self) -> tuple[int, ...]:
@@ -203,6 +235,7 @@ class BargmannPolyExp:
             self.mat_a.to(device=device, dtype=dtype),
             self.vec_b.to(device=device, dtype=dtype),
             self.coeff_c.to(device=device, dtype=dtype),
+            self.aux_sizes,
         )
 
     def expand_batch(self, batch: int) -> 'BargmannPolyExp':
@@ -215,11 +248,12 @@ class BargmannPolyExp:
             self.mat_a.expand(batch, *self.mat_a.shape[1:]),
             self.vec_b.expand(batch, *self.vec_b.shape[1:]),
             self.coeff_c.expand(batch, *self.coeff_c.shape[1:]),
+            self.aux_sizes,
         )
 
     def conj(self) -> 'BargmannPolyExp':
         r"""Complex-conjugate all coefficients, giving the kernel :math:`F^\#` of the bra side."""
-        return BargmannPolyExp._from_tensors(self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj())
+        return BargmannPolyExp._from_tensors(self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj(), self.aux_sizes)
 
     def reorder(self, perm: list[int]) -> 'BargmannPolyExp':
         """Reorder free variables: new variable ``i`` is old variable ``perm[i]``."""
@@ -230,7 +264,7 @@ class BargmannPolyExp:
         idx = torch.tensor(list(perm) + list(range(self.nfree, self.nvar)), dtype=torch.long, device=self.device)
         mat_a = self.mat_a[..., idx, :][..., :, idx]
         vec_b = self.vec_b[..., idx]
-        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c)
+        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c, self.aux_sizes)
 
     def tensor_product(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
         """Tensor product ``F(x) G(y)``.
@@ -267,7 +301,9 @@ class BargmannPolyExp:
             idx = torch.tensor(order, dtype=torch.long, device=f.device)
             mat_a = mat_a[..., idx[:, None], idx]
             vec_b = vec_b[..., idx]
-        return BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2))
+        return BargmannPolyExp._from_tensors(
+            mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes
+        )
 
     def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
@@ -281,16 +317,16 @@ class BargmannPolyExp:
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
         mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
         nkeep = mat_a.shape[-1]
-        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * self.naux))
+        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * len(self.aux_sizes)))
         return BargmannPolyExp._from_tensors(
-            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c
+            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
         )
 
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
         for j in range(0, self.nlin, width):
             idx = (rows, slice(j, j + width))
-            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx])
+            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes)
 
     def _sum_chunks(
         self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor], *, projector: bool = False
@@ -324,23 +360,29 @@ class BargmannPolyExp:
         cutoffs = tuple(int(x) for x in cutoffs)
         if len(cutoffs) != self.nfree or any(x < 1 for x in cutoffs):
             raise ValueError('One positive cutoff is required for each free variable')
+        return self._coefficients(cutoffs, (1,) * self.nfree)
+
+    def _coefficients(self, cutoffs: tuple[int, ...], free_sizes: tuple[int, ...]) -> torch.Tensor:
+        """Read ordinary Fock axes or the total count of a port and contract the auxiliary axes."""
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
-        aux_shape = self.aux_shape
-        bounds = cutoffs + aux_shape
+        bounds = cutoffs + self.aux_shape
+        sizes = free_sizes + self.aux_sizes
         if not bounds:
             return self.coeff_c.sum(1)
-        capacity = _recurrence_capacity(bounds, self.mat_a)
+        capacity = _coefficient_capacity(bounds, sizes, self.mat_a)
         if batch * nlin > capacity:
-            return self._sum_chunks(capacity, lambda part: part.to_fock(cutoffs))
-        ones = self.mat_a.new_ones(batch * nlin)
+            return self._sum_chunks(capacity, lambda part: part._coefficients(cutoffs, free_sizes))
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
-        g = _fock_coefficients(mat_a, vec_b, ones, bounds)
+        if nvar == len(bounds):
+            g = _fock_coefficients(mat_a, vec_b, mat_a.new_ones(batch * nlin), bounds)
+        else:
+            g = _grouped_coefficients(mat_a, vec_b, bounds, sizes)
         g = g.reshape(batch, nlin, *bounds)
-        coeff_c = self.coeff_c.reshape(batch, nlin, *([1] * self.nfree), *aux_shape)
+        coeff_c = self.coeff_c.reshape(batch, nlin, *([1] * len(cutoffs)), *self.aux_shape)
         g = g * coeff_c
-        if aux_shape:
-            g = g.sum(dim=tuple(range(2 + self.nfree, 2 + self.nfree + self.naux)))
+        if self.aux_sizes:
+            g = g.flatten(2 + len(cutoffs)).sum(-1)
         return g.sum(1)
 
     def evaluate(self) -> torch.Tensor:
@@ -647,30 +689,38 @@ def _project_pnr(
     if den_mat:
         measured += [p + nmode for p in positions]
         photons = photons * 2
-    remaining = [p for p in range(polyexp.nfree) if p not in measured]
-    source = polyexp
+    return _select_pnr_orders(polyexp, measured, photons, (1,) * len(photons))
+
+
+def _select_pnr_orders(
+    source: BargmannPolyExp, measured: list[int], photons: tuple[int, ...], sizes: tuple[int, ...]
+) -> BargmannPolyExp:
+    """Move measured variables after existing auxiliaries and select one coefficient for each outcome."""
+    remaining = [p for p in range(source.nfree) if p not in measured]
     perm = remaining + list(range(source.nfree, source.nvar)) + measured
-    idx = torch.tensor(perm, device=source.device)
     bounds = tuple(h + 1 for h in photons)
-    orders = source.aux_shape + tuple(size for size in bounds if size > 1)
+    orders = source.aux_shape + tuple(bound for bound in bounds if bound > 1)
+    active = source.aux_sizes + tuple(s for s, h in zip(sizes, photons, strict=True) if h)
     if orders:
-        _recurrence_capacity(orders, source.mat_a)
-    # The conditional kernel itself must fit even when its later evaluation can be split.
+        _coefficient_capacity(orders, active, source.mat_a)
+    # The whole selector tensor must fit even when its later evaluation can be split.
     if math.prod(bounds) * source.coeff_c.numel() * source.coeff_c.element_size() > _work_limit(source.device):
         raise MemoryError('PNR conditioning exceeds the Bargmann working-set limit')
     selector = source.coeff_c.new_zeros(bounds)
     selector[photons] = 1
     coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
-    polyexp = BargmannPolyExp._from_tensors(source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c)
-    return polyexp
+    idx = torch.tensor(perm, device=source.device, dtype=torch.long)
+    return BargmannPolyExp._from_tensors(
+        source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c, source.aux_sizes + sizes
+    )
 
 
 def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.Tensor:
-    r"""Compute the first ``width`` total-count weights of a sum of Gaussian density kernels.
+    r"""Compute total-count weights for photon numbers 0 through ``width - 1``.
 
     Scale all ket and bra variables by :math:`\sqrt z` before tracing. Each diagonal
     element acquires :math:`z^{\sum_j n_j}`. With :math:`J` swapping the two sides
-    and :math:`M=JA`, Gaussian integration gives the generating function of each term
+    and :math:`M=JA`, Gaussian integration gives the generating function of each Gaussian term
 
     .. math::
 
@@ -681,21 +731,26 @@ def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.T
     with :math:`p_0=c` and :math:`n p_n=\sum_{k=1}^n g_k p_{n-k}`, where
     :math:`2g_k=\operatorname{tr}(M^k)+k b^T M^{k-1}Jb`. Sum the terms after solving.
     """
-    a, b, c = polyexp.mat_a, polyexp.vec_b, polyexp.coeff_c
     if width == 1:
-        return c.sum(1, keepdim=True).real
-    steps, dim = width - 1, polyexp.nvar
-    # Two int64 index grids, batched matrix powers and the triangular system.
-    shared = 2 * steps**2 * 8
-    per_kernel = 3 * steps * (dim**2 + steps) * a.element_size()
-    capacity = _kernel_capacity(a, shared, per_kernel)
+        # Vacuum substitutes zero in each measured variable. Prior outcomes still act on the auxiliaries.
+        aux = slice(polyexp.nfree, None)
+        vacuum = BargmannPolyExp._from_tensors(
+            polyexp.mat_a[..., aux, aux], polyexp.vec_b[..., aux], polyexp.coeff_c, polyexp.aux_sizes
+        )
+        return vacuum.evaluate().real.unsqueeze(-1)
+    if polyexp.naux:
+        return polyexp._coefficients((width,), (polyexp.nfree,)).real
+    a, b, c = polyexp.mat_a, polyexp.vec_b, polyexp.coeff_c
+    capacity = _count_capacity((), (width,), polyexp.nvar, a)
     if polyexp.batch_size * polyexp.nlin > capacity:
         return polyexp._sum_chunks(capacity, lambda part: _total_photon_probabilities(part, width))
+    return _single_count_series(a, b, c, width).sum(1).real
 
-    # Append M^(k+1), ..., M^(2k) in one multiplication when the first k powers are available.
-    powers = a.roll(dim // 2, dims=-2).unsqueeze(-3)
-    while (k := powers.shape[-3]) < steps:
-        powers = torch.cat((powers, powers[..., -1:, :, :] @ powers[..., : steps - k, :, :]), dim=-3)
+
+def _single_count_series(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, width: int) -> torch.Tensor:
+    """Evaluate one count axis without any other open variables."""
+    steps, dim = width - 1, a.shape[-1]
+    powers = _matrix_powers(a.roll(dim // 2, dims=-2), steps)
     trace = powers.diagonal(dim1=-2, dim2=-1).sum(-1)
     jb = b.roll(dim // 2, dims=-1)
     linear = jb.unsqueeze(-2)
@@ -706,47 +761,164 @@ def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.T
     lower = functional.pad(g, (1, 0))[..., (n[:, None] - n).clamp_min(0)]
     rhs = g * c.unsqueeze(-1)
     probs = torch.linalg.solve_triangular(n.diag() - lower, rhs.unsqueeze(-1), upper=False)
-    return torch.cat((c.unsqueeze(-1), probs.squeeze(-1)), dim=-1).sum(1).real
+    return torch.cat((c.unsqueeze(-1), probs.squeeze(-1)), dim=-1)
+
+
+def _coefficient_capacity(bounds: tuple[int, ...], sizes: tuple[int, ...], a: torch.Tensor) -> int:
+    """Account for the ordinary Fock axes and total-count axes before building either grid."""
+    if sum(sizes) == len(sizes):
+        return _recurrence_capacity(bounds, a)
+    fock = tuple(n for n, s in zip(bounds, sizes, strict=True) if s == 1)
+    counts = tuple(n for n, s in zip(bounds, sizes, strict=True) if s > 1)
+    return _count_capacity(fock, counts, sum(sizes), a)
+
+
+def _count_capacity(fock: tuple[int, ...], counts: tuple[int, ...], dim: int, a: torch.Tensor) -> int:
+    """Budget for matrix powers, the triangular solve and products of truncated series."""
+    if not fock and len(counts) == 1:
+        steps = max(counts[0] - 1, 1)
+        shared = 2 * steps**2 * 8
+        elements = 3 * steps * (dim**2 + steps)
+    else:
+        size, grid = math.prod(counts), math.prod(fock)
+        shared = 8 * (4 * size**2 + 6 * size * dim) + 80 * grid * len(fock)
+        elements = 4 * size * (dim**2 + size)
+        if fock:
+            # For each target in the widest possible layer we form products of two count series.
+            layer = grid // max(fock)
+            elements += 4 * grid * size + layer * size * (3 * size + 4 * (len(fock) + 1))
+    return _kernel_capacity(a, shared, elements * a.element_size())
+
+
+def _grouped_coefficients(
+    a: torch.Tensor, b: torch.Tensor, bounds: tuple[int, ...], sizes: tuple[int, ...]
+) -> torch.Tensor:
+    """Temporarily put count blocks after the Fock variables and restore the requested axis order."""
+    if len(bounds) == 1:
+        return _single_count_series(a, b, a.new_ones(len(a)), bounds[0])
+    axes = sorted(range(len(sizes)), key=lambda i: sizes[i] > 1)
+    n = sizes.count(1)
+    if axes != list(range(len(sizes))):
+        offsets = [sum(sizes[:i]) for i in range(len(sizes))]
+        order = [offsets[i] + k for i in axes for k in range(sizes[i])]
+        a, b = a[:, order, :][:, :, order], b[:, order]
+    fock = tuple(bounds[i] for i in axes[:n])
+    groups = tuple(sizes[i] for i in axes[n:])
+    counts = tuple(bounds[i] for i in axes[n:])
+    result = _count_series(a, b, fock, groups, counts)
+    return result.permute(0, *(1 + axes.index(i) for i in range(len(axes))))
+
+
+def _matrix_powers(matrix: torch.Tensor, steps: int) -> torch.Tensor:
+    """Return the first positive powers of a matrix, doubling the available range at each step."""
+    powers = matrix.unsqueeze(-3)
+    while (k := powers.shape[-3]) < steps:
+        powers = torch.cat((powers, powers[..., -1:, :, :] @ powers[..., : steps - k, :, :]), dim=-3)
+    return powers
+
+
+def _count_resolvent(
+    a: torch.Tensor, sizes: tuple[int, ...], bounds: tuple[int, ...], orders: torch.Tensor
+) -> torch.Tensor:
+    r"""Coefficients of :math:`R=(I-DA)^{-1}D`, with :math:`D=\bigoplus_i z_i J_i` swapping ket and bra.
+
+    The first degree consists of the blocks of D. For each higher degree, rows in group
+    i come from the same rows of JA times the coefficient at the previous order t-e_i.
+    The constant term vanishes. Return positive orders in flat grid order.
+    """
+    batch, dim = a.shape[:2]
+    swap, group = [], []
+    for i, size in enumerate(sizes):
+        start, half = len(swap), size // 2
+        swap.extend(range(start + half, start + size))
+        swap.extend(range(start, start + half))
+        group.extend([i] * size)
+    exchange = torch.eye(dim, dtype=a.dtype, device=a.device)[swap]
+    matrix = a[:, swap]
+    prev = exchange.expand(batch, 1, dim, dim)
+    if len(bounds) == 1:
+        if bounds[0] == 2:
+            return prev
+        return torch.cat([prev, _matrix_powers(matrix, bounds[0] - 2)[..., swap]], dim=1)
+    strides = torch.tensor([math.prod(bounds[i + 1 :]) for i in range(len(bounds))], device='cpu')
+    degrees = orders.sum(-1)
+    offsets = torch.zeros_like(degrees)
+    layers, targets = [], []
+    for degree in range(1, sum(bounds) - len(bounds) + 1):
+        ids = torch.where(degrees == degree)[0]
+        if degree > 1:
+            prev = matrix[:, None] @ prev
+        parents = offsets[(ids[:, None] - strides).clamp_min(0)]
+        rows = parents[:, group] * dim + torch.arange(dim, device='cpu')
+        mask = orders[ids][:, group] == 0
+        prev = prev.flatten(1, 2)[:, rows.to(a.device)].masked_fill(mask.to(a.device)[..., None], 0)
+        offsets[ids] = torch.arange(len(ids), device='cpu')
+        layers.append(prev)
+        targets.append(ids)
+    return torch.cat(layers, dim=1).index_select(1, torch.cat(targets).argsort().to(a.device))
+
+
+def _count_series(
+    a: torch.Tensor, b: torch.Tensor, bounds: tuple[int, ...], sizes: tuple[int, ...], counts: tuple[int, ...]
+) -> torch.Tensor:
+    r"""Extract the coefficients of a Gaussian in the remaining Fock variables and the port totals.
+
+    Write the kernel in ordinary variables y and measured pairs x, with cross block C = A_yx.
+    Tracing the pairs with one marker per port gives a Gaussian in y with series coefficients
+    :math:`A_{yy}+CRC^T` and :math:`b_y+CRb_x`.
+    At y=0 apply the Euler derivative to the logarithm of the trace. For each nonzero order t,
+    :math:`2g_t=\operatorname{tr}(R_t A_{xx})+|t| b_x^T R_t b_x`, so
+    :math:`|t|p_t=\sum_{0<u\le t}g_u p_{t-u}`. The prefactor is applied by the caller.
+    """
+    batch = a.shape[0]
+    n, size = len(bounds), math.prod(counts)
+    ap, bp = a[:, n:, n:], b[:, n:]
+    orders = torch.cartesian_prod(*(torch.arange(c, device='cpu') for c in counts)).reshape(size, -1)
+    r = _count_resolvent(ap, sizes, counts, orders)
+    degrees = orders.sum(-1)[1:].to(a.device)
+    trace = (r * ap.mT[:, None]).sum((-1, -2))
+    linear = (r @ bp[:, None, :, None]).squeeze(-1)
+    g = (trace + degrees * (linear * bp[:, None]).sum(-1)) / 2
+    # Multiplication of two series uses u and t-u for every u <= t, component by component.
+    indices = torch.arange(size, device=a.device)
+    diff = indices[:, None] - indices
+    valid = diff >= 0
+    if len(counts) > 1:
+        for column in orders.to(a.device).T:
+            valid = valid & (column[:, None] >= column)
+    lower = functional.pad(g, (1, 0))[:, diff[1:, 1:].masked_fill(~valid[1:, 1:], 0)]
+    p = torch.linalg.solve_triangular(degrees.diag() - lower, g.unsqueeze(-1), upper=False).squeeze(-1)
+    p = functional.pad(p, (1, 0), value=1)
+    if not n:
+        return p.reshape(batch, *counts)
+    # The same normalized Fock recurrence now multiplies series. Stack [A | b] so one matrix
+    # product collects both contributions before summing the pairs of orders (t-u, u).
+    cross = torch.cat([a[:, :n, n:], bp[:, None]], dim=1)
+    coeff = a[:, None, :n, n:] @ r @ cross[:, None].mT
+    initial = torch.cat([a[:, :n, :n], b[:, :n, None]], dim=-1)
+    coeff = torch.cat([initial[:, None], coeff], dim=1).transpose(1, 2)
+    convolution = (diff * size + indices).masked_fill(~valid, -1)
+    levels, targets = [p[:, None]], [indices[:1]]
+    two_back = levels[0]
+    for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, a):
+        quadratic = two_back[:, lower] * weights[..., None]
+        linear = levels[-1][:, previous] * inverse_sqrt[:, None]
+        products = coeff[:, mode] @ torch.cat([quadratic, linear.unsqueeze(-2)], dim=-2)
+        terms = functional.pad(products.flatten(-2), (0, 1))[..., convolution].sum(-1)
+        two_back = levels[-1]
+        levels.append(terms)
+        targets.append(ids)
+    order = torch.cat(targets).argsort()
+    return torch.cat(levels, dim=1).index_select(1, order).reshape(batch, *bounds, *counts)
 
 
 def _project_spatial_pnr(
     polyexp: BargmannPolyExp, groups: list[list[int]], photons: tuple[int, ...]
 ) -> BargmannPolyExp:
-    """Sum density kernels incoherently over occupations with the requested spatial totals."""
-    remaining = list(range(polyexp.nfree // 2))
-    for group, count in zip(groups, photons, strict=True):
-        nmode = len(remaining)
-        positions = tuple(remaining.index(w) for w in group)
-        kept = [i for i in range(nmode) if i not in positions]
-        remaining = [remaining[i] for i in kept]
-        if count == 0 or len(group) == 1:
-            polyexp = _project_pnr(polyexp, nmode, True, positions, (count,) + (0,) * (len(group) - 1))
-            continue
-        # Sort occupations so all partitions share compact derivative bounds on ket and bra.
-        rank = min(count, len(group))
-        bounds = tuple(count // (i + 1) + 1 for i in range(rank)) * 2
-        nterms = math.comb(count + len(group) - 1, count)
-        existing = kept + [nmode + i for i in kept] + list(range(polyexp.nfree, polyexp.nvar))
-        size = len(existing) + len(bounds)
-        elements = size**2 + size + math.prod(polyexp.aux_shape + bounds)
-        if nterms * polyexp.batch_size * polyexp.nlin * elements * polyexp.mat_a.element_size() > _work_limit(
-            polyexp.device
-        ):
-            raise MemoryError('Spatial PNR conditioning exceeds the Bargmann working-set limit')
-        matrices, vectors, coefficients = [], [], []
-        for pattern in fock_combinations(len(group), count):
-            order = sorted(range(len(group)), key=pattern.__getitem__, reverse=True)[:rank]
-            measured = [positions[k] for k in order]
-            indices = existing + measured + [nmode + i for i in measured]
-            selector = polyexp.coeff_c.new_zeros(bounds)
-            selector[tuple(pattern[k] for k in order) * 2] = 1
-            matrices.append(polyexp.mat_a[..., indices, :][..., indices])
-            vectors.append(polyexp.vec_b[..., indices])
-            coefficients.append(polyexp.coeff_c.reshape(*polyexp.coeff_c.shape, *([1] * len(bounds))) * selector)
-        polyexp = BargmannPolyExp._from_tensors(
-            torch.cat(matrices, dim=1), torch.cat(vectors, dim=1), torch.cat(coefficients, dim=1)
-        )
-    return polyexp
+    """Select a spatial total by keeping each port's ket and bra variables in one auxiliary block."""
+    nmode = polyexp.nfree // 2
+    measured = [i + offset for group in groups for offset in (0, nmode) for i in group]
+    return _select_pnr_orders(polyexp, measured, photons, tuple(2 * len(group) for group in groups))
 
 
 def _project_threshold(
@@ -780,6 +952,7 @@ def _project_threshold(
             torch.cat([traced.mat_a, projected.mat_a], dim=1),
             torch.cat([traced.vec_b, projected.vec_b], dim=1),
             torch.cat([traced.coeff_c, -projected.coeff_c], dim=1),
+            traced.aux_sizes,
         )
         remaining = [wire for wire in remaining if wire not in group]
     return polyexp
@@ -815,7 +988,7 @@ def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> Bargma
     mat_a[..., :nsource, nsource:] = polyexp.mat_a[..., selected, :]
     mat_a[..., nsource:, :nsource] = polyexp.mat_a[..., selected]
     vec_b = torch.cat([polyexp.vec_b[..., selected], polyexp.vec_b], dim=-1)
-    joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c)
+    joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
     return joint.contract([(nsource + p, nsource + p + nmode) for p in range(nmode)])
 
 
@@ -832,7 +1005,7 @@ def _bargmann_derivative(polyexp: BargmannPolyExp, positions: tuple[int, ...]) -
         scale = mat_a.real.new_tensor(scales)
         mat_a, vec_b = scale[:, None] * mat_a * scale, vec_b * scale
         factorial = 1
-    reduced = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c)
+    reduced = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
     values = reduced.to_fock(tuple(order + 1 for order in orders))
     return values[(slice(None), *orders)] * math.sqrt(factorial)
 
@@ -890,7 +1063,7 @@ def _homodyne_moments(
     if not generating.naux:
         moments = wick_moments(mat_a, vec_b, powers) * generating.coeff_c.unsqueeze(-1)
         return moments.sum(1).real
-    projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c)
+    projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c, generating.aux_sizes)
     indices = [tuple(i for i, n in enumerate(row) for _ in range(n)) for row in powers]
     return torch.stack([_bargmann_derivative(projected, term) for term in indices], dim=-1).real
 
@@ -1005,11 +1178,7 @@ def _photon_number_moments(
         )
     gen_eval = generating
     if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':
-        gen_eval = BargmannPolyExp._from_tensors(
-            generating.mat_a.to(torch.complex128),
-            generating.vec_b.to(torch.complex128),
-            generating.coeff_c.to(torch.complex128),
-        )
+        gen_eval = generating.to(dtype=torch.complex128)
     # Central moments cancel terms of order mean**k, so a relative weight error eps becomes an absolute
     # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
     # precision as the factorial moments instead of upcasting the lower-precision state weight.

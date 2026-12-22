@@ -743,6 +743,39 @@ def test_asymmetric_matrix_rejected():
         BargmannPolyExp(mat_a, vec_b, coeff_c)
 
 
+@pytest.mark.parametrize('sizes', [(), (0,), (3,), (4,), (True,), (1, 1)])
+def test_invalid_bargmann_auxiliary_block(sizes):
+    a, b, c = polyexp_tensors()
+    with pytest.raises(ValueError, match='aux_sizes'):
+        BargmannPolyExp(a, b, c.unsqueeze(-1), aux_sizes=sizes)
+
+
+def test_mixed_bargmann_counts_and_derivatives(monkeypatch):
+    # The three auxiliary axes select a two-mode total, an ordinary derivative and a one-mode count.
+    gen = torch.Generator().manual_seed(19)
+    a = torch.randn(2, 3, 8, 8, generator=gen, dtype=cdtype) * 0.08
+    a = (a + a.mT).requires_grad_()
+    b = (torch.randn(2, 3, 8, generator=gen, dtype=cdtype) * 0.2).requires_grad_()
+    c = torch.randn(2, 3, 3, 2, 2, generator=gen, dtype=cdtype, requires_grad=True)
+    kernel = BargmannPolyExp(a, b, c, aux_sizes=(4, 1, 2))
+    full = _fock_coefficients(a.flatten(0, 1), b.flatten(0, 1), a.new_ones(6), (3,) * 5 + (2,) * 3)
+    full = full.reshape(2, 3, 3, 3, 3, 3, 3, 2, 2, 2)
+    expected = sum(
+        (full[:, :, :, j, h - j, j, h - j, :, k, k] * c[:, :, None, h, :, k]).sum((1, 3))
+        for h in range(3)
+        for j in range(h + 1)
+        for k in range(2)
+    )
+    monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
+    dqp.set_chunk_budget('cpu', 1)
+    actual = kernel.to_fock((3,))
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-13)
+    # Preserve the symmetric kernel convention when differentiating the quadratic term.
+    da, db, dc = torch.autograd.grad(actual.real.sum(), (a, b, c))
+    ra, rb, rc = torch.autograd.grad(expected.real.sum(), (a, b, c))
+    torch.testing.assert_close((da + da.mT, db, dc), (ra + ra.mT, rb, rc), rtol=1e-11, atol=1e-13)
+
+
 @pytest.mark.parametrize('dtype', [torch.complex64, torch.complex128])
 def test_complex_symmetric_matrix_and_roundoff_accepted(dtype):
     mat_a, vec_b, coeff_c = polyexp_tensors(dtype)
