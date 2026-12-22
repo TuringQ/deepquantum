@@ -14,6 +14,7 @@ from torch.utils._pytree import register_pytree_node
 
 import deepquantum.photonic as dqp
 
+from ..utils import _default_complex_dtype
 from .bargmann import BargmannPolyExp
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import QumodeCircuit
@@ -53,7 +54,6 @@ from .qmath import (
 )
 from .source import SinglePhotonSource, Submodes
 from .state import BargmannState, BosonicState, FockState, GaussianState
-from .utils import _default_complex_dtype
 
 _PASSIVE = (BeamSplitter, BeamSplitterPhi, BeamSplitterSingle, BeamSplitterTheta, MZI, PhaseShift, UAnyGate, PhotonLoss)
 _ACTIVE = (Squeezing, Squeezing2, Displacement, DisplacementPosition, DisplacementMomentum, OPA, DisplacementChannel)

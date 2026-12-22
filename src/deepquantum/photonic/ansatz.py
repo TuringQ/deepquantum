@@ -10,10 +10,10 @@ from numpy.typing import ArrayLike
 from scipy.optimize import root
 
 from ..qmath import is_unitary
+from ..utils import _default_complex_dtype
 from .circuit import QumodeCircuit
 from .qmath import sort_dict_fock_basis, takagi
 from .state import FockState
-from .utils import _default_complex_dtype
 
 
 class Clements(QumodeCircuit):

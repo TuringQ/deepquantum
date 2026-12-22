@@ -23,6 +23,7 @@ import deepquantum.photonic as dqp
 
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
+from ..utils import _default_complex_dtype, _promote_pair, _snapshot_tensor
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -102,7 +103,7 @@ from .state import (
     combine_bosonic_states,
 )
 from .torontonian_ import torontonian
-from .utils import _chunk_capacity, _default_complex_dtype, _promote_pair
+from .utils import _chunk_capacity
 
 if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
@@ -127,12 +128,6 @@ _ZERO_MEAN_PRESERVING_OPS = {
     PhotonLoss,
     OPA,
 }
-
-
-def _snapshot_tensor(tensor: torch.Tensor, memo: dict[int, Any], *, keep_grad: bool = False) -> None:
-    """Let deepcopy reuse one independent leaf for every alias of a non-leaf tensor."""
-    if not tensor.is_leaf and id(tensor) not in memo:
-        memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad and tensor.requires_grad)
 
 
 class QumodeCircuit(Operation):

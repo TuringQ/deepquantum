@@ -8,11 +8,10 @@ from torch import nn, vmap
 
 from ..qmath import evolve_den_mat, evolve_state, state_to_tensors
 from ..state import MatrixProductState
-from ..utils import _check_wire_range, _wire_indices
+from ..utils import _check_wire_range, _promote_pair, _wire_indices
 from .bargmann import BargmannPolyExp, gaussian_channel_to_bargmann
 from .distributed import dist_gate
 from .state import BargmannState, DistributedFockState
-from .utils import _promote_pair
 
 
 class Operation(nn.Module):

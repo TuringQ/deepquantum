@@ -10,12 +10,11 @@ from torch import nn
 import deepquantum.photonic as dqp
 
 from ..qmath import is_unitary
-from ..utils import apply_complex_fix
+from ..utils import _as_real_tensor, _default_complex_dtype, apply_complex_fix
 from .bargmann import BargmannPolyExp, _gaussian_bargmann, passive_bargmann
 from .gradient import _coupling_fields
 from .operation import Delay, Gate
 from .qmath import _times_i, ladder_ops
-from .utils import _as_real_tensor, _default_complex_dtype
 
 
 class SingleGate(Gate):

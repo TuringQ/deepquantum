@@ -17,6 +17,7 @@ from torch.nn import functional
 
 import deepquantum.photonic as dqp
 
+from ..utils import _default_complex_dtype
 from .moments import (
     _zero_weight_centered_second,
     check_moment_weight,
@@ -30,7 +31,6 @@ from .moments import (
     wick_moments,
 )
 from .qmath import fock_combinations, quadrature_to_ladder
-from .utils import _default_complex_dtype
 
 # Working-set bound for recurrence indices, coefficients and intermediates.
 _max_work_bytes = 256 * 1024**2

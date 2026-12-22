@@ -13,7 +13,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import _validation_values, apply_complex_fix
+from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -48,22 +48,6 @@ from .qmath import (
     xpxp_to_xxpp,
     xxpp_to_xpxp,
 )
-from .utils import _as_real_tensor, _default_complex_dtype
-
-
-def _allocate_fock_tensor(terms: list, shape: list[int]) -> torch.Tensor:
-    """Allocate the state on the tensor amplitudes' device at their common complex precision."""
-    dtype = torch.cfloat
-    device = None
-    for amplitude, _ in terms:
-        if isinstance(amplitude, torch.Tensor):
-            if device is not None and device != amplitude.device:
-                raise ValueError('Tensor amplitudes must be on the same device.')
-            device = amplitude.device
-            dtype = torch.promote_types(dtype, amplitude.dtype)
-        else:
-            dtype = torch.promote_types(dtype, _default_complex_dtype())
-    return torch.zeros(shape, dtype=dtype, device=device)
 
 
 class FockState(nn.Module):
@@ -1353,6 +1337,21 @@ class DistributedFockState(nn.Module):
             if self.rank == rank:
                 fock_basis = tuple(s[1][self.nmode_global :])
                 self.amps[fock_basis] = amp
+
+
+def _allocate_fock_tensor(terms: list, shape: list[int]) -> torch.Tensor:
+    """Allocate the state on the tensor amplitudes' device at their common complex precision."""
+    dtype = torch.cfloat
+    device = None
+    for amplitude, _ in terms:
+        if isinstance(amplitude, torch.Tensor):
+            if device is not None and device != amplitude.device:
+                raise ValueError('Tensor amplitudes must be on the same device.')
+            device = amplitude.device
+            dtype = torch.promote_types(dtype, amplitude.dtype)
+        else:
+            dtype = torch.promote_types(dtype, _default_complex_dtype())
+    return torch.zeros(shape, dtype=dtype, device=device)
 
 
 def combine_tensors(tensors: list[torch.Tensor], ndim_ds: int = 2) -> torch.Tensor:

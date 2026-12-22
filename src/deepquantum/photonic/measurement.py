@@ -10,12 +10,12 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 
 import deepquantum.photonic as dqp
 
+from ..utils import _as_real_tensor, _default_complex_dtype
 from .channel import PhotonLoss
 from .gate import Displacement, PhaseShift
 from .operation import Operation, evolve_den_mat, evolve_state
 from .qmath import sample_homodyne_fock, sample_reject_bosonic
 from .state import FockStateBosonic
-from .utils import _as_real_tensor, _default_complex_dtype
 
 
 class Generaldyne(Operation):

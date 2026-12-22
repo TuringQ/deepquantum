@@ -12,29 +12,10 @@ import psutil
 import torch
 from numpy.typing import ArrayLike
 
-import deepquantum as dq
 import deepquantum.photonic as dqp
 
 _DEFAULT_CHUNK_BYTES = 8 * 1024**2
 _chunk_budgets: dict[torch.device, int] = {}
-
-
-def _as_real_tensor(value: Any) -> torch.Tensor:
-    """Keep tensor inputs intact and construct real controls at the current default precision."""
-    return value if isinstance(value, torch.Tensor) else torch.tensor(value, dtype=torch.get_default_dtype())
-
-
-def _default_complex_dtype() -> torch.dtype:
-    """Return the complex precision corresponding to the current default floating-point dtype."""
-    return dq.dtype_map.get(torch.get_default_dtype(), torch.cfloat)
-
-
-def _promote_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Match the precision of two matrix operands without changing their stored inputs."""
-    if a.dtype == b.dtype:
-        return a, b
-    dtype = torch.promote_types(a.dtype, b.dtype)
-    return a.to(dtype), b.to(dtype)
 
 
 def set_hbar(hbar: float) -> None:

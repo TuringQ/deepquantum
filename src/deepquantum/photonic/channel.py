@@ -11,12 +11,12 @@ from torch.autograd.function import FunctionCtx
 import deepquantum.photonic as dqp
 
 from ..qmath import evolve_state
+from ..utils import _as_real_tensor, _promote_pair
 from .bargmann import BargmannPolyExp, _gaussian_bargmann
 from .gate import BeamSplitterSingle, Displacement
 from .gradient import _OPAFullLossNoise, _coupling_fields, _loss_field
 from .operation import Channel
 from .qmath import _times_i
-from .utils import _as_real_tensor, _promote_pair
 
 
 def _loss_to_theta(inputs: Any, convention: str) -> torch.Tensor | None:

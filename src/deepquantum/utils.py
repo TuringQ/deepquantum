@@ -56,6 +56,30 @@ def apply_complex_fix(fn: Any, tensors_dict: dict[str, torch.Tensor]) -> dict[st
     return {name: tensor.to(probe.device, target_dtype) for name, tensor in tensors_dict.items()}
 
 
+def _as_real_tensor(value: Any) -> torch.Tensor:
+    """Keep tensor inputs intact and construct real controls at the current default precision."""
+    return value if isinstance(value, torch.Tensor) else torch.tensor(value, dtype=torch.get_default_dtype())
+
+
+def _default_complex_dtype() -> torch.dtype:
+    """Return the complex precision corresponding to the current default floating-point dtype."""
+    return dq.dtype_map.get(torch.get_default_dtype(), torch.cfloat)
+
+
+def _promote_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Match the precision of two matrix operands without changing their stored inputs."""
+    if a.dtype == b.dtype:
+        return a, b
+    dtype = torch.promote_types(a.dtype, b.dtype)
+    return a.to(dtype), b.to(dtype)
+
+
+def _snapshot_tensor(tensor: torch.Tensor, memo: dict[int, Any], *, keep_grad: bool = False) -> None:
+    """Let deepcopy reuse one independent leaf for every alias of a non-leaf tensor."""
+    if not tensor.is_leaf and id(tensor) not in memo:
+        memo[id(tensor)] = tensor.detach().clone().requires_grad_(keep_grad and tensor.requires_grad)
+
+
 def _wire_indices(indices: int | list[int], nwire: int) -> list[int]:
     """Return distinct wire indices in the supplied order, allowing an empty list of controls."""
     if isinstance(indices, int):
