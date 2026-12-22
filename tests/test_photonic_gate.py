@@ -43,6 +43,9 @@ def test_scalar_gates_with_single_precision_input(backend, stepwise, double_prec
 
 def test_fock_mps_product_state_precision(double_precision):
     cir = dq.QumodeCircuit(2, [1, 0], cutoff=2, basis=False, mps=True)
+    assert all(site.dtype == torch.cdouble for site in cir.init_state.tensors)
+    # Exercise mixed precision separately from the initial product state.
+    cir.init_state.float()
     cir.bs([0, 1], [0.35, 0])
     state = dq.MatrixProductState(2, cir()).full_tensor().reshape(2, 2)
     torch.testing.assert_close(state[0, 1].real, torch.tensor(0.35).sin(), atol=1e-12, rtol=0)

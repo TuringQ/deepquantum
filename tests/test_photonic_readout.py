@@ -37,6 +37,8 @@ def test_deepcopy_after_differentiable_encoding(backend, batched):
     snapshot = other.quadrature_mean(0).real
     torch.testing.assert_close(snapshot, y)
     assert not snapshot.requires_grad
+    angle = other.operators[1].theta
+    assert angle.is_leaf and angle.requires_grad
     w = run(other, z)
 
     # Use fresh circuits at the same cutoff, including the truncation of the Fock displacement.

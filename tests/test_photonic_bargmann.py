@@ -29,11 +29,11 @@ def test_bargmann_construction_precision(default, request):
         cir.ps(0, angle)
         cir()
         phase = torch.as_tensor(angle)
-        torch.testing.assert_close(cir.quadrature_mean(0).squeeze(), 2 * phase.cos())
-
-        # Converting the circuit cannot recover digits lost when constructing the phase shifter.
-        cir.to(torch.double)
-        cir()
+        if default == torch.float32:
+            torch.testing.assert_close(cir.quadrature_mean(0).squeeze(), 2 * phase.cos())
+            # Converting the circuit cannot recover digits lost when constructing the phase shifter.
+            cir.double()
+            cir()
         mean = cir.quadrature_mean(0).squeeze()
         torch.testing.assert_close(mean, 2 * phase.double().cos(), atol=1e-12, rtol=0)
         if phase.requires_grad:
