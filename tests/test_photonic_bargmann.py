@@ -317,6 +317,61 @@ def test_bargmann_hardware_batch_shares_noise_with_fock(den_mat):
         torch.testing.assert_close(bargmann_grad, fock_grad)
 
 
+@pytest.mark.parametrize('submodes', [False, True])
+def test_bargmann_paired_inputs_and_controls_share_hardware_noise(submodes):
+    source = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+    source.d(0, 0.0, 0.0, encode=True)
+    source.double()
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True)
+    cir.s2([0, 1], 0.0, 0.0, encode=True)
+    cir.bs([0, 1], [0.4, 0.3])
+    t = torch.tensor(0.8, dtype=dtype, requires_grad=True)
+    sigma = torch.tensor(0.03, dtype=dtype, requires_grad=True)
+    model = dqp.HardwareModel(seed=17).output(1).loss(t=t)
+    model.s2().r.gaussian(sigma=sigma)
+    if submodes:
+        model.s2().submodes(relative_r=[1.0, 0.5])
+    cir.set_hardware_model(model)
+    cir.double()
+    inputs = torch.tensor([[0.4, 0.2], [0.1, -0.3], [0.25, 0.7]], dtype=dtype, requires_grad=True)
+    data = torch.linspace(0.15, 0.45, 6, dtype=dtype).reshape(3, 2).requires_grad_()
+
+    def read(initial, controls):
+        model.manual_seed(17)
+        state = cir(controls, state=source(initial))
+        if submodes:
+            state = state.to_joint()
+        return state.quadrature_moments()
+
+    actual = read(inputs, data)
+    # A new forward without data reuses the last controls, outside the mapped calculation.
+    repeated = read(inputs[-1], None)
+    torch.testing.assert_close(repeated, tuple(x[-1:] for x in actual))
+    rows = [read(row, controls) for row, controls in zip(inputs, data, strict=True)]
+    expected = tuple(torch.cat(values) for values in zip(*rows, strict=True))
+    torch.testing.assert_close(actual, expected)
+    variables = (inputs, data, t, sigma)
+    torch.testing.assert_close(
+        torch.autograd.grad(sum(x.sum() for x in actual), variables),
+        torch.autograd.grad(sum(x.sum() for x in expected), variables),
+    )
+    with pytest.raises(ValueError, match='batch sizes'):
+        read(inputs, data[:1])
+
+
+def test_bargmann_custom_output_plugin_preserves_density_representation():
+    class Density(torch.nn.Module):
+        def forward(self, state, run):
+            return state.to_dm()
+
+    cir = dq.QumodeCircuit(1, [1], backend='bargmann')
+    cir.ps(0, 0.0, encode=True)
+    cir.set_hardware_model(dqp.HardwareModel().output().use(Density()))
+    result = cir(torch.tensor([[0.1], [0.5]]))
+    assert result.den_mat and result.nmode == 1
+    torch.testing.assert_close(result.norm(), torch.ones(2))
+
+
 def test_replacing_hardware_model_invalidates_output():
     circuit = dq.QumodeCircuit(2, [1, 0], cutoff=2, backend='bargmann', den_mat=True)
     circuit()

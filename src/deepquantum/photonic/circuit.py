@@ -23,6 +23,7 @@ import deepquantum.photonic as dqp
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
+from .bargmann import BargmannPolyExp
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -108,10 +109,7 @@ if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
 
 
-# These operations transform first moments as X @ mean at every control setting.
-# Exact types let custom affine gates with an added displacement use the general formula.
-_ZERO_MEAN_PRESERVING_OPS = {
-    Barrier,
+_PASSIVE = (
     PhaseShift,
     BeamSplitter,
     BeamSplitterPhi,
@@ -119,12 +117,20 @@ _ZERO_MEAN_PRESERVING_OPS = {
     BeamSplitterSingle,
     MZI,
     UAnyGate,
+    PhotonLoss,
+)
+_ACTIVE = (Squeezing, Squeezing2, Displacement, DisplacementPosition, DisplacementMomentum, OPA, DisplacementChannel)
+
+# These operations transform first moments as X @ mean at every control setting.
+# Exact types let custom affine gates with an added displacement use the general formula.
+_ZERO_MEAN_PRESERVING_OPS = {
+    *_PASSIVE,
+    Barrier,
     Squeezing,
     Squeezing2,
     QuadraticPhase,
     ControlledX,
     ControlledZ,
-    PhotonLoss,
     OPA,
 }
 
@@ -1565,6 +1571,8 @@ class QumodeCircuit(Operation):
         ) -> list[torch.Tensor] | BargmannState:
             self.encode(controls)
             if submodes is not None:
+                if not self._with_delay:
+                    return submodes._apply_optics(sample, run, spatial, ((op, op) for op in self.operators))
                 from .submode import _clone_operation
 
                 gates = (
@@ -1594,9 +1602,31 @@ class QumodeCircuit(Operation):
             batch = state.mat_a.shape[0]
             if batch not in (1, len(data)):
                 raise ValueError('The batch sizes of data and state do not match')
-            return BargmannState._cat_batch(
-                [evolve(row, state if batch == 1 else state._select_batch(i)) for i, row in enumerate(data)]
-            )
+            if len(data) == 1:
+                return evolve(data[0], state)
+            # User operations can branch on scalar controls or change the kernel representation.
+            if (model is not None and (type(model) is not HardwareModel or model._has_custom_plugins)) or any(
+                type(op) not in _PASSIVE + _ACTIVE + (Barrier,) for _, op, _, _ in self._tdm_gate_map
+            ):
+                return BargmannState._cat_batch(
+                    [evolve(row, state if batch == 1 else state._select_batch(i)) for i, row in enumerate(data)]
+                )
+
+            def evolve_kernel(
+                controls: torch.Tensor, tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                sample = state._new(BargmannPolyExp._from_tensors(*tensors))
+                output = evolve(controls, sample)
+                return output.mat_a[0], output.vec_b[0], output.coeff_c[0]
+
+            # Each mapped kernel keeps its singleton batch axis, distinct from the superposition terms.
+            inputs = (state.mat_a, state.vec_b, state.coeff_c)
+            if batch > 1:
+                inputs = tuple(x.unsqueeze(1) for x in inputs)
+            with self._preserve_encoders():
+                result = vmap(evolve_kernel, in_dims=(0, None if batch == 1 else 0), randomness='same')(data, inputs)
+            self.encode(data[-1])
+            return state._new(BargmannPolyExp._from_tensors(*result))
         moments = [x.expand(len(data), -1, -1) for x in state]
         return vmap(evolve, randomness='same')(data, moments)
 
@@ -1713,7 +1743,7 @@ class QumodeCircuit(Operation):
 
     @contextmanager
     def _preserve_encoders(self) -> Generator[None, None, None]:
-        """Restore encoded controls and cached matrices after a TDM readout step."""
+        """Restore encoded controls and cached matrices after a mapped forward or TDM readout step."""
         saved = [
             (op, {**op.__dict__, '_buffers': op._buffers.copy()})
             for encoder in self.encoders

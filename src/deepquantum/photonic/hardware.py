@@ -879,6 +879,11 @@ class HardwareModel(nn.Module):
         return any(isinstance(b.plugin, Submodes) for b in self.bindings.values())
 
     @property
+    def _has_custom_plugins(self) -> bool:
+        builtin = (Loss, GaussianNoise, _Quantize, Submodes, _HomodyneReadout)
+        return any(type(binding.plugin) not in builtin for binding in self.bindings.values())
+
+    @property
     def _has_terminal_homodyne(self) -> bool:
         return any(Homodyne in b.op_types and b.bound_ops is None and b.delay is None for b in self.bindings.values())
 

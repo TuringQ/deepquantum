@@ -218,9 +218,10 @@ class BargmannPolyExp:
         f, g = self.expand_batch(batch), other.expand_batch(batch)
         l1, l2 = f.nlin, g.nlin
         n1, n2 = f.nvar, g.nvar
-        mat_a = f.mat_a.new_zeros(batch, l1, l2, n1 + n2, n1 + n2)
-        mat_a[..., :n1, :n1] = f.mat_a[:, :, None]
-        mat_a[..., n1:, n1:] = g.mat_a[:, None]
+        # Either factor can carry the mapped data axis, including a state followed by a fixed gate.
+        top = functional.pad(f.mat_a, (0, n2))[:, :, None].expand(-1, -1, l2, -1, -1)
+        bottom = functional.pad(g.mat_a, (n1, 0))[:, None].expand(-1, l1, -1, -1, -1)
+        mat_a = torch.cat([top, bottom], dim=-2)
         vec_b = torch.cat([f.vec_b[:, :, None].expand(-1, -1, l2, -1), g.vec_b[:, None].expand(-1, l1, -1, -1)], dim=-1)
         d1, d2 = f.aux_shape, g.aux_shape
         coeff_c = f.coeff_c.reshape(batch, l1, 1, *d1, *([1] * len(d2))) * g.coeff_c.reshape(

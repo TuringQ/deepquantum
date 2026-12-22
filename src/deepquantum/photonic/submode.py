@@ -17,22 +17,8 @@ import deepquantum.photonic as dqp
 from ..utils import _default_complex_dtype
 from .bargmann import BargmannPolyExp
 from .channel import DisplacementChannel, OPA, PhotonLoss
-from .circuit import QumodeCircuit
-from .gate import (
-    Barrier,
-    BeamSplitter,
-    BeamSplitterPhi,
-    BeamSplitterSingle,
-    BeamSplitterTheta,
-    Displacement,
-    DisplacementMomentum,
-    DisplacementPosition,
-    MZI,
-    PhaseShift,
-    Squeezing,
-    Squeezing2,
-    UAnyGate,
-)
+from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
+from .gate import Barrier, UAnyGate
 from .hardware import HardwareModel, Loss, _HardwareRun, _PluginBinding
 from .moments import (
     fock_annihilation_means,
@@ -54,9 +40,6 @@ from .qmath import (
 )
 from .source import SinglePhotonSource, Submodes
 from .state import BargmannState, BosonicState, FockState, GaussianState
-
-_PASSIVE = (BeamSplitter, BeamSplitterPhi, BeamSplitterSingle, BeamSplitterTheta, MZI, PhaseShift, UAnyGate, PhotonLoss)
-_ACTIVE = (Squeezing, Squeezing2, Displacement, DisplacementPosition, DisplacementMomentum, OPA, DisplacementChannel)
 
 _OpticalState = torch.Tensor | list[torch.Tensor] | BargmannState
 _StateT = TypeVar('_StateT', bound=_OpticalState)
@@ -1293,20 +1276,18 @@ def _evolve_bargmann_blocks(
     circuits: list[_SubmodeCircuit], parent: QumodeCircuit, model: HardwareModel, data: torch.Tensor | None
 ) -> list[BargmannState]:
     """Evolve native blocks with paired input batches and one physical hardware realization."""
-    initial = [cir.init_state for cir in circuits]
     run = model._new_run('bargmann', parent.wires)
-    if data is None or not parent.ndata or data.ndim == 1:
-        parent.encode(data if parent.ndata else None)
-        return [cir._execute(state, run=run) for cir, state in zip(circuits, initial, strict=True)]
-    if data.ndim != 2 or not len(data) or any(state.polyexp.batch_size not in (1, len(data)) for state in initial):
-        raise ValueError('Expected a nonempty batch of controls compatible with the spatial input batch.')
-    collected = [[] for _ in circuits]
-    for i, row in enumerate(data):
-        parent.encode(row)
-        for cir, state, outputs in zip(circuits, initial, collected, strict=True):
-            sample = state if state.polyexp.batch_size == 1 else state._select_batch(i)
-            outputs.append(cir._execute(sample, run=run))
-    return [BargmannState._cat_batch(outputs) for outputs in collected]
+    return [
+        parent._evolve_mapped_modes(
+            cir._prepare_photons(cir.init_state, run),
+            data if parent.ndata else None,
+            parent.wires,
+            parent.nmode,
+            submodes=cir,
+            run=run,
+        )
+        for cir in circuits
+    ]
 
 
 class _SubmodeBlocks:
