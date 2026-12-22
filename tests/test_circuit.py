@@ -51,10 +51,10 @@ def test_qubit_default_double_precision(request):
     previous = torch.get_default_dtype()
     request.addfinalizer(lambda: torch.set_default_dtype(previous))
     torch.set_default_dtype(torch.double)
-    cir = dq.QubitCircuit(1, init_state='equal')
+    cir = dq.QubitCircuit(1)
     cir.h(0)
     cir.ry(0, 0.35)
-    cir.observable(0)
+    cir.observable(0, 'x')
     assert cir.init_state.state.dtype == torch.cdouble
     cir()
     torch.testing.assert_close(cir.expectation().squeeze(), torch.tensor(0.35).cos(), atol=1e-12, rtol=0)

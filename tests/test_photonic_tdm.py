@@ -50,12 +50,15 @@ def test_global_circuit_copies_differentiable_homodyne_angles(dtype):
     torch.testing.assert_close(phi, phi.new_tensor(0.3))
 
 
-def test_global_circuit_drops_previous_homodyne_samples():
+def test_homodyne_samples_on_copy_and_unroll():
     circuit = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     circuit.s2([0, 1], 0.45, 0.1)
     circuit.homodyne(0, 0.3)
     sample = torch.tensor(0.12, requires_grad=True)
     _, mean = circuit.measurements[0](circuit(), samples=sample)
+    saved = deepcopy(circuit).measurements[0].samples
+    torch.testing.assert_close(saved.squeeze(), sample)
+    assert not saved.requires_grad
     copied = circuit.global_circuit(2, use_deepcopy=True)
     assert all(m.samples is None for m in copied.measurements)
     torch.testing.assert_close(circuit.measurements[0].samples.squeeze(), sample)

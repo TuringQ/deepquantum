@@ -60,6 +60,8 @@ def test_double_precision_controls_act_on_single_precision_means(double_precisio
     cir()
     expected = 2 * torch.tensor(0.63).sqrt() * torch.tensor(0.35).cos()
     torch.testing.assert_close(cir.quadrature_mean(0).squeeze(), expected, atol=1e-12, rtol=0)
+    # The ideal displacement uses the channel matrix directly, separately from state evolution.
+    torch.testing.assert_close(cir.get_displacement(cir.init_state.mean)[0, 0, 0], expected, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
