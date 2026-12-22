@@ -193,13 +193,21 @@ class CircuitExecutor:
     def memory_report(self) -> dict[str, int]:
         """Report native buffers and the current batch output in bytes.
 
+        The forward budget covers one statevector per sample. Backward adds a temporary
+        adjoint state. These budgets exclude snapshots, batch outputs and SDK workspace.
         PyTorch can retain additional memory for caller-held states and autograd graphs.
         """
         report = self._executor.memory_report()
         batch_bytes = self.state.nbytes if self.state is not None and self.state.ndim == 3 else 0
         report['batch_state_bytes'] = batch_bytes
         report['state_bytes'] += batch_bytes
-        return {'one_state_bytes': 8 * (1 << self.nqubit), **report}
+        one_state = 8 * (1 << self.nqubit)
+        return {
+            'one_state_bytes': one_state,
+            'forward_state_bytes_per_device': one_state,
+            'backward_state_bytes_per_device': 2 * one_state,
+            **report,
+        }
 
     def measure(
         self, shots: int | None = None, with_prob: bool = False, wires: int | list[int] | None = None

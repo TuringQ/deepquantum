@@ -509,7 +509,9 @@ def test_memory_report_and_borrowed_state(gpu):
     assert report['adjoint_bytes'] == 0
     runner.expectation().sum().backward()
     report = runner.memory_report()
-    assert report['adjoint_bytes'] == report['state_bytes']
+    assert report['adjoint_bytes'] == 0
+    assert report['forward_state_bytes_per_device'] == state.nbytes
+    assert report['backward_state_bytes_per_device'] == 2 * state.nbytes
     assert report['live_workspace_bytes'] == 0
     with torch.no_grad():
         assert runner().data_ptr() == state.data_ptr()

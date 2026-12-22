@@ -424,7 +424,7 @@ class GPUCircuitExecutor {
     py::dict out;
     out["live_workspace_bytes"] = workspace_.defined() ? workspace_.nbytes() : 0;
     out["state_bytes"] = state_.defined() ? state_.nbytes() : 0;
-    out["adjoint_bytes"] = adjoint_state_.defined() ? adjoint_state_.nbytes() : 0;
+    out["adjoint_bytes"] = 0;  // The adjoint lives only during backward.
     out["initial_snapshot_bytes"] = initial_state_.defined() ? initial_state_.nbytes() : 0;
     out["workspace_bytes"] = workspace_bytes_;
     out["sampler_workspace_bytes"] = sampler_workspace_bytes_;
@@ -450,7 +450,6 @@ class GPUCircuitExecutor {
     workspace_ = torch::Tensor();
     state_ = torch::Tensor();
     initial_state_ = torch::Tensor();
-    adjoint_state_ = torch::Tensor();
     fixed_diagonals_ = torch::Tensor();
     sampler_workspace_ = torch::Tensor();
     ops_.clear();
@@ -701,13 +700,9 @@ class GPUCircuitExecutor {
     else if (op.opcode == OpCode::Phase)
       apply_phase(state, op, op.parameter_index >= 0 ? op.parameter_scale * theta : op.angle, true);
   }
-  void build_weighted_adjoint_state(const torch::Tensor& weights) {
+  torch::Tensor build_weighted_adjoint_state(const torch::Tensor& weights) {
     bind_current_stream();
-    if (!adjoint_state_.defined()) {
-      const c10::InferenceMode inference_mode(false);
-      adjoint_state_ = torch::empty_like(state_);
-    }
-    adjoint_state_.zero_();
+    auto adjoint = torch::zeros_like(state_);
     const auto resolved_weights = weights.resolve_neg();
     for (int64_t index = 0; index < resolved_weights.numel(); ++index) {
       uint64_t x = 0, z = 0;
@@ -718,10 +713,11 @@ class GPUCircuitExecutor {
         if (pauli == 2 || pauli == 3) z |= uint64_t{1} << bit;
         if (pauli == 2) ++num_y;
       }
-      dq_pauli_action(state_.data_ptr(), adjoint_state_.data_ptr(), state_.numel(), x, z, num_y,
+      dq_pauli_action(state_.data_ptr(), adjoint.data_ptr(), state_.numel(), x, z, num_y,
                       resolved_weights.data_ptr<float>() + index, current_stream_);
       check_cuda(cudaGetLastError(), "adjoint Pauli accumulation");
     }
+    return adjoint;
   }
   void require_prepared_state(int64_t expected_generation) const {
     if (!state_ready_ || prepared_generation_ != expected_generation || generation_ != expected_generation)
@@ -729,13 +725,7 @@ class GPUCircuitExecutor {
     if (state_._version() != prepared_state_version_)
       throw std::runtime_error("prepared adjoint state was modified in place; execute forward again");
   }
-  torch::Tensor reverse_prepared(const torch::Tensor& weights, int64_t expected_generation,
-                                 std::vector<torch::Tensor>* matrix_gradients = nullptr) {
-    require_prepared_state(expected_generation);
-    build_weighted_adjoint_state(weights);
-    return reverse_from_current_adjoint(expected_generation, matrix_gradients);
-  }
-  torch::Tensor matrix_gradient(const Op& op) const {
+  torch::Tensor matrix_gradient(const Op& op, const torch::Tensor& adjoint) const {
     // cuStateVec lists target bits from least to most significant. Form (target, environment)
     // matrices in row-major gate order, selecting only active control amplitudes.
     std::vector<int64_t> axes;
@@ -746,14 +736,33 @@ class GPUCircuitExecutor {
     auto local = [&](const torch::Tensor& state) {
       auto view = state.view(shape);
       for (int bit : op.controls) view = view.narrow(nqubit_ - 1 - bit, 1, 1);
-      return view.permute(axes).reshape({op.matrix.size(0), -1});
+      return view.permute(axes);
     };
-    return local(adjoint_state_).mm(local(state_).conj().transpose(0, 1)).mul_(2);
+    auto psi = local(state_);
+    auto lambda = local(adjoint);
+    // Tile before reshaping to limit each packed operand to 64 MiB.
+    constexpr int64_t tile_bytes = 64LL << 20;
+    int64_t bytes = psi.nbytes();
+    std::vector<int64_t> split;
+    for (int axis = op.targets.size(); axis < nqubit_ && bytes > tile_bytes; ++axis) {
+      if (psi.size(axis) == 1) continue;
+      split.push_back(axis);
+      bytes /= 2;
+    }
+    auto grad = torch::zeros_like(op.matrix);
+    for (int64_t tile = 0; tile < (int64_t{1} << split.size()); ++tile) {
+      auto part = [&](torch::Tensor view) {
+        for (size_t i = 0; i < split.size(); ++i) view = view.narrow(split[i], (tile >> i) & 1, 1);
+        return view.reshape({op.matrix.size(0), -1});
+      };
+      grad.addmm_(part(lambda), part(psi).conj().transpose(0, 1));
+    }
+    return grad.mul_(2);
   }
-  torch::Tensor reverse_from_current_adjoint(int64_t expected_generation,
-                                             std::vector<torch::Tensor>* matrix_gradients = nullptr) {
+  torch::Tensor reverse_prepared(const torch::Tensor& weights, int64_t expected_generation,
+                                 std::vector<torch::Tensor>* matrix_gradients = nullptr) {
     require_prepared_state(expected_generation);
-    bind_current_stream();
+    auto adjoint = build_weighted_adjoint_state(weights);
     auto gradients =
         torch::zeros({parameter_count_}, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, device_));
 
@@ -764,37 +773,43 @@ class GPUCircuitExecutor {
     ++generation_;
     for (auto iterator = ops_.rbegin(); iterator != ops_.rend(); ++iterator) {
       const Op& op = *iterator;
-      const double theta = op.parameter_index >= 0 ? last_parameter_values_[op.parameter_index] : 0.0;
-      uint64_t controls = 0;
-      for (int bit : op.controls) controls |= uint64_t{1} << bit;
-      if (op.parameter_index >= 0 && op.gradient_kind == GradientKind::Phase) {
-        // Phase generator: project onto target=1 and the active control sector.
-        uint64_t projector = controls | (uint64_t{1} << op.targets[0]);
-        dq_pauli_contract(state_.data_ptr(), adjoint_state_.data_ptr(), partial.data_ptr<float>(), state_.numel(), 0, 0,
-                          0, projector, current_stream_);
-        check_cuda(cudaGetLastError(), "phase gradient contraction");
-        gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.parameter_scale));
-      }
-      if (op.parameter_index >= 0 && op.gradient_kind == GradientKind::PauliGenerator) {
-        uint64_t x = 0, z = 0;
-        int num_y = 0;
-        for (size_t j = 0; j < op.paulis.size(); ++j) {
-          int pauli = op.paulis[j], bit = op.targets[j];
-          if (pauli == 1 || pauli == 2) x |= uint64_t{1} << bit;
-          if (pauli == 2 || pauli == 3) z |= uint64_t{1} << bit;
-          if (pauli == 2) ++num_y;
-        }
-        dq_pauli_contract(state_.data_ptr(), adjoint_state_.data_ptr(), partial.data_ptr<float>(), state_.numel(), x, z,
-                          num_y, controls, current_stream_);
-        check_cuda(cudaGetLastError(), "Pauli gradient contraction");
-        gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.generator_coeff));
-      }
-      apply_inverse(state_, op, theta);
-      if (matrix_gradients && op.opcode == OpCode::RuntimeMatrix) matrix_gradients->push_back(matrix_gradient(op));
-      apply_inverse(adjoint_state_, op, theta);
+      reverse_gate(op, adjoint, gradients, partial, matrix_gradients);
     }
     if (matrix_gradients) std::reverse(matrix_gradients->begin(), matrix_gradients->end());
     return gradients;
+  }
+
+  void reverse_gate(const Op& op, torch::Tensor& adjoint, torch::Tensor& gradients, torch::Tensor& partial,
+                    std::vector<torch::Tensor>* matrix_gradients) {
+    const double theta = op.parameter_index >= 0 ? last_parameter_values_[op.parameter_index] : 0.0;
+    uint64_t controls = 0;
+    for (int bit : op.controls) controls |= uint64_t{1} << bit;
+    if (op.parameter_index >= 0 && op.gradient_kind == GradientKind::Phase) {
+      // The phase generator projects onto target=1 with all controls active.
+      uint64_t projector = controls | (uint64_t{1} << op.targets[0]);
+      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<float>(), state_.numel(), 0, 0, 0,
+                        projector, current_stream_);
+      check_cuda(cudaGetLastError(), "phase gradient contraction");
+      gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.parameter_scale));
+    }
+    if (op.parameter_index >= 0 && op.gradient_kind == GradientKind::PauliGenerator) {
+      uint64_t x = 0, z = 0;
+      int num_y = 0;
+      for (size_t j = 0; j < op.paulis.size(); ++j) {
+        int pauli = op.paulis[j], bit = op.targets[j];
+        if (pauli == 1 || pauli == 2) x |= uint64_t{1} << bit;
+        if (pauli == 2 || pauli == 3) z |= uint64_t{1} << bit;
+        if (pauli == 2) ++num_y;
+      }
+      dq_pauli_contract(state_.data_ptr(), adjoint.data_ptr(), partial.data_ptr<float>(), state_.numel(), x, z, num_y,
+                        controls, current_stream_);
+      check_cuda(cudaGetLastError(), "Pauli gradient contraction");
+      gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.generator_coeff));
+    }
+    apply_inverse(state_, op, theta);
+    if (matrix_gradients && op.opcode == OpCode::RuntimeMatrix)
+      matrix_gradients->push_back(matrix_gradient(op, adjoint));
+    apply_inverse(adjoint, op, theta);
   }
 
   int nqubit_, device_;
@@ -802,7 +817,7 @@ class GPUCircuitExecutor {
   cudaStream_t current_stream_{nullptr};
   bool stream_bound_{false};
   bool set_stream_known_unsupported_{false}, custatevec_uses_current_stream_{false};
-  torch::Tensor state_, initial_state_, adjoint_state_, workspace_, sampler_workspace_, fixed_diagonals_;
+  torch::Tensor state_, initial_state_, workspace_, sampler_workspace_, fixed_diagonals_;
   size_t workspace_bytes_{0}, sampler_workspace_bytes_{0};
   uint32_t sampler_max_shots_{0};
   int parameter_count_{0};
