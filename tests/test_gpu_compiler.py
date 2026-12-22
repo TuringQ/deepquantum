@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import deepquantum as dq
+from deepquantum.custatevec._distributed import _schedule
 from deepquantum.custatevec.compiler import compile_circuit
 
 
@@ -407,3 +408,20 @@ def test_compile_reuses_fixed_matrix_analysis_by_value(monkeypatch):
     recompiled = compile_circuit(circuit)
     assert recompiled.permutations == ((1, 0), (0, 1))
     assert plan.permutations == ((1, 0), (1, 0))
+
+
+@pytest.mark.parametrize('global_bits', [1, 2, 3])
+def test_grouped_layout_at_local_qubit_limit(global_bits):
+    local = 30
+    n = local + global_bits
+    circuit = dq.QubitCircuit(n, init_state=dq.custatevec.ZeroState(n))
+    circuit.h(global_bits)
+    for wire in range(global_bits):
+        circuit.h(wire)
+    plan = compile_circuit(circuit)
+    layouts, swaps, _ = _schedule(plan, local)
+    assert [len(pairs) for pairs in swaps if pairs] == [global_bits]
+    for layout, targets in zip(layouts, plan.targets, strict=True):
+        assert sorted(layout) == list(range(n))
+        assert all(layout[bit] < local for bit in targets)
+    assert circuit.init_state._is_lazy_zero
