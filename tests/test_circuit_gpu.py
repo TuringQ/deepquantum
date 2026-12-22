@@ -1,4 +1,4 @@
-"""Numerical comparisons for the optional single-GPU cuStateVec executor."""
+"""Numerical comparisons for single- and multi-GPU cuStateVec execution."""
 
 import math
 import os
@@ -1188,3 +1188,73 @@ def test_native_calls_restore_device(gpu):
     runner.close()
     runner.close()
     assert torch.cuda.current_device() == original
+
+
+@pytest.fixture
+def distributed(gpu_backend):
+    runners = []
+
+    def make(circuit, count=2):
+        if torch.cuda.device_count() < count:
+            pytest.skip(f'requires {count} GPUs')
+        runner = dq.custatevec.CircuitExecutor(circuit, backend=gpu_backend, devices=list(range(count)))
+        runners.append(runner)
+        return runner
+
+    yield make
+    for runner in runners:
+        runner.close()
+
+
+def test_distributed_measurement(distributed):
+    circuit = dq.QubitCircuit(4)
+    circuit.rz(0, encode=True)
+    circuit.cnot(0, 2)
+    circuit.cz(0, 1)
+    runner = distributed(circuit)
+    runner(torch.tensor([0.7]))
+    assert runner.communication_stats()['forward_swap_calls'] == 0
+    circuit.x(0)
+    circuit.h(1)
+    runner = distributed(circuit)
+    state = runner(torch.tensor([[0.3], [0.7]]))
+    assert state.layout != tuple(range(4))
+    assert runner.communication_stats()['forward_swap_calls'] == 2
+    for result in runner.measure(512, wires=[3, 1, 0], with_prob=True):
+        assert set(result) == {'100', '110'}
+        assert sum(count for count, _ in result.values()) == 512
+        for count, prob in result.values():
+            assert 150 < count < 362
+            assert prob.item() == pytest.approx(0.5, abs=2e-5)
+
+
+def test_distributed_wire_swap_and_global_readout(distributed):
+    circuit = dq.QubitCircuit(2)
+    circuit.ry(0, inputs=0.34)
+    circuit.swap([0, 1])
+    circuit.cnot(0, 1)
+    circuit.rz(0, inputs=0.4)
+    circuit.observable([1, 0], 'xy')
+    reference = deepcopy(circuit).double()
+    runner = distributed(circuit)
+    state = runner()
+    torch.testing.assert_close(state.gather().cpu().cdouble(), reference(), atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(runner.expectation().cpu().double(), reference.expectation(), atol=3e-5, rtol=3e-4)
+    assert runner.communication_stats()['forward_swap_calls'] == 0
+
+
+def test_distributed_simultaneous_pairs(distributed):
+    initial = torch.randn(16, dtype=torch.complex64, generator=torch.Generator().manual_seed(128))
+    circuit = dq.QubitCircuit(4, init_state=initial / initial.norm())
+    circuit.ryy([0, 1], inputs=0.35)
+    circuit.swap([0, 2])
+    circuit.cp(0, 3, inputs=-0.52)
+    circuit.observable([0, 2, 3], 'yxy')
+    runner = distributed(circuit, 4)
+    state = runner()
+    torch.testing.assert_close(state.gather().cpu(), circuit(), atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(runner.expectation().cpu(), circuit.expectation(), atol=3e-5, rtol=3e-4)
+    stats = runner.communication_stats()
+    assert stats['forward_swap_calls'] == 1
+    assert stats['forward_swap_pairs'] == 2
+    assert stats['estimated_bytes_sent'] == 12 * 8

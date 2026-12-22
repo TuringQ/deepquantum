@@ -1,4 +1,4 @@
-"""Compiled single-GPU statevector execution and adjoint differentiation."""
+"""Compiled GPU statevector execution and adjoint differentiation."""
 
 from __future__ import annotations
 
@@ -11,30 +11,53 @@ import torch
 
 from ..circuit import QubitCircuit
 from ..qmath import measure as measure_state
+from ._distributed import DistributedGPUState, compile_distributed, compile_native
 from .compiler import compile_circuit, compile_pauli_observables
 from .loader import load_gpu_executor, resolve_backend
 
 
 class CircuitExecutor:
-    """Compile a pure-state qubit circuit for one GPU.
+    """Compile a pure-state qubit circuit for one or more GPUs.
 
     Compilation snapshots the gates, fixed values, initial state and Pauli observables.
     Trainable parameters stay bound to their original tensors. Recompile after changing
     a captured value or replacing a parameter. Use :meth:`expectation` for gradients.
 
     Args:
-        circuit: A ``QubitCircuit`` with 1 to 30 qubits, ``den_mat=False`` and ``mps=False``.
+        circuit: A ``QubitCircuit`` with ``den_mat=False`` and ``mps=False``.
         backend: ``'cuquantum'`` on CUDA or ``'ixquantum'`` on CoreX. Default: ``'auto'`` (from PyTorch)
-        device: CUDA-compatible device. Default: ``None`` (current device)
+        device: Single CUDA-compatible device. Defaults to the current device.
+        devices: Distinct CUDA device IDs in shard order. The count must be a power of two
+            up to 32. Each device holds 1 to 30 local qubits. Omit ``device`` when using
+            ``devices``. The first device receives expectations and gathered states.
     """
 
     def __init__(
-        self, circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
+        self,
+        circuit: QubitCircuit,
+        *,
+        backend: str = 'auto',
+        device: str | torch.device | None = None,
+        devices: Sequence[int] | None = None,
     ) -> None:
         if not isinstance(circuit, QubitCircuit):
             raise TypeError('CircuitExecutor expects a QubitCircuit')
-        if not 1 <= circuit.nqubit <= 30:
-            raise ValueError('nqubit must be in [1, 30]')
+        if devices is not None:
+            if device is not None:
+                raise ValueError('device and devices are mutually exclusive')
+            devices = tuple(devices)
+            if (
+                not 1 <= len(devices) <= 32
+                or len(devices) & (len(devices) - 1)
+                or any(type(d) is not int or d < 0 for d in devices)
+                or len(set(devices)) != len(devices)
+            ):
+                raise ValueError('devices requires a power of two unique nonnegative CUDA IDs (1..32)')
+            device = torch.device('cuda', devices[0])
+        self._distributed = devices is not None and len(devices) > 1
+        global_bits = len(devices).bit_length() - 1 if devices else 0
+        if not 1 <= circuit.nqubit - global_bits <= 30:
+            raise ValueError('local nqubit must be in [1, 30]')
         selected = torch.device('cuda' if device is None else device)
         if selected.type != 'cuda':
             raise ValueError('CircuitExecutor requires a CUDA-compatible device')
@@ -42,8 +65,10 @@ class CircuitExecutor:
         if not torch.cuda.is_available():
             raise RuntimeError(f'CircuitExecutor requires an available GPU for {self.gpu_backend}')
         index = torch.cuda.current_device() if selected.index is None else selected.index
-        if index >= torch.cuda.device_count():
-            raise ValueError(f'CUDA device {index} is not visible')
+        self.gpu_devices = devices or (index,)
+        for d in self.gpu_devices:
+            if d >= torch.cuda.device_count():
+                raise ValueError(f'CUDA device {d} is not visible')
         self.gpu_device = torch.device('cuda', index)
         self.nqubit = circuit.nqubit
         self.shots = circuit.shots
@@ -54,31 +79,18 @@ class CircuitExecutor:
         self._encoding = plan.encoding
         with torch.inference_mode(False), torch.enable_grad():
             self._last_data = None if plan.encoding is None else plan.encoding.default_data.to(self.gpu_device)
-        self._state_version: int | None = None
-        self.state: torch.Tensor | None = None
+        self._state_version: int | tuple | None = None
+        self.state: torch.Tensor | DistributedGPUState | None = None
         self._forward_inputs: tuple[torch.Tensor, ...] = ()
         self._expectations: torch.Tensor | None = None
         module = load_gpu_executor(self.gpu_backend)
-        self._executor = module.GPUCircuitExecutor(self.nqubit, index)
-        self._executor.compile(
-            plan.opcodes.tolist(),
-            plan.targets,
-            plan.controls,
-            [None if m is None else m.to(self.gpu_device) for m in plan.matrices],
-            plan.permutations,
-            plan.diagonals,
-            plan.angles.tolist(),
-            plan.paulis,
-            plan.parameter_indices.tolist(),
-            plan.parameter_scales.tolist(),
-            plan.gradient_kinds.tolist(),
-            plan.generator_coeffs.tolist(),
-            plan.observable_paulis,
-            plan.observable_bits,
-            None if plan.initial_state is None else plan.initial_state.to(self.gpu_device),
-        )
+        if self._distributed:
+            self._executor, self._layout = compile_distributed(module, plan, self.gpu_devices)
+        else:
+            self._executor = module.GPUCircuitExecutor(self.nqubit, index)
+            compile_native(self._executor, plan, self.gpu_device)
 
-    def __call__(self, data: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(self, data: torch.Tensor | None = None) -> torch.Tensor | DistributedGPUState:
         """Evolve the initial state with the current trainable parameters.
 
         Args:
@@ -86,9 +98,11 @@ class CircuitExecutor:
                 Default: ``None`` (last encoded row, initially the values at compilation)
 
         Returns:
-            A ``complex64`` state of shape :math:`(2^n,1)` for :math:`n` qubits, with a leading
+            On one GPU, a ``complex64`` state of shape :math:`(2^n,1)` for :math:`n` qubits, with a leading
             batch axis for batched encoder data. Clone a single state to keep it across another
             forward or backward pass, which can overwrite the borrowed buffer.
+            On multiple GPUs, a ``DistributedGPUState``. Its ``gather()`` method returns
+            the same logical shape on the first device.
         """
         if self._parameter_sources:
             weights = torch.cat([p.reshape(-1).to(self.gpu_device, torch.float32) for p in self._parameter_sources])
@@ -124,7 +138,19 @@ class CircuitExecutor:
                 inputs = (angles, *matrices)
 
         self._forget_forward()
-        if batched:
+        if self._distributed:
+            if batched:
+                batch = inputs[0].shape[0]
+                local = (1 << self.nqubit) // len(self.gpu_devices)
+                shards = tuple(torch.empty((batch, local), dtype=torch.complex64, device=d) for d in self.gpu_devices)
+                for i in range(batch):
+                    row = self._execute(inputs[0][i], [m[i] for m in inputs[1:]])
+                    for dst, src in zip(shards, row, strict=True):
+                        dst[i].copy_(src)
+            else:
+                shards = tuple(self._execute(inputs[0], inputs[1:]))
+            self.state = DistributedGPUState(self._executor, shards, self._layout)
+        elif batched:
             batch_size = inputs[0].shape[0]
             states = torch.empty((batch_size, 1 << self.nqubit, 1), dtype=torch.complex64, device=self.gpu_device)
             for i in range(batch_size):
@@ -132,16 +158,17 @@ class CircuitExecutor:
             self.state = states
         else:
             self.state = self._execute(inputs[0], inputs[1:])
-        self._state_version = None if self.state.is_inference() else self.state._version
+        self._state_version = None if not self._distributed and self.state.is_inference() else self.state._version
         if encoding is not None and encoding.ndata and data is not None:
             self._last_data = (raw_samples[-1] if batched else raw_samples).clone()
         self._forward_inputs = inputs if torch.is_grad_enabled() else tuple(t.detach() for t in inputs)
         return self.state
 
-    def _execute(self, angles: torch.Tensor, matrices: Sequence[torch.Tensor]) -> torch.Tensor:
+    def _execute(self, angles: torch.Tensor, matrices: Sequence[torch.Tensor]) -> torch.Tensor | list[torch.Tensor]:
         if matrices:
             self._executor.set_runtime_matrices([m.detach() for m in matrices])
-        return self._executor.execute(angles.detach()).reshape(-1, 1)
+        state = self._executor.execute(angles.detach())
+        return state if self._distributed else state.reshape(-1, 1)
 
     def expectation(self) -> torch.Tensor:
         """Return the compiled Pauli expectations for the latest forward pass.
@@ -156,6 +183,8 @@ class CircuitExecutor:
             raise ValueError('There is no compiled observable')
         if self._state_version is not None and self.state._version != self._state_version:
             raise RuntimeError('prepared state was modified in place; execute forward again')
+        if self._distributed:
+            return self._read_expectations()
         if torch.is_grad_enabled() and any(t.requires_grad for t in self._forward_inputs):
             if self._expectations is None:
                 self._expectations = _GPUAdjointExpectation.apply(self, *self._forward_inputs)
@@ -167,6 +196,11 @@ class CircuitExecutor:
         return self._read_expectations()
 
     def _read_expectations(self) -> torch.Tensor:
+        if self._distributed:
+            shards = self.state.shards
+            if self.state.ndim == 2:
+                return self._executor.expectation(shards)
+            return torch.stack([self._executor.expectation(row) for row in zip(*shards, strict=True)])
         if self.state.ndim == 2:
             return self._executor.expectation()
         return torch.stack(
@@ -190,11 +224,18 @@ class CircuitExecutor:
         self._encoding = None
         self._executor.close()
 
+    def communication_stats(self) -> dict[str, int]:
+        """Return cumulative multi-GPU layout exchange counts and estimated logical bytes sent."""
+        if not self._distributed:
+            raise RuntimeError('communication statistics require multiple devices')
+        return self._executor.stats()
+
     def memory_report(self) -> dict[str, int]:
         """Report native buffers and the current batch output in bytes.
 
-        The forward budget covers one statevector per sample. Backward adds a temporary
-        adjoint state. These budgets exclude snapshots, batch outputs and SDK workspace.
+        Live buffer sizes are totals across devices. Per-device budgets cover one
+        shard for forward and a second shard for the adjoint during backward.
+        Snapshots, batch outputs, communication buffers and SDK workspace are extra.
         PyTorch can retain additional memory for caller-held states and autograd graphs.
         """
         report = self._executor.memory_report()
@@ -202,10 +243,11 @@ class CircuitExecutor:
         report['batch_state_bytes'] = batch_bytes
         report['state_bytes'] += batch_bytes
         one_state = 8 * (1 << self.nqubit)
+        shard = one_state // len(self.gpu_devices)
         return {
             'one_state_bytes': one_state,
-            'forward_state_bytes_per_device': one_state,
-            'backward_state_bytes_per_device': 2 * one_state,
+            'forward_state_bytes_per_device': shard,
+            'backward_state_bytes_per_device': 2 * shard,
             **report,
         }
 
@@ -238,6 +280,9 @@ class CircuitExecutor:
             or any(not isinstance(w, int) or not 0 <= w < self.nqubit for w in wires)
         ):
             raise ValueError('wires must be non-empty, unique circuit wires')
+        if self._distributed:
+            self.shots = shots
+            return self.state.measure(shots, wires, with_prob)
         if self.state.ndim == 3 or with_prob:
             self._executor.wait_for_state()
             result = measure_state(self.state, shots=shots, with_prob=with_prob, wires=wires)
@@ -249,14 +294,21 @@ class CircuitExecutor:
         self.shots = shots
         return {format(value, f'0{len(wires)}b'): count for value, count in Counter(sampled.tolist()).items()}
 
-    def expectation_from_state(self, state: torch.Tensor, observables: list[Any]) -> torch.Tensor:
+    def expectation_from_state(self, state: torch.Tensor | DistributedGPUState, observables: list[Any]) -> torch.Tensor:
         """Evaluate Pauli observables on a borrowed state without tracking gradients.
 
         Args:
-            state: Contiguous ``complex64`` tensor on the executor's device, of shape
-                :math:`(2^n,)` or :math:`(2^n,1)` with ``requires_grad=False``.
+            state: Contiguous ``complex64`` tensor on the first device, of shape
+                :math:`(2^n,)` or :math:`(2^n,1)` with ``requires_grad=False``. A multi-GPU executor
+                also accepts its own unbatched ``DistributedGPUState``.
             observables: Nonempty list of Pauli observables in output order.
         """
+        if self._distributed and isinstance(state, DistributedGPUState):
+            if state.ndim != 2 or state._executor is not self._executor:
+                raise ValueError('expected one distributed state from this executor')
+            paulis, bits = compile_pauli_observables(self.nqubit, list(observables))
+            mapped = [[state.layout[b] for b in word] for word in bits]
+            return self._executor.expectation_from_state(state.shards, paulis, mapped)
         if not isinstance(state, torch.Tensor):
             raise TypeError('state must be a torch.Tensor')
         if state.device.type != 'cuda':
@@ -278,6 +330,13 @@ class CircuitExecutor:
             raise TypeError('observables must be an iterable of DeepQuantum Pauli observables') from exc
         paulis, bits = compile_pauli_observables(self.nqubit, observable_list)
         with torch.no_grad():
+            if self._distributed:
+                chunks = state.resolve_conj().reshape(-1).chunk(len(self.gpu_devices))
+                shards = [
+                    (t if self._executor.peer_access() or d == self.gpu_device.index else t.cpu()).to(d)
+                    for t, d in zip(chunks, self.gpu_devices, strict=True)
+                ]
+                return self._executor.expectation_from_state(shards, paulis, bits)
             return self._executor.expectation_from_state(
                 state.reshape(-1), [list(value) for value in paulis], [list(value) for value in bits]
             )

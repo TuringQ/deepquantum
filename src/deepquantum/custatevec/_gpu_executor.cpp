@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,6 +23,9 @@
 extern "C" void dq_pauli_action(const void*, void*, uint64_t, uint64_t, uint64_t, int, const float*, cudaStream_t);
 extern "C" void dq_pauli_contract(const void*, const void*, float*, uint64_t, uint64_t, uint64_t, int, uint64_t,
                                   cudaStream_t);
+extern "C" void dq_z_observables(const void*, void*, uint64_t, uint64_t, const uint64_t*, int, cudaStream_t);
+
+extern "C" void dq_apply_scalar(void*, uint64_t, uint64_t, float, float, cudaStream_t);
 
 namespace py = pybind11;
 namespace {
@@ -105,6 +110,8 @@ struct Op {
 };
 
 class GPUCircuitExecutor {
+  friend class DistributedGPUCircuitExecutor;
+  bool distributed_ = false;
   // Lease scratch from the PyTorch allocator for the current stream.
   struct WorkspaceLease {
     c10::cuda::CUDAGuard guard;
@@ -195,7 +202,9 @@ class GPUCircuitExecutor {
         op.controls.push_back(value);
         op.values.push_back(1);
       }
-      if (op.targets.empty()) throw std::invalid_argument("operation has no targets");
+      if (op.targets.empty() &&
+          !(distributed_ && (op.opcode == OpCode::Permutation || op.opcode == OpCode::PauliRotation)))
+        throw std::invalid_argument("operation has no targets");
       size_t size = 0;
       if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix) {
         if (matrices[i].is_none()) throw std::invalid_argument("MATRIX op has no matrix");
@@ -244,12 +253,13 @@ class GPUCircuitExecutor {
           op.diagonal_only &= op.permutations[0][row] == static_cast<int64_t>(row);
           op.permutation_only &= op.diagonals[0][row] == c10::complex<float>(1, 0);
         }
-        if (op.diagonal_only && op.permutation_only) continue;
-        if (op.diagonal_only) {
+        // Keep local identities so operation indices match across shards.
+        if (!distributed_ && op.diagonal_only && op.permutation_only) continue;
+        if (op.diagonal_only && !op.permutation_only && !op.targets.empty()) {
           op.diagonal_offset = fixed_diagonals.size();
           for (const auto& d : op.diagonals) fixed_diagonals.insert(fixed_diagonals.end(), d.begin(), d.end());
         }
-        for (int inverse = 0; inverse < 2; ++inverse) {
+        for (int inverse = 0; inverse < 2 && !op.targets.empty(); ++inverse) {
           size_t bytes = 0;
           check_custatevec(
               custatevecApplyGeneralizedPermutationMatrixGetWorkspaceSize(
@@ -573,14 +583,14 @@ class GPUCircuitExecutor {
                             torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA, device_));
     }
   }
-  void prepare_initial() {
+  void prepare_initial(c10::complex<float> amplitude = {1, 0}) {
     ensure_state();
     if (initial_state_.defined()) {
       state_.copy_(initial_state_);
       return;
     }
     state_.zero_();
-    state_.index({0}).fill_(c10::complex<float>(1, 0));
+    if (amplitude != c10::complex<float>(0, 0)) state_.index({0}).fill_(amplitude);
   }
   void run_forward(const torch::Tensor& parameters) {
     ready();
@@ -590,19 +600,19 @@ class GPUCircuitExecutor {
     state_ready_ = false;
     last_parameter_values_ = parameter_values(parameters);
     prepare_initial();
-    for (const auto& op : ops_) {
-      if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix || op.opcode == OpCode::Permutation)
-        apply_matrix(state_, op, false);
-      else if (op.opcode == OpCode::PauliRotation)
-        apply_rotation(state_, op,
-                       op.parameter_index >= 0 ? -0.5 * op.parameter_scale * last_parameter_values_[op.parameter_index]
-                                               : op.angle);
-      else if (op.opcode == OpCode::Phase)
-        apply_phase(
-            state_, op,
-            op.parameter_index >= 0 ? op.parameter_scale * last_parameter_values_[op.parameter_index] : op.angle);
-    }
+    for (const auto& op : ops_) apply_forward(op);
     mark_forward_prepared();
+  }
+  void apply_forward(const Op& op) {
+    if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix || op.opcode == OpCode::Permutation)
+      apply_matrix(state_, op, false);
+    else if (op.opcode == OpCode::PauliRotation)
+      apply_rotation(
+          state_, op,
+          op.parameter_index >= 0 ? -0.5 * op.parameter_scale * last_parameter_values_[op.parameter_index] : op.angle);
+    else if (op.opcode == OpCode::Phase)
+      apply_phase(state_, op,
+                  op.parameter_index >= 0 ? op.parameter_scale * last_parameter_values_[op.parameter_index] : op.angle);
   }
   void require_runtime_matrices() const {
     if (!runtime_op_indices_.empty() && !runtime_matrices_ready_)
@@ -630,8 +640,20 @@ class GPUCircuitExecutor {
     sampler_workspace_bytes_ = size;
     sampler_max_shots_ = shots;
   }
+  // A diagonal with only global targets becomes a controlled scalar on this rank.
+  void apply_scalar(torch::Tensor& state, const Op& op, float real, float imag) {
+    uint64_t mask = 0;
+    for (int bit : op.controls) mask |= uint64_t{1} << bit;
+    dq_apply_scalar(state.data_ptr(), state.numel(), mask, real, imag, current_stream_);
+    check_cuda(cudaGetLastError(), "apply shard phase");
+  }
   void apply_matrix(torch::Tensor& state, const Op& op, bool adjoint) {
     if (op.opcode == OpCode::Permutation) {
+      if (op.diagonal_only && op.permutation_only) return;
+      if (op.targets.empty()) {
+        const auto value = op.diagonals[adjoint ? 1 : 0][0];
+        return apply_scalar(state, op, value.real(), value.imag());
+      }
       torch_to_custatevec();
       auto& permutation = op.permutations[adjoint ? 1 : 0];
       const auto* diagonal = op.diagonals[adjoint ? 1 : 0].data();
@@ -682,6 +704,7 @@ class GPUCircuitExecutor {
     custatevec_to_torch();
   }
   void apply_rotation(torch::Tensor& state, const Op& op, double angle) {
+    if (op.targets.empty()) return apply_scalar(state, op, std::cos(angle), std::sin(angle));
     torch_to_custatevec();
     std::vector<custatevecPauli_t> paulis;
     for (int pauli : op.paulis) paulis.push_back(static_cast<custatevecPauli_t>(pauli));
@@ -830,6 +853,7 @@ class GPUCircuitExecutor {
   std::vector<std::vector<int>> obs_p_, obs_b_;
   bool compiled_{false}, closed_{false}, state_ready_{false};
 };
+#include "_distributed.h"
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
@@ -851,4 +875,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
       .def("generation", &GPUCircuitExecutor::generation)
       .def("plan_version", &GPUCircuitExecutor::plan_version)
       .def("close", &GPUCircuitExecutor::close);
+  bind_distributed(module);
 }

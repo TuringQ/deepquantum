@@ -55,3 +55,49 @@ extern "C" void dq_pauli_contract(const void* psi, const void* lambda, float* pa
   pauli_contraction_kernel<<<1024, 256, 0, stream>>>((const Complex*)psi, (const Complex*)lambda, partial, n, x, z, ny,
                                                      control);
 }
+
+// Pass Pauli Z masks by value to avoid temporary device allocations.
+constexpr int z_tile = 8;
+struct ZTile {
+  uint64_t mask[z_tile];
+};
+
+__global__ void z_expectations(const Complex* state, float* partial, uint64_t n, uint64_t base, ZTile tile, int count) {
+  float sums[z_tile] = {};
+  for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += uint64_t(gridDim.x) * blockDim.x) {
+    const Complex a = state[i];
+    const float p = a.x * a.x + a.y * a.y;
+#pragma unroll
+    for (int j = 0; j < z_tile; ++j) sums[j] += (__popcll((base | i) & tile.mask[j]) & 1) ? -p : p;
+  }
+  __shared__ float scratch[z_tile][256];
+  for (int j = 0; j < count; ++j) scratch[j][threadIdx.x] = sums[j];
+  __syncthreads();
+  for (int stride = 128; stride; stride /= 2) {
+    if (threadIdx.x < stride)
+      for (int j = 0; j < count; ++j) scratch[j][threadIdx.x] += scratch[j][threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x < count) partial[threadIdx.x * gridDim.x + blockIdx.x] = scratch[threadIdx.x][0];
+}
+
+extern "C" void dq_z_observables(const void* state, void* out, uint64_t n, uint64_t base, const uint64_t* masks,
+                                 int count, cudaStream_t stream) {
+  for (int start = 0; start < count; start += z_tile) {
+    ZTile tile{};
+    int width = count - start < z_tile ? count - start : z_tile;
+    for (int j = 0; j < width; ++j) tile.mask[j] = masks[start + j];
+    z_expectations<<<1024, 256, 0, stream>>>((const Complex*)state, (float*)out + 1024 * start, n, base, tile, width);
+  }
+}
+
+__global__ void apply_scalar_kernel(Complex* state, uint64_t n, uint64_t controls, Complex value) {
+  for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += uint64_t(gridDim.x) * blockDim.x) {
+    if ((i & controls) == controls) state[i] = cuCmulf(state[i], value);
+  }
+}
+
+extern "C" void dq_apply_scalar(void* state, uint64_t n, uint64_t controls, float real, float imag,
+                                cudaStream_t stream) {
+  apply_scalar_kernel<<<1024, 256, 0, stream>>>((Complex*)state, n, controls, make_cuFloatComplex(real, imag));
+}

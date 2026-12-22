@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
+from typing import Any
+
+import torch
 
 from .compiler import (
     CompiledCircuitPlan,
@@ -257,4 +261,130 @@ def _local_plan(plan, layouts, local, rank, active):
         initial_state=initial,
         observable_bits=(),
         observable_paulis=(),
+    )
+
+
+def compile_distributed(module, plan, devices):
+    """Compile shard-local gates with a shared index exchange schedule."""
+    plan, names = _map_swaps(plan)
+    local = plan.nqubit - (len(devices).bit_length() - 1)
+    plan, amplitudes = _initial_column(plan, local)
+    layouts, swaps, final = _schedule(plan, local)
+    if any(swaps):
+        candidate = _defer_rotations(plan)
+        if candidate is not plan:
+            alternative = _schedule(candidate, local)
+            if _exchange_cost(alternative[1], len(devices)) < _exchange_cost(swaps, len(devices)):
+                plan = candidate
+                layouts, swaps, final = alternative
+    final = tuple(final[b] for b in names)
+    active = [(1 << len(devices)) - 1] * len(layouts)
+    plans = [_local_plan(plan, layouts, local, rank, active) for rank in range(len(devices))]
+    obs = [[final[b] for b in word] for word in plan.observable_bits]
+    executor = module.DistributedGPUCircuitExecutor(local, devices, swaps, active, plan.observable_paulis, obs)
+    if amplitudes is not None:
+        executor.set_initial_column(amplitudes)
+    for rank, device in enumerate(devices):
+        compile_native(executor.shard(rank), plans[rank], torch.device('cuda', device))
+    return executor, final
+
+
+class DistributedGPUState:
+    """Borrowed statevector shards in physical index order.
+
+    Use ``gather()`` for logical wire order. A new forward pass, backward pass or
+    executor close invalidates the borrowed state.
+    """
+
+    def __init__(self, executor: Any, shards: tuple[torch.Tensor, ...], layout: tuple[int, ...]) -> None:
+        self._executor = executor
+        self._generation = executor.generation()
+        self._shards = shards
+        self.layout = layout
+        self.ndim = shards[0].ndim + 1
+        self.nbytes = sum(t.nbytes for t in shards)
+
+    @property
+    def shards(self) -> tuple[torch.Tensor, ...]:
+        """Return one tensor per device in shard order, with a leading axis for batches."""
+        if self._executor.generation() != self._generation:
+            raise RuntimeError('distributed state is stale; execute forward again')
+        self._executor.wait_for_state()
+        return self._shards
+
+    @property
+    def _version(self):
+        return tuple(None if t.is_inference() else t._version for t in self._shards)
+
+    def gather(self) -> torch.Tensor:
+        """Copy the logical statevector (or batch) to the first device."""
+        shards = self.shards
+        n = len(self.layout)
+        shape = shards[0].shape[:-1]
+        offset = len(shape)
+        axes = [offset + n - 1 - self.layout[b] for b in reversed(range(n))]
+        copies = [t if self._executor.peer_access() or i == 0 else t.cpu() for i, t in enumerate(shards)]
+        state = torch.cat([t.to(shards[0].device) for t in copies], dim=-1)
+        return state.view(*shape, *([2] * n)).permute(*range(offset), *axes).reshape(*shape, 1 << n, 1)
+
+    def measure(self, shots: int, wires: list[int], with_prob: bool):
+        """Sample physical bits in logical output order without collecting the full state."""
+        bits = [self.layout[len(self.layout) - w - 1] for w in sorted(wires, reverse=True)]
+        shards = self.shards
+        rows = [shards] if self.ndim == 2 else zip(*shards, strict=True)
+        results = []
+        for row in rows:
+            sampled = self._executor.sample(row, bits, torch.rand(shots, dtype=torch.float64, device='cpu'))
+            counts = Counter(sampled.tolist())
+            probs = _sample_probs(row, bits, list(counts), self._executor.peer_access()) if with_prob else None
+            results.append(
+                {
+                    format(key, f'0{len(bits)}b'): count if probs is None else (count, probs[j])
+                    for j, (key, count) in enumerate(counts.items())
+                }
+            )
+        return results[0] if len(results) == 1 else results
+
+
+def _sample_probs(shards, bits, outcomes, peer_access):
+    """Compute only the requested marginal probabilities on the owning devices."""
+    local = shards[0].numel().bit_length() - 1
+    selected = sorted(b for b in bits if b < local)
+    reduce_axes = tuple(local - 1 - b for b in range(local) if b not in selected)
+    indices = [sum(((key >> bits.index(b)) & 1) << j for j, b in enumerate(selected)) for key in outcomes]
+    result = shards[0].real.new_zeros(len(outcomes))
+    for rank, state in enumerate(shards):
+        matches = [
+            j
+            for j, key in enumerate(outcomes)
+            if all(((key >> k) & 1) == ((rank >> (b - local)) & 1) for k, b in enumerate(bits) if b >= local)
+        ]
+        if matches:
+            idx = [indices[j] for j in matches]
+            if reduce_axes:
+                probs = state.abs().square().view([2] * local).sum(reduce_axes).reshape(-1)[idx]
+            else:
+                probs = state[idx].abs().square()
+            result[matches] += (probs if peer_access or rank == 0 else probs.cpu()).to(result.device)
+    return result
+
+
+def compile_native(executor, plan, device):
+    """Upload a compiled plan to a single GPU or one shard."""
+    executor.compile(
+        plan.opcodes.tolist(),
+        plan.targets,
+        plan.controls,
+        [None if m is None else m.to(device) for m in plan.matrices],
+        plan.permutations,
+        plan.diagonals,
+        plan.angles.tolist(),
+        plan.paulis,
+        plan.parameter_indices.tolist(),
+        plan.parameter_scales.tolist(),
+        plan.gradient_kinds.tolist(),
+        plan.generator_coeffs.tolist(),
+        plan.observable_paulis,
+        plan.observable_bits,
+        None if plan.initial_state is None else plan.initial_state.to(device),
     )
