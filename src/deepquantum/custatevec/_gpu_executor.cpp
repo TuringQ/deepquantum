@@ -95,6 +95,7 @@ struct Op {
   bool diagonal_only = false, permutation_only = false;
   std::vector<custatevecIndex_t> permutations[2];
   std::vector<c10::complex<float>> diagonals[2];
+  int64_t diagonal_offset{-1};
   double angle{};
   std::vector<int> paulis;
   int parameter_index{-1};
@@ -177,6 +178,8 @@ class GPUCircuitExecutor {
       initial_state_ = initial_state_.clone();
     }
 
+    // Store each fixed diagonal next to its inverse in a single device buffer.
+    std::vector<c10::complex<float>> fixed_diagonals;
     for (size_t i = 0; i < n; ++i) {
       Op op;
       op.opcode = static_cast<OpCode>(codes[i]);
@@ -242,6 +245,10 @@ class GPUCircuitExecutor {
           op.permutation_only &= op.diagonals[0][row] == c10::complex<float>(1, 0);
         }
         if (op.diagonal_only && op.permutation_only) continue;
+        if (op.diagonal_only) {
+          op.diagonal_offset = fixed_diagonals.size();
+          for (const auto& d : op.diagonals) fixed_diagonals.insert(fixed_diagonals.end(), d.begin(), d.end());
+        }
         for (int inverse = 0; inverse < 2; ++inverse) {
           size_t bytes = 0;
           check_custatevec(
@@ -260,6 +267,11 @@ class GPUCircuitExecutor {
           throw std::invalid_argument("trainable Pauli rotations require generator gradients");
       } else if (op.opcode == OpCode::Phase) {
         if (op.targets.size() != 1) throw std::invalid_argument("phase requires one target");
+        if (op.parameter_index < 0) {
+          op.diagonal_offset = fixed_diagonals.size();
+          float c = std::cos(op.angle), s = std::sin(op.angle);
+          fixed_diagonals.insert(fixed_diagonals.end(), {{1, 0}, {c, s}, {1, 0}, {c, -s}});
+        }
         c10::complex<float> diagonal[2] = {{1, 0}, {1, 0}};
         check_custatevec(custatevecApplyGeneralizedPermutationMatrixGetWorkspaceSize(
                              resources_.handle, CUDA_C_32F, nqubit_, nullptr, diagonal, CUDA_C_32F, op.targets.data(),
@@ -272,6 +284,11 @@ class GPUCircuitExecutor {
       ops_.push_back(std::move(op));
     }
 
+    fixed_diagonals_ = torch::Tensor();
+    if (!fixed_diagonals.empty())
+      fixed_diagonals_ = torch::from_blob(fixed_diagonals.data(), {int64_t(fixed_diagonals.size())},
+                                          torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCPU))
+                             .to(torch::Device(torch::kCUDA, device_));
     obs_p_ = obs_p;
     obs_b_ = obs_b;
     if (obs_p_.size() != obs_b_.size()) throw std::invalid_argument("inconsistent Pauli observable plan");
@@ -434,6 +451,7 @@ class GPUCircuitExecutor {
     state_ = torch::Tensor();
     initial_state_ = torch::Tensor();
     adjoint_state_ = torch::Tensor();
+    fixed_diagonals_ = torch::Tensor();
     sampler_workspace_ = torch::Tensor();
     ops_.clear();
     state_ready_ = false;
@@ -450,22 +468,19 @@ class GPUCircuitExecutor {
   void bind_current_stream() {
     if (closed_) throw std::runtime_error("executor is closed");
     const auto stream = c10::cuda::getCurrentCUDAStream(device_).stream();
+    if (stream_bound_ && custatevec_uses_current_stream_ && stream == current_stream_) return;
     if (stream_bound_ && stream != current_stream_) {
       check_cuda(cudaEventRecord(resources_.stream_handoff, current_stream_), "record previous executor stream");
       check_cuda(cudaStreamWaitEvent(stream, resources_.stream_handoff, 0), "wait for previous executor stream");
     }
+    if (!set_stream_known_unsupported_) {
+      const auto status = custatevecSetStream(resources_.handle, stream);
+      if (status != CUSTATEVEC_STATUS_NOT_SUPPORTED) check_custatevec(status, "set stream");
+      set_stream_known_unsupported_ = status == CUSTATEVEC_STATUS_NOT_SUPPORTED;
+    }
     current_stream_ = stream;
     stream_bound_ = true;
-    if (!set_stream_known_unsupported_) {
-      const auto status = custatevecSetStream(resources_.handle, current_stream_);
-      if (status == CUSTATEVEC_STATUS_SUCCESS) {
-        custatevec_uses_current_stream_ = true;
-        return;
-      }
-      if (status != CUSTATEVEC_STATUS_NOT_SUPPORTED) check_custatevec(status, "set stream");
-      set_stream_known_unsupported_ = true;
-    }
-    custatevec_uses_current_stream_ = false;
+    custatevec_uses_current_stream_ = !set_stream_known_unsupported_;
   }
   void torch_to_custatevec() {
     if (custatevec_uses_current_stream_ || current_stream_ == nullptr) return;
@@ -620,14 +635,18 @@ class GPUCircuitExecutor {
     if (op.opcode == OpCode::Permutation) {
       torch_to_custatevec();
       auto& permutation = op.permutations[adjoint ? 1 : 0];
-      check_custatevec(custatevecApplyGeneralizedPermutationMatrix(
-                           resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_,
-                           op.diagonal_only ? nullptr : const_cast<custatevecIndex_t*>(permutation.data()),
-                           op.permutation_only ? nullptr : op.diagonals[adjoint ? 1 : 0].data(), CUDA_C_32F, 0,
-                           op.targets.data(), op.targets.size(), op.controls.empty() ? nullptr : op.controls.data(),
-                           op.values.empty() ? nullptr : op.values.data(), op.controls.size(),
-                           workspace_bytes_ ? workspace_.data_ptr() : nullptr, workspace_bytes_),
-                       "structured matrix");
+      const auto* diagonal = op.diagonals[adjoint ? 1 : 0].data();
+      if (op.diagonal_offset >= 0)
+        diagonal = fixed_diagonals_.data_ptr<c10::complex<float>>() + op.diagonal_offset +
+                   (adjoint ? op.diagonals[0].size() : 0);
+      check_custatevec(
+          custatevecApplyGeneralizedPermutationMatrix(
+              resources_.handle, state.data_ptr(), CUDA_C_32F, nqubit_,
+              op.diagonal_only ? nullptr : const_cast<custatevecIndex_t*>(permutation.data()),
+              op.permutation_only ? nullptr : diagonal, CUDA_C_32F, 0, op.targets.data(), op.targets.size(),
+              op.controls.empty() ? nullptr : op.controls.data(), op.values.empty() ? nullptr : op.values.data(),
+              op.controls.size(), workspace_bytes_ ? workspace_.data_ptr() : nullptr, workspace_bytes_),
+          "structured matrix");
       custatevec_to_torch();
       return;
     }
@@ -644,8 +663,15 @@ class GPUCircuitExecutor {
                      "custatevecApplyMatrix");
     custatevec_to_torch();
   }
-  void apply_phase(torch::Tensor& state, const Op& op, double angle) {
-    c10::complex<float> diagonal[2] = {{1, 0}, {float(std::cos(angle)), float(std::sin(angle))}};
+  void apply_phase(torch::Tensor& state, const Op& op, double angle, bool adjoint = false) {
+    c10::complex<float> runtime[2];
+    const auto* diagonal = runtime;
+    if (op.diagonal_offset >= 0) {
+      diagonal = fixed_diagonals_.data_ptr<c10::complex<float>>() + op.diagonal_offset + (adjoint ? 2 : 0);
+    } else {
+      runtime[0] = {1, 0};
+      runtime[1] = {float(std::cos(angle)), float(std::sin(adjoint ? -angle : angle))};
+    }
 
     torch_to_custatevec();
     check_custatevec(custatevecApplyGeneralizedPermutationMatrix(
@@ -673,7 +699,7 @@ class GPUCircuitExecutor {
     else if (op.opcode == OpCode::PauliRotation)
       apply_rotation(state, op, op.parameter_index >= 0 ? 0.5 * op.parameter_scale * theta : -op.angle);
     else if (op.opcode == OpCode::Phase)
-      apply_phase(state, op, -(op.parameter_index >= 0 ? op.parameter_scale * theta : op.angle));
+      apply_phase(state, op, op.parameter_index >= 0 ? op.parameter_scale * theta : op.angle, true);
   }
   void build_weighted_adjoint_state(const torch::Tensor& weights) {
     bind_current_stream();
@@ -776,7 +802,7 @@ class GPUCircuitExecutor {
   cudaStream_t current_stream_{nullptr};
   bool stream_bound_{false};
   bool set_stream_known_unsupported_{false}, custatevec_uses_current_stream_{false};
-  torch::Tensor state_, initial_state_, adjoint_state_, workspace_, sampler_workspace_;
+  torch::Tensor state_, initial_state_, adjoint_state_, workspace_, sampler_workspace_, fixed_diagonals_;
   size_t workspace_bytes_{0}, sampler_workspace_bytes_{0};
   uint32_t sampler_max_shots_{0};
   int parameter_count_{0};

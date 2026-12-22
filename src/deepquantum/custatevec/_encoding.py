@@ -101,6 +101,7 @@ class EncodingPlan:
         self.n_parameters = 0
         self._parameter_ranges: dict[int, slice] = {}
         self._native_slots: dict[int, int] = {}
+        self._ordered_slots = True
         self.matrices: list[_MatrixBinding] = []
 
     def validate_data(self, data: torch.Tensor) -> None:
@@ -136,7 +137,9 @@ class EncodingPlan:
         source = self._source(gate, 'theta')
         if source is None:
             return -1
-        return self._native_slots.setdefault(source.start, len(self._native_slots))
+        slot = self._native_slots.setdefault(source.start, len(self._native_slots))
+        self._ordered_slots &= slot == source.start
+        return slot
 
     def add_matrix(self, gate: Gate) -> bool:
         names = _INPUTS.get(type(gate), ())
@@ -166,5 +169,5 @@ class EncodingPlan:
         if data_row.shape != (self.ndata,) or parameters.shape != (self.n_parameters,):
             raise ValueError('GPU encoder binding needs one normalized data row and one packed parameter vector')
         values = torch.cat((data_row.to(parameters.device), parameters))
-        native = values[list(self._native_slots)] if self._native_slots else parameters[:0]
+        native = values[: len(self._native_slots)] if self._ordered_slots else values[list(self._native_slots)]
         return _real_angle(native).to(torch.float32).contiguous(), [matrix.bind(values) for matrix in self.matrices]
