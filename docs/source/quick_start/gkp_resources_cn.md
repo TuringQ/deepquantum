@@ -5,7 +5,8 @@
 
 ## 选择输入态
 
-以下示例使用真空方差为 1/2 的正交量单位。
+以下示例在独立进程中显式设置真空方差为 1/2 的正交量单位，须在创建态和光路前完成。
+在已有的默认光路中使用 QEC 时可保留原生单位，见[单轮 Steane 纠错](gkp_steane_cn.md)。
 从 `deepquantum.photonic.qec` 导入资源类。父包不再直接导出 `GKPResource`。
 导入 QEC 不会替换 DeepQuantum 原生方法或修改全局单位。
 QEC 生成的有限能量态是 `qec.QECBargmannState` 或 `qec.QECBosonicState`，分别继承对应的原生态，支持直接输入原生光路。
@@ -80,7 +81,8 @@ print(lossy.photon_number_mean_var())
 单个 `loss_t(0, encode=True)` 的透射率为零时，`gkp_quality` 和 `GKPProduct` 会保留计算单边导数所需的场信息。
 对两种后端，建议在每段光路执行后、再次运行该光路之前调用 `qec.circuit_output(circuit)`。
 它读取本次执行的原始计算图并合并前序损耗信息，同时保留参考频率、单位、截断和内存预算。
-如果调用时使用了 `circuit(state=other)`，请传入 `qec.circuit_output(circuit, source=other)`。
+调用 `circuit(state=other)` 时，`qec.circuit_output(circuit)` 默认沿用本次实际输入携带的格点标定。
+若输入为没有标定信息的裸张量，或需要显式指定参考态，可传入 `qec.circuit_output(circuit, source=other)`。
 单独使用 `dqp.BosonicState(output)` 重建三个张量无法恢复这些信息，尤其可能丢失零透射率处的梯度。
 对含有线性场响应的观测量，功率导数可能发散。例如，完全损耗时相干态特征函数的虚部可有无穷大的斜率。
 Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。

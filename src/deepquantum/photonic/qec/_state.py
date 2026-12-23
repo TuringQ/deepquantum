@@ -8,8 +8,6 @@ from typing import Any
 
 import torch
 
-import deepquantum.photonic as dqp
-
 from ..bargmann import BargmannPolyExp, _check_work
 from ..gradient import _loss_readout
 from ..moments import (
@@ -594,7 +592,7 @@ class QECBosonicState(_KernelState, BosonicState):
         if fields:
             state = [getattr(value, '_loss_input', value) for value in state]
         super().__init__(state, nmode=nmode, cutoff=cutoff)
-        self._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
+        self._gkp_scale = self._quadrature_scale
         if fields:
             self._loss_fields = fields
 

@@ -1,4 +1,4 @@
-"""Capacity planning and safe casts at the native Bargmann boundary."""
+"""Capacity planning, conversion diagnostics, and memory limits for native GKP resources."""
 
 import math
 
@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import deepquantum.photonic as dqp
-from deepquantum.photonic.qec import GKPResource, QECBargmannState
+from deepquantum.photonic.qec import GKPResource, QECBargmannState, QECBosonicState
 from deepquantum.photonic.qec._state import _memory_bytes
 
 
@@ -254,3 +254,187 @@ def test_grid_budget_checked_before_dense_kernel(label, monkeypatch):
     monkeypatch.setattr(dqp.BargmannPolyExp, '_from_tensors', lambda *args: pytest.fail('Allocated the dense kernel'))
     with pytest.raises(MemoryError, match=str(size)):
         GKPResource(label, **kwargs, max_memory=size - 1)
+
+
+def test_product_rejects_before_native_allocation(monkeypatch):
+    """Either input can veto a product regardless of the requested budget."""
+    grid = GKPResource('qunaught', squeezing_db=10, backend='bosonic', max_memory='32KiB').state
+    other = GKPResource('qunaught', squeezing_db=10, backend='bosonic').state
+    # One shared real covariance and 373 squared complex means and weights.
+    size = 4**2 * 8 + 373**2 * (4 + 1) * 16
+    monkeypatch.setattr(dqp.BosonicState, 'tensor_product', lambda *args: pytest.fail('Unexpected native allocation'))
+    for left, right in ((grid, other), (other, grid), (grid, grid)):
+        with pytest.raises(MemoryError) as error:
+            left.tensor_product(right, max_memory='16MiB')
+        assert error.value.stage == 'bosonic.tensor_product'
+        assert error.value.required_bytes == size
+        assert error.value.budget_bytes == 32 * 1024
+        assert error.value.excess_bytes == size - 32 * 1024
+    assert other._max_memory is None
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize('shared_cov', [True, False])
+def test_product_exact_budget_and_shared_buffers(device, shared_cov):
+    """Use distinct storage axes, batches and native mixed-dtype promotion rules."""
+    covs, means = (1, 3) if shared_cov else (3, 1)
+    cov = torch.eye(2, dtype=torch.float32, device=device).expand(2, covs, 2, 2)
+    mean = torch.zeros(2, means, 2, 1, dtype=torch.cfloat, device=device)
+    weight = torch.full((1, 3), 1 / 3, dtype=torch.cfloat, device=device, requires_grad=True)
+    left = QECBosonicState([cov, mean, weight])
+    right = dqp.BosonicState(
+        [
+            torch.eye(4, dtype=torch.double, device=device).expand(2, 1, 4, 4),
+            torch.zeros(2, 1, 4, 1, dtype=torch.cdouble, device=device),
+            torch.full((1, 2), 0.5, dtype=torch.cdouble, device=device),
+        ]
+    )
+    native = dqp.BosonicState.tensor_product(left, right)
+    size = sum(t.numel() * t.element_size() for t in native.buffers())
+    assert left.estimate_product_bytes(right) == size
+    with pytest.raises(MemoryError) as error:
+        left.tensor_product(right, max_memory=size - 1)
+    assert error.value.excess_bytes == 1
+    result = left.tensor_product(right, max_memory=size)
+    assert result._max_memory == size and left._max_memory is None
+    for actual, expected in zip(result.buffers(), native.buffers(), strict=True):
+        torch.testing.assert_close(actual, expected)
+    result.weight.real.sum().backward()
+    torch.testing.assert_close(weight.grad, torch.ones_like(weight))
+
+
+def test_shape_only_and_density_preflight(monkeypatch):
+    """A three-mode ket fits, but its outer product must not be allocated."""
+    data = GKPResource('+i', squeezing_db=10)
+    pair = dqp.qec.gkp_bell(10, factorized=True)
+    product = dqp.qec.GKPProduct(data, pair, max_memory=None)
+    joint = product.to_bargmann()
+    assert joint.polyexp.nlin == 1815
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('unexpected preparation or allocation')
+
+    monkeypatch.setattr(GKPResource, '__init__', forbidden)
+    monkeypatch.setattr(dqp.qec.FactorizedBell, 'to_bargmann', forbidden)
+    monkeypatch.setattr(dqp.BargmannPolyExp, 'tensor_product', forbidden)
+    rng = torch.random.get_rng_state()
+    size = dqp.qec.estimate_bargmann_bytes(3, 15 * 121, den_mat=True)
+    assert dqp.qec.estimate_bargmann_bytes(3, 15 * 121) == product.estimate_bytes() == _dense_bytes(joint) == 377520
+    assert size == product.estimate_dm_bytes() == joint.estimate_dm_bytes() == 2266426800
+    assert torch.equal(rng, torch.random.get_rng_state())
+
+    with pytest.raises(dqp.qec.QECMemoryError) as error:
+        joint.to_dm(max_memory='1GiB')
+    assert error.value.stage == 'bargmann.to_dm'
+    assert error.value.required_bytes == size and error.value.budget_bytes == 2**30
+    assert error.value.excess_bytes == 1192684976
+    assert joint._check_product(True, '3GiB') == 3 * 2**30
+    with pytest.raises(MemoryError):
+        product.to_bargmann(den_mat=True, max_memory='1GiB')
+    assert product.last_conversion['stage'] == 'product.to_bargmann'
+    assert product.last_conversion['excess_bytes'] == error.value.excess_bytes
+    assert product.last_conversion['status'] == 'failed'
+    assert data.last_conversion is None and not data.conversions
+
+
+@pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
+@pytest.mark.parametrize('aux', [(), (1,), (2, 1), (2, 3)])
+def test_shape_estimate_includes_normalized_auxiliary_axes(dtype, aux):
+    """The abstract shape follows the native kernel's elimination of singleton axes."""
+    n = 1 + len(aux)
+    a = torch.zeros(2, 3, n, n, dtype=dtype)
+    kernel = dqp.BargmannPolyExp(a, a[..., 0], a.new_ones(2, 3, *aux))
+    state = QECBargmannState(kernel)
+    for output in (state, state.to_dm()):
+        estimate = dqp.qec.estimate_bargmann_bytes(1, 3, aux_shape=aux, batch=2, dtype=dtype, den_mat=output.den_mat)
+        assert estimate == _dense_bytes(output)
+
+
+@pytest.mark.parametrize('kwargs', [dict(batch=True), dict(dtype=torch.float32), dict(aux_shape=(0,)), dict(den_mat=1)])
+def test_shape_rejects_invalid_specs(kwargs):
+    """An invalid shape or dtype must not produce a misleading estimate."""
+    with pytest.raises(ValueError):
+        dqp.qec.estimate_bargmann_bytes(2, 3, **kwargs)
+
+
+def test_conversion_reports_count_actual_terms_and_preserve_history():
+    """Distinguish realized, failed and unchanged paths without replaying them."""
+    source = GKPResource('0', squeezing_db=4, amp_cutoff=0.01)
+    product = dqp.qec.GKPProduct(source, dqp.BargmannState('vac', nmode=2).double())
+    ket = product.to_bargmann()
+    assert product.last_conversion['output_components'] == 3 and _dense_bytes(ket) == 624
+    dm = product.to_bargmann(den_mat=True)
+    assert product.last_conversion['output_components'] == 9 and _dense_bytes(dm) == 6192
+    with pytest.raises(ValueError):
+        product.to_bargmann(max_memory=-1)
+    assert product.last_conversion['status'] == 'failed'
+    source.for_circuit(loss=True)
+    previous = list(source.conversions)
+    assert source.last_conversion['reason'] == 'loss' and source.last_conversion['status'] == 'success'
+    with pytest.raises(MemoryError):
+        source.to_dm('retry', max_memory=1)
+    assert source.conversions == previous
+    assert source.last_conversion['status'] == 'failed' and source.last_conversion['reason'] == 'retry'
+    assert source.last_conversion['excess_bytes'] == source.estimate_dm_bytes() - 1
+    mixed = GKPResource(source.to_dm())
+    assert mixed.to_dm() is mixed.state and mixed.last_conversion['status'] == 'unchanged'
+    combo = dqp.qec.GKPProduct(mixed, source)
+    assert combo.to_bargmann().den_mat and combo.last_conversion['reason'] == 'mixed_input'
+
+
+def test_bosonic_integer_weight_uses_promoted_dtype():
+    """A 64-bit integer weight does not promote single-precision optical buffers."""
+    raw = dqp.BosonicState(
+        [torch.eye(2, dtype=torch.float32), torch.zeros(2, 1, dtype=torch.cfloat), torch.tensor([1])]
+    )
+    source = GKPResource(raw, backend='auto')
+    product = dqp.qec.GKPProduct(raw)
+    assert source.estimate_dm_bytes() == product.estimate_bytes() == 56
+    assert _dense_bytes(product.to_bargmann(max_memory=56)) == _dense_bytes(source.to_dm(max_memory=56)) == 56
+
+
+def test_nonphysical_external_moments():
+    """Unit trace alone does not make negative photon moments physical."""
+    dm = dqp.BargmannState(torch.diag(torch.tensor([1.2, -0.2], dtype=torch.double)), nmode=1, cutoff=2, den_mat=True)
+    with pytest.raises(ValueError, match='photon number'):
+        GKPResource(dm).quality()
+
+
+@pytest.mark.parametrize('db', [8, 10, 15])
+def test_squeezing_direction_and_precision_guards(db):
+    """Test each direction separately when the ket cross terms exceed floating-point range."""
+    source = GKPResource('+i', squeezing_db=db, backend='bosonic')
+    back = dqp.qec.bargmann_to_bosonic(source.to_dm())
+    torch.testing.assert_close(dqp.qec.gkp_quality(back), source.quality(), atol=1e-9, rtol=0)
+    ket = GKPResource('+i', squeezing_db=db).state
+    before = ket.coeff_c.clone()
+    if db == 8:
+        torch.testing.assert_close(dqp.qec.gkp_quality(dqp.qec.bargmann_to_bosonic(ket)), dqp.qec.gkp_quality(ket))
+    else:
+        with pytest.raises(ValueError, match='out of range'):
+            dqp.qec.bargmann_to_bosonic(ket)
+    assert torch.equal(ket.coeff_c, before)
+
+
+def test_failed_bridge_retains_input_and_cause():
+    """A refused promotion must remain distinguishable from a missing request."""
+    source = GKPResource('0', squeezing_db=16, backend='bosonic')
+    with pytest.raises(ValueError, match='out of range'):
+        source.to_dm('diagnostic')
+    assert not source.conversions
+    assert source.last_conversion['source'] == 'bosonic'
+    assert source.last_conversion['error_type'] == 'ValueError'
+    assert 'out of range' in source.last_conversion['error']
+    assert torch.isfinite(source.quality()['photon_mean']).all()
+
+
+def test_joint_batch_preflight_includes_padding(monkeypatch):
+    """A larger auxiliary axis can push the entire padded batch over its budget."""
+    left = QECBargmannState(torch.tensor([0, 1], dtype=torch.cdouble), nmode=1)
+    right = QECBargmannState(torch.tensor([0, 0, 1], dtype=torch.cdouble), nmode=1)
+    size = _dense_bytes(left._cat_batch([left, right]))
+    wrapped = GKPResource(left, max_memory=size - 1)
+    monkeypatch.setattr(dqp.BargmannState, '_cat_batch', lambda *args: pytest.fail('Unexpected concatenation'))
+    with pytest.raises(dqp.qec.QECMemoryError) as error:
+        wrapped.state._cat_batch([wrapped.state, right])
+    assert error.value.stage == 'bargmann.cat_batch' and error.value.excess_bytes == 1

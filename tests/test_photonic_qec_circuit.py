@@ -33,11 +33,12 @@ def test_circuit_output_batched_loss_gradients(device, backend):
 
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
-def test_circuit_output_reference_frequencies(device, backend):
+@pytest.mark.parametrize('override', [False, True])
+def test_circuit_output_reference_frequencies(device, backend, override):
     source = GKPResource('qunaught', squeezing_db=8, backend=backend, cutoff=20, max_memory='1MiB').to(device)
-    circuit = dqp.QumodeCircuit(1, source.state)
+    circuit = dqp.QumodeCircuit(1, 'vac', backend=backend) if override else dqp.QumodeCircuit(1, source.state)
     circuit.ps(0, 0.0)
-    circuit.to(device=device, dtype=torch.double)()
+    circuit.to(device=device, dtype=torch.double)(state=source.state if override else None)
     out = circuit_output(circuit)
     assert out is not source.state and out is not circuit.state
     assert out.cutoff == 20 and out._max_memory == source.max_memory and out._gkp_finite
@@ -45,6 +46,38 @@ def test_circuit_output_reference_frequencies(device, backend):
         assert not out._is_gkp_grid()
         assert source.state._is_gkp_grid()
     torch.testing.assert_close(gkp_quality(out)['stabilizers'], source.quality()['stabilizers'])
+    if override:
+        circuit()
+        vacuum = circuit_output(circuit)
+        assert not hasattr(vacuum, '_gkp_frequencies')
+        assert not vacuum._gkp_finite and vacuum._max_memory is None
+
+
+def test_circuit_output_override_keeps_native_calibration_and_strictest_budget():
+    source = GKPResource('qunaught', squeezing_db=8, backend='bosonic', cutoff=20)
+    state = source.state
+    native = dqp.BosonicState([state.cov, state.mean, state.weight], cutoff=20)
+    native._gkp_frequencies = state._gkp_frequencies
+    native._max_memory = 4096
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    circuit.ps(0, 0.0)
+    circuit.double()(state=native)
+    inferred = circuit_output(circuit)
+    torch.testing.assert_close(gkp_quality(inferred)['stabilizers'], source.quality()['stabilizers'])
+    square = GKPResource('0', squeezing_db=8, backend='bosonic', max_memory='1MiB')
+    explicit = circuit_output(circuit, source=square)
+    assert explicit._gkp_frequencies == square.state._gkp_frequencies
+    assert explicit._max_memory == inferred._max_memory == native._max_memory
+
+
+def test_circuit_output_cannot_override_incompatible_input_units(monkeypatch):
+    source = GKPResource('qunaught', squeezing_db=8, backend='bosonic')
+    monkeypatch.setattr(dqp, 'hbar', 2 * dqp.hbar)
+    circuit = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    circuit.ps(0, 0.0)
+    circuit.double()(state=source.state)
+    with pytest.raises(ValueError, match='units changed'):
+        circuit_output(circuit, source=circuit.init_state)
 
 
 @pytest.mark.parametrize('use_resource', [True, False])
