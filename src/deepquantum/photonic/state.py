@@ -947,8 +947,6 @@ class BosonicState(nn.Module):
     def __init__(self, state: str | list = 'vac', nmode: int | None = None, cutoff: int | None = None) -> None:
         super().__init__()
         self._normalized_source = state == 'vac'
-        # A change of global units does not rescale already prepared quadratures.
-        self._quadrature_scale = 2 * dqp.kappa**2 / dqp.hbar
         if state == 'vac':
             if nmode is None:
                 nmode = 1
@@ -959,7 +957,6 @@ class BosonicState(nn.Module):
             cov = state[0]
             mean = state[1]
             weight = state[2]
-            self._quadrature_scale = getattr(cov, '_quadrature_scale', self._quadrature_scale)
             if not isinstance(cov, torch.Tensor):
                 cov = torch.tensor(cov, dtype=torch.float)
             if not isinstance(mean, torch.Tensor):
@@ -968,6 +965,8 @@ class BosonicState(nn.Module):
                 weight = torch.tensor(weight, dtype=torch.cfloat)
             if nmode is None:
                 nmode = cov.shape[-1] // 2
+        # A change of global units does not rescale already prepared quadratures.
+        self._quadrature_scale = getattr(cov, '_quadrature_scale', 2 * dqp.kappa**2 / dqp.hbar)
         ncomb = weight.shape[-1]
         if cov.ndim == 2:
             cov = cov.reshape(1, 1, 2 * nmode, 2 * nmode)
