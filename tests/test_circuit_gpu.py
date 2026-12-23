@@ -1420,6 +1420,37 @@ def test_distributed_measurement(distributed):
             assert prob.item() == pytest.approx(0.5, abs=2e-5)
 
 
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_distributed_matrix_workspace(distributed, dtype):
+    # A six-target dense matrix requests extra workspace on cuStateVec.
+    h = torch.tensor([[1, 1], [1, -1]], dtype=torch.complex64)
+    matrix = h
+    for _ in range(5):
+        matrix = torch.kron(matrix, h)
+    circuit = dq.QubitCircuit(7)
+    circuit.h(0)
+    circuit.ry(6, encode=True)
+    circuit.any(matrix / 8, wires=list(range(1, 7)))
+    circuit.observable(6)
+    circuit.to(dtype=dtype)
+    reference = deepcopy(circuit)
+    runner = distributed(circuit)
+    if not runner.memory_report()['workspace_bytes']:
+        pytest.skip('SDK requires no extra workspace for this matrix')
+
+    data = torch.tensor([0.4], dtype=dtype, requires_grad=True)
+    ref_data = data.detach().clone().requires_grad_()
+    torch.testing.assert_close(runner(data).gather().cpu(), reference(ref_data))
+    assert runner.memory_report()['live_workspace_bytes'] == 0
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu(), expected)
+    values.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(data.grad, ref_data.grad)
+    assert runner.memory_report()['live_workspace_bytes'] == 0
+
+
 def test_distributed_stale_state_and_streams(distributed):
     circuit = dq.QubitCircuit(3)
     circuit.rx(0, encode=True)

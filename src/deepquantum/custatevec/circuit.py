@@ -28,8 +28,10 @@ class CircuitExecutor:
         backend: ``'cuquantum'`` on CUDA or ``'ixquantum'`` on CoreX. Default: ``'auto'`` (from PyTorch)
         device: Single CUDA-compatible device. Defaults to the current device.
         devices: Distinct CUDA device IDs in shard order. The count must be a power of two
-            up to 32. Each device holds 1 to 30 local qubits. Omit ``device`` when using
-            ``devices``. The first device receives expectations and gathered states.
+            up to 32. Each device holds ``nqubit - log2(len(devices))`` local qubits (1 to 30).
+            All targets whose basis values a gate can change must be local simultaneously.
+            Use fewer GPUs if a gate exceeds this limit. Omit ``device`` when using ``devices``.
+            The first device receives expectations and gathered states.
         dtype: Statevector precision, either ``torch.complex64`` or ``torch.complex128``.
             Defaults to the dtype of the circuit's initial state.
     """

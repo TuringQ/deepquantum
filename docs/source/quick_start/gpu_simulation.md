@@ -143,6 +143,13 @@ You can skip both optional checks during sampling and training.
 Specify either `device` or `devices`. The device IDs in `devices` must be distinct, and their count must be a power of two up to 32.
 A one-element list selects the single-GPU executor.
 
+Each GPU holds $n_{\mathrm{local}} = n_{\mathrm{qubit}} - \log_2(N_{\mathrm{GPU}})$ local qubits.
+All targets whose basis values a gate can change must fit on one GPU at the same time.
+For example, a two-qubit circuit on two GPUs has one local qubit per GPU.
+CNOT needs only its target to be local, and Rzz is diagonal, so both gates work.
+Rxx and RBS each mix amplitudes across both targets and require two local qubits.
+If a gate exceeds this limit, use fewer GPUs to increase the number of local qubits.
+
 ## Train a circuit on multiple GPUs
 
 Reuse the four-qubit circuit above. Create the executor once and pass the circuit parameters to the optimizer.

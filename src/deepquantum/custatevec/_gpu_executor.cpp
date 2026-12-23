@@ -1,5 +1,6 @@
 // Shared cuStateVec API executor for cuQuantum and ixquantum.
 #include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuComplex.h>

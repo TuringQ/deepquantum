@@ -437,6 +437,18 @@ def test_precision_override():
         compile_circuit(circuit, dtype=torch.float64)
 
 
+@pytest.mark.parametrize('gate', ['rxx', 'rbs'])
+def test_distributed_mixing_target_limit(gate):
+    circuit = dq.QubitCircuit(2)
+    circuit.cnot(0, 1)
+    circuit.rzz([0, 1], encode=True)
+    _schedule(compile_circuit(circuit), local=1)
+
+    getattr(circuit, gate)([0, 1], encode=True)
+    with pytest.raises(ValueError, match=r'operation 2.*2 mixing targets.*1 local qubit.*Reduce the number of GPUs'):
+        _schedule(compile_circuit(circuit), local=1)
+
+
 @pytest.mark.parametrize('global_bits', [1, 2, 3])
 def test_grouped_layout_at_local_qubit_limit(global_bits):
     local = 30

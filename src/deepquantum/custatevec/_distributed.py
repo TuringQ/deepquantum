@@ -146,8 +146,10 @@ def _schedule(plan: CompiledCircuitPlan, local: int):
     uses = [[] for _ in range(plan.nqubit)]
     for i in reversed(range(len(required))):
         if len(required[i]) > local:
+            available = '1 local qubit' if local == 1 else f'{local} local qubits'
             raise ValueError(
-                f'operation {i} needs {len(required[i])} mixing targets but only {local} local bits are available'
+                f'operation {i} requires {len(required[i])} mixing targets, but each GPU has only {available}. '
+                'Reduce the number of GPUs.'
             )
         for bit in required[i]:
             uses[bit].append(i)

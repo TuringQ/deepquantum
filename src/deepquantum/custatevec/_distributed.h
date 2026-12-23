@@ -59,18 +59,21 @@ class DistributedGPUCircuitExecutor {
     for (int device : devices) {
       const c10::cuda::CUDAGuard guard(device);
       for (int peer : devices) {
-        if (device == peer) continue;
+        if (device == peer || !peer_access_) continue;
         int supported = 0;
         check_cuda(cudaDeviceCanAccessPeer(&supported, device, peer), "query P2P");
         if (!supported) {
           peer_access_ = false;
           continue;
         }
-        auto status = cudaDeviceEnablePeerAccess(peer, 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled)
-          cudaGetLastError();
-        else
-          check_cuda(status, "enable P2P");
+        // The allocator also grants access to async pools and expandable segments.
+        try {
+          c10::cuda::CUDACachingAllocator::enablePeerAccess(device, peer);
+        } catch (const c10::Error& error) {
+          peer_access_ = false;
+          TORCH_WARN("Failed to enable P2P from GPU ", device, " to GPU ", peer,
+                     ", falling back to host staging. ", error.what_without_backtrace());
+        }
       }
       auto rank = std::make_unique<GPUCircuitExecutor>(local, device);
       rank->distributed_ = true;
@@ -182,7 +185,7 @@ class DistributedGPUCircuitExecutor {
       swap(states, segment.swaps, false);
       for (size_t i = 0; i < ranks_.size(); ++i) {
         auto& r = shard(i);
-        const c10::cuda::CUDAGuard guard(r.device_);
+        GPUCircuitExecutor::WorkspaceLease lease(r);
         for (size_t j = segment.begin; j < segment.end; ++j)
           if (active_[j] & (1u << i)) r.apply_forward(r.ops_[j]);
       }
@@ -248,7 +251,7 @@ class DistributedGPUCircuitExecutor {
     for (auto segment = segments_.rbegin(); segment != segments_.rend(); ++segment) {
       for (size_t i = 0; i < ranks_.size(); ++i) {
         auto& r = shard(i);
-        const c10::cuda::CUDAGuard guard(r.device_);
+        GPUCircuitExecutor::WorkspaceLease lease(r);
         for (size_t j = segment->end; j-- > std::max(segment->begin, first);) {
           const auto& op = r.ops_[j];
           if (active_[j] & (1u << i))
