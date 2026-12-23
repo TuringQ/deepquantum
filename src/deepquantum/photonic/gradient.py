@@ -181,10 +181,7 @@ def _attach(value: Any, fields: _Fields) -> Any:
         return value
     if isinstance(value, torch.Tensor) and value.requires_grad:
         roots, curvatures = zip(*fields, strict=True)
-        result = _Readout.apply(value, roots, *curvatures)
-        if hasattr(value, '_quadrature_scale'):
-            result._quadrature_scale = value._quadrature_scale
-        return result
+        return _Readout.apply(value, roots, *curvatures)
     if isinstance(value, tuple):
         return tuple(_attach(item, fields) for item in value)
     if isinstance(value, list):

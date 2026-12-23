@@ -1,5 +1,8 @@
 """Preserve QEC calibration and exact loss derivatives across native circuit calls."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -11,7 +14,8 @@ DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
-def test_circuit_output_batched_loss_gradients(device, backend):
+@pytest.mark.parametrize('override', [False, True])
+def test_circuit_output_batched_loss_gradients(device, backend, override):
     # A coherent input remains coherent with <n> = |alpha|^2 T1 T2.
     # Each stage has a different fully attenuated batch element.
     first = dqp.QumodeCircuit(1, 'vac', backend=backend, den_mat=True)
@@ -21,9 +25,11 @@ def test_circuit_output_batched_loss_gradients(device, backend):
     t2 = torch.tensor([[0.6], [0.0], [0.4]], dtype=torch.double, device=device, requires_grad=True)
     first.to(device=device, dtype=torch.double)(t1)
     intermediate = circuit_output(first)
-    second = dqp.QumodeCircuit(1, intermediate)
+    second = (
+        dqp.QumodeCircuit(1, 'vac', backend=backend, den_mat=True) if override else dqp.QumodeCircuit(1, intermediate)
+    )
     second.loss_t(0, inputs=0.5, encode=True)
-    second.to(device=device, dtype=torch.double)(t2)
+    second.to(device=device, dtype=torch.double)(t2, state=intermediate if override else None)
     out = circuit_output(second)
     photons = gkp_quality(out)['photon_mean'].sum()
     torch.testing.assert_close(photons, (0.25 * t1 * t2).sum(), atol=1e-12, rtol=0)
@@ -53,6 +59,42 @@ def test_circuit_output_reference_frequencies(device, backend, override):
         assert not vacuum._gkp_finite and vacuum._max_memory is None
 
 
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_circuit_output_calibration_belongs_to_this_run(backend):
+    """Keep calibration after the resource is released, without tagging the native circuit."""
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir.ps(0, 0.0)
+    cir.double()
+    units = dqp.hbar, dqp.kappa
+    for label in ('qunaught', '0', 'qunaught'):
+        src = GKPResource(label, squeezing_db=8, backend=backend, cutoff=18, max_memory='1MiB')
+        reference = src.quality()['stabilizers'].detach()
+        owner = weakref.ref(src.state)
+        cir(state=src.state)
+        del src
+        gc.collect()
+        assert owner() is None
+        state = circuit_output(cir)
+        assert state.cutoff == 18 and state._max_memory == 2**20
+        torch.testing.assert_close(gkp_quality(state)['stabilizers'], reference)
+        assert not hasattr(cir, '_input_reference')
+        if backend == 'bosonic':
+            assert not any(hasattr(t, '_quadrature_scale') for t in cir.state)
+    assert (dqp.hbar, dqp.kappa) == units
+
+
+def test_circuit_output_does_not_guess_grid_from_a_copy():
+    src = GKPResource('qunaught', squeezing_db=8, backend='bosonic', cutoff=18)
+    cir = dqp.QumodeCircuit(1, src.state)
+    cir.ps(0, 0.0)
+    copied = [x.clone() for x in (src.state.cov, src.state.mean, src.state.weight)]
+    cir.double()(state=copied)
+    unlabelled = circuit_output(cir)
+    assert not hasattr(unlabelled, '_gkp_frequencies')
+    explicit = circuit_output(cir, source=src)
+    torch.testing.assert_close(gkp_quality(explicit)['stabilizers'], src.quality()['stabilizers'])
+
+
 def test_circuit_output_override_keeps_native_calibration_and_strictest_budget():
     source = GKPResource('qunaught', squeezing_db=8, backend='bosonic', cutoff=20)
     state = source.state
@@ -62,12 +104,16 @@ def test_circuit_output_override_keeps_native_calibration_and_strictest_budget()
     circuit = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
     circuit.ps(0, 0.0)
     circuit.double()(state=native)
-    inferred = circuit_output(circuit)
-    torch.testing.assert_close(gkp_quality(inferred)['stabilizers'], source.quality()['stabilizers'])
+    # The native backend returns only tensors. Supply the original state when
+    # custom readout metadata lives exclusively on that input object.
+    calibrated = circuit_output(circuit, input_state=native)
+    torch.testing.assert_close(gkp_quality(calibrated)['stabilizers'], source.quality()['stabilizers'])
     square = GKPResource('0', squeezing_db=8, backend='bosonic', max_memory='1MiB')
-    explicit = circuit_output(circuit, source=square)
+    explicit = circuit_output(circuit, input_state=native, source=square)
     assert explicit._gkp_frequencies == square.state._gkp_frequencies
-    assert explicit._max_memory == inferred._max_memory == native._max_memory
+    assert explicit._max_memory == calibrated._max_memory == native._max_memory
+    with pytest.raises(ValueError, match='actual state'):
+        circuit_output(circuit, input_state=square.state)
 
 
 def test_circuit_output_cannot_override_incompatible_input_units(monkeypatch):

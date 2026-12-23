@@ -965,8 +965,6 @@ class BosonicState(nn.Module):
                 weight = torch.tensor(weight, dtype=torch.cfloat)
             if nmode is None:
                 nmode = cov.shape[-1] // 2
-        # A change of global units does not rescale already prepared quadratures.
-        self._quadrature_scale = getattr(cov, '_quadrature_scale', 2 * dqp.kappa**2 / dqp.hbar)
         ncomb = weight.shape[-1]
         if cov.ndim == 2:
             cov = cov.reshape(1, 1, 2 * nmode, 2 * nmode)
@@ -1408,10 +1406,7 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     nmode = 0
     if cutoff is None:
         cutoff = states[0].cutoff
-    scale = states[0]._quadrature_scale
     for state in states:
-        if state._quadrature_scale != scale:
-            raise ValueError('Cannot combine Bosonic states prepared in different quadrature units')
         covs.append(xxpp_to_xpxp(state.cov))
         means.append(xxpp_to_xpxp(state.mean))
         weights.append(state.weight)
@@ -1420,6 +1415,5 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     mean = xpxp_to_xxpp(vmap(combine_tensors)(means, ndim_ds=1))
     weight = vmap(multi_kron)(weights)
     combined = BosonicState([cov, mean, weight], nmode, cutoff)
-    combined._quadrature_scale = scale
     combined._normalized_source = all(state._normalized_source for state in states)
     return combined

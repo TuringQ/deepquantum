@@ -10,7 +10,6 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from functools import cache, partial
 from operator import index as operator_index
-from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING, overload
 
 import numpy as np
@@ -339,20 +338,12 @@ class QumodeCircuit(Operation):
         self._state_raw = None
         self._state_detector = None
         self._state_units = None
-        self._input_reference = None
         self._state_gaussian_ket = False
         self._prepared_bosonic_weight = None
         self._pnr_input_cov = None
         self._count_input_displaced = None
         self.state_measured = None
         self.__dict__['_submode_circuit'] = None
-
-    def _record_input_reference(self, state: BosonicState | BargmannState) -> None:
-        """Keep the current input's readout metadata without retaining the state or its preparation."""
-        fields = ('_gkp_frequencies', '_gkp_scale', '_quadrature_scale', '_gkp_finite', '_max_memory', '_loss_fields')
-        self._input_reference = SimpleNamespace(
-            cutoff=state.cutoff, **{key: getattr(state, key) for key in fields if hasattr(state, key)}
-        )
 
     @staticmethod
     def _normalize_detector(detector: str) -> str:
@@ -748,8 +739,6 @@ class QumodeCircuit(Operation):
                 state = GaussianState(state=state, nmode=nmode, cutoff=self.cutoff)
             elif self.backend == 'bosonic':
                 state = BosonicState(state=state, nmode=nmode, cutoff=self.cutoff)
-        if self.backend == 'bosonic':
-            self._record_input_reference(state)
         cov, mean = state.cov, state.mean
         if (
             self.backend == 'gaussian'
@@ -801,8 +790,6 @@ class QumodeCircuit(Operation):
             if self.backend == 'gaussian':
                 self.state = [cov, mean]
             elif self.backend == 'bosonic':
-                # The public [cov, mean, weight] list otherwise loses the input coordinate scale.
-                cov._quadrature_scale = getattr(state, '_gkp_scale', state._quadrature_scale)
                 self.state = [cov, mean, weight]
         return self.state
 
@@ -859,7 +846,6 @@ class QumodeCircuit(Operation):
             state = self.init_state
         elif not isinstance(state, BargmannState):
             state = BargmannState(state, nmode=self.nmode, cutoff=self.cutoff, den_mat=self.den_mat)
-        self._record_input_reference(state)
         if self._with_delay and state.nmode == self.nmode:
             nloop = self._nmode_tdm - self.nmode
             state = self._join_tdm_memory(self._tdm_vacuum(nloop, state), state)

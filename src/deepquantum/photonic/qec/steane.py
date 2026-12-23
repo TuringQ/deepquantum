@@ -9,7 +9,8 @@ import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
 from ..state import BosonicState
-from .bridge import _check_units
+from ._calibration import check_joint_input, remember_readout
+from ._state import QECBosonicState
 from .gkp import GKPRecord, _check_calibration, _quadrature_unit, gkp_decode
 
 
@@ -65,13 +66,9 @@ class SteaneGKP(nn.Module):
             wire order. The record contains ``(q, p)`` samples, syndrome and displacement
             of shape ``(2,)`` in QEC units, plus the original readings and source units.
         """
-        if isinstance(state, list) and len(state) == 3:
-            state = BosonicState(state)
-        if not isinstance(state, BosonicState):
-            raise TypeError('Expected a BosonicState or [cov, mean, weight]')
         hbar, kappa = dqp.hbar, dqp.kappa
         _quadrature_unit(hbar, kappa)
-        _check_units(state)
+        state = check_joint_input(state)
         n = state.nmode
         data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
         if max(data, aq, ap) >= n:
@@ -104,7 +101,10 @@ class SteaneGKP(nn.Module):
         keep = [w for w in range(n) if w not in (aq, ap)]
         idx = keep + [n + w for w in keep]
         cov, mean, weight = joint
-        output = BosonicState([cov[..., idx, :][..., idx], mean[..., idx, :], weight], cutoff=state.cutoff)
+        output = QECBosonicState([cov[..., idx, :][..., idx], mean[..., idx, :], weight], cutoff=state.cutoff)
+        output._max_memory = getattr(state, '_max_memory', None)
+        output._gkp_finite = getattr(state, '_gkp_finite', False)
+        remember_readout(output)
         q, p = records
         result = GKPRecord(
             torch.stack([q.samples, p.samples]),

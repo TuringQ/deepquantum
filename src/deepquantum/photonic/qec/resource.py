@@ -12,12 +12,13 @@ import deepquantum.photonic as dqp
 from ..gradient import _loss_readout
 from ..state import BargmannState, BosonicState
 from ._bell import gkp_bell as gkp_bell
+from ._calibration import check_units, remember_readout, unit_scale
 from ._checkpoint import check_buffers, prepare_buffers
 from ._diagnostics import bosonic_moments, displaced_trace, fock_moments
 from ._grid import damping, grid_moments, logical_batch, logical_ket
 from ._prepare import prepare_grid
 from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
-from .bridge import _bosonic_dm_bytes, _check_units, bargmann_to_bosonic, bosonic_to_bargmann
+from .bridge import _bosonic_dm_bytes, bargmann_to_bosonic, bosonic_to_bargmann
 from .capacity import QECMemoryError
 from .ideal import IdealGKPState
 from .tomography import TomographyRecord, _aligned_square, _restore_tomography, _tomography_record
@@ -87,7 +88,7 @@ def gkp_quality(
 def _quality(state, frequencies) -> dict:
     """Differentiate the complete diagnostic, including the final contrast."""
     if isinstance(state, BosonicState):
-        _check_units(state)
+        check_units(state)
         freq = _frequencies(frequencies, state.cov)
         stabilizers, mean, var = bosonic_moments(state, freq)
     else:
@@ -260,10 +261,12 @@ class GKPResource(nn.Module):
             probability = self._external(state, backend, probability, frequencies)
         self.metadata['backend'] = self.backend
         if isinstance(self.state, BosonicState):
-            self._unit_scale = 2 * dqp.kappa**2 / dqp.hbar
+            self._unit_scale = unit_scale()
             # Keep calibration on the wrapper when retaining a caller's native object.
             if self.state is not state:
                 self.state._gkp_scale = self._unit_scale
+            if isinstance(self.state, QECBosonicState):
+                remember_readout(self.state)
         self.register_buffer('probability', probability)
         if isinstance(self.state, BargmannState) and self.state.den_mat:
             self.register_load_state_dict_post_hook(_restore_tomography)
@@ -360,7 +363,7 @@ class GKPResource(nn.Module):
         inherited = getattr(state, '_max_memory', None)
         self.max_memory = _min_memory(self.max_memory, inherited)
         if bosonic:
-            _check_units(state)
+            check_units(state)
             norm = _check_bosonic(state)
         else:
             native = as_qec(state)
@@ -438,7 +441,7 @@ class GKPResource(nn.Module):
                 raise ValueError('An ideal resource has no density kernel. Prepare it with epsilon_reg')
             budget = _min_memory(self.max_memory, _memory_bytes(max_memory))
             if bosonic:
-                _check_units(state, self._unit_scale)
+                check_units(state, self._unit_scale)
                 dm = bosonic_to_bargmann(state, max_memory=budget)
             else:
                 dm = state if state.den_mat else as_qec(state).to_dm(max_memory=budget)
@@ -460,7 +463,7 @@ class GKPResource(nn.Module):
         if loss and isinstance(self.state, BargmannState):
             return self.to_dm('loss')
         if isinstance(self.state, BosonicState):
-            _check_units(self.state, self._unit_scale)
+            check_units(self.state, self._unit_scale)
         return self.state
 
     def precision_status(self) -> dict:

@@ -81,8 +81,12 @@ print(lossy.photon_number_mean_var())
 单个 `loss_t(0, encode=True)` 的透射率为零时，`gkp_quality` 和 `GKPProduct` 会保留计算单边导数所需的场信息。
 对两种后端，建议在每段光路执行后、再次运行该光路之前调用 `qec.circuit_output(circuit)`。
 它读取本次执行的原始计算图并合并前序损耗信息，同时保留参考频率、单位、截断和内存预算。
-调用 `circuit(state=other)` 时，`qec.circuit_output(circuit)` 默认沿用本次实际输入携带的格点标定。
-若输入为没有标定信息的裸张量，或需要显式指定参考态，可传入 `qec.circuit_output(circuit, source=other)`。
+调用 `circuit(state=resource.state)` 时，QEC 制备的态会自动传递格点标定。
+若自定义标定仅保存在原生输入对象上，先执行 `circuit(state=native)`，再调用
+`qec.circuit_output(circuit, input_state=native)`。对 Bosonic 光路需传入本次实际使用的对象。
+若原始输入为没有标定的张量，或需要另选参考格点，可用 `source=resource` 显式指定读出参考。
+两个参数可以同时使用，显式参考不能放宽输入态的内存或单位限制。
+复制或重新拼装张量可能丢失来源信息，长期保存时应一并记录单位与标定。
 单独使用 `dqp.BosonicState(output)` 重建三个张量无法恢复这些信息，尤其可能丢失零透射率处的梯度。
 对含有线性场响应的观测量，功率导数可能发散。例如，完全损耗时相干态特征函数的虚部可有无穷大的斜率。
 Bosonic 态依赖制备时的正交量单位，使用过程中应保持相同单位。

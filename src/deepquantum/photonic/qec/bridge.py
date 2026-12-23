@@ -8,6 +8,7 @@ import deepquantum.photonic as dqp
 
 from ..bargmann import BargmannPolyExp
 from ..state import BargmannState, BosonicState
+from ._calibration import check_units, remember_readout, unit_scale
 from ._state import QECBargmannState, QECBosonicState, _memory_bytes, _min_memory, as_qec
 from .capacity import check_memory, dense_kernel_bytes
 
@@ -16,23 +17,15 @@ def _copy_calibration(source, result):
     """A change of representation leaves the calibrated grid unchanged."""
     if fields := getattr(source, '_loss_fields', None):
         result._loss_fields = fields
-    if hasattr(source, '_gkp_frequencies'):
-        result._gkp_frequencies = source._gkp_frequencies
+    if (frequencies := getattr(source, '_gkp_frequencies', None)) is not None:
+        result._gkp_frequencies = frequencies
     if getattr(source, '_gkp_finite', False):
         result._gkp_finite = True
     if getattr(source, '_max_memory', None) is not None:
         result._max_memory = source._max_memory
     if isinstance(result, BosonicState):
-        result._gkp_scale = 2 * dqp.kappa**2 / dqp.hbar
+        result._gkp_scale = unit_scale()
     return result
-
-
-def _check_units(state: BosonicState, expected: float | None = None) -> None:
-    """A Bosonic mean and covariance are expressed in the units active at preparation."""
-    scale = 2 * dqp.kappa**2 / dqp.hbar
-    prepared = getattr(state, '_gkp_scale', getattr(state, '_quadrature_scale', scale))
-    if not math.isclose(prepared, scale) or (expected is not None and not math.isclose(expected, scale)):
-        raise ValueError('Photonic units changed. Restore hbar and kappa before using this Bosonic grid')
 
 
 def _basis(nmode: int, ref: torch.Tensor) -> torch.Tensor:
@@ -99,7 +92,7 @@ def bosonic_to_bargmann(state: BosonicState, *, max_memory: int | str | None = N
         ValueError: Covariances are not real symmetric positive definite, or
             the kernel coefficients or trace factors exceed the working precision.
     """
-    _check_units(state)
+    check_units(state)
     cov, mean, weight = state.cov, state.mean, state.weight
     dtype = _bosonic_kernel_dtype(state)
     budget = _min_memory(getattr(state, '_max_memory', None), _memory_bytes(max_memory))
@@ -180,4 +173,5 @@ def bargmann_to_bosonic(state: BargmannState, *, max_memory: int | str | None = 
     weight = _weight(dm.coeff_c, (x * linear).sum((-2, -1)) / 2 - log_det)
     result = _copy_calibration(state, QECBosonicState([cov, x / math.sqrt(scale), weight], cutoff=state.cutoff))
     result._max_memory = budget
+    remember_readout(result)
     return result

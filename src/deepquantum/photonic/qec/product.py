@@ -12,6 +12,7 @@ from ..gradient import _loss_readout
 from ..moments import moment_wires, project_quadrature_moments
 from ..state import BargmannState, BosonicState
 from ._bell_moments import bell_characteristic
+from ._calibration import check_units
 from ._checkpoint import check_buffers, isolate_buffer_views, prepare_buffers, same_record
 from ._diagnostics import (
     _BOSONIC_BLOCK_BYTES,
@@ -23,7 +24,7 @@ from ._diagnostics import (
 )
 from ._grid import grid_characteristic
 from ._state import QECBargmannState, _memory_bytes, _min_memory, as_qec
-from .bridge import _bosonic_kernel_dtype, _check_units, bosonic_to_bargmann
+from .bridge import _bosonic_kernel_dtype, bosonic_to_bargmann
 from .capacity import check_memory, dense_kernel_bytes
 from .factorized import FactorizedBell
 from .resource import GKPResource, _SQUARE, _conversion_failure
@@ -32,7 +33,7 @@ from .resource import GKPResource, _SQUARE, _conversion_failure
 def _local_pair(state, quadratures: bool):
     """Read one normalized factor in its native representation."""
     if isinstance(state, BosonicState):
-        _check_units(state)
+        check_units(state)
         if quadratures:
             # Center the components first so a large displacement cannot
             # obscure the local variance in a subtraction of raw moments.
@@ -54,7 +55,7 @@ def _local_pair(state, quadratures: bool):
 
 def _bosonic_characteristic(state: BosonicState, k: torch.Tensor, budget: int | None) -> torch.Tensor:
     """Read independent copies of one Gaussian sum in bounded frequency blocks."""
-    _check_units(state)
+    check_units(state)
     k = k * (math.sqrt(2 / dqp.hbar) * dqp.kappa)
     # The trace is real. An imaginary residual could introduce a spurious
     # odd field derivative at complete loss.

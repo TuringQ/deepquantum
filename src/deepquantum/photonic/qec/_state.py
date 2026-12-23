@@ -19,6 +19,7 @@ from ..moments import (
     resolve_photon_centering,
 )
 from ..state import BargmannState, BosonicState, FockState
+from ._calibration import check_units, remember_readout, unit_scale
 from ._kernel import _can_specialize, _is_fock_lift, scaled_contract
 from .capacity import check_memory, dense_kernel_bytes
 
@@ -168,6 +169,9 @@ class QECBargmannState(_KernelState, BargmannState):
         state = QECBargmannState(polyexp, den_mat=den_mat, cutoff=self.cutoff)
         state._max_memory = self._max_memory
         state._gkp_finite = self._gkp_finite
+        # Gates preserve the reference observable, not the prepared-state fast paths.
+        if state.nmode == self.nmode and hasattr(self, '_gkp_frequencies'):
+            state._gkp_frequencies = self._gkp_frequencies
         if fields := getattr(self, '_loss_fields', None):
             state._loss_fields = fields
         return state
@@ -229,6 +233,8 @@ class QECBargmannState(_KernelState, BargmannState):
         freq = getattr(states[0], '_gkp_frequencies', None)
         if freq is not None and all(getattr(s, '_gkp_frequencies', None) == freq for s in states):
             result._gkp_frequencies = freq
+        elif hasattr(result, '_gkp_frequencies'):
+            del result._gkp_frequencies
         return result
 
     def _kernel_bytes(self, den_mat: bool, other: 'BargmannState | None' = None) -> int:
@@ -592,7 +598,7 @@ class QECBosonicState(_KernelState, BosonicState):
         if fields:
             state = [getattr(value, '_loss_input', value) for value in state]
         super().__init__(state, nmode=nmode, cutoff=cutoff)
-        self._gkp_scale = self._quadrature_scale
+        self._gkp_scale = unit_scale()
         if fields:
             self._loss_fields = fields
 
@@ -617,7 +623,13 @@ class QECBosonicState(_KernelState, BosonicState):
     def _apply(self, fn: Any) -> 'BosonicState':
         if self._gkp_finite:
             self._check_cast(fn)
-        return super()._apply(fn)
+        result = super()._apply(fn)
+        remember_readout(result)
+        return result
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        remember_readout(self)
 
     def estimate_product_bytes(self, state: BosonicState) -> int:
         """Count output bytes for the native Bosonic product, excluding temporary storage.
@@ -639,10 +651,8 @@ class QECBosonicState(_KernelState, BosonicState):
 
     def tensor_product(self, state: BosonicState, *, max_memory: int | str | None = None) -> 'QECBosonicState':
         """Append independent modes within the smallest output budget from both inputs and this call."""
-        from .bridge import _check_units
-
-        _check_units(self)
-        _check_units(state)
+        check_units(self)
+        check_units(state)
         budget = _min_memory(self._max_memory, getattr(state, '_max_memory', None), _memory_bytes(max_memory))
         if budget is not None:
             check_memory('bosonic.tensor_product', self.estimate_product_bytes(state), budget, 'Bosonic tensor product')
@@ -651,6 +661,7 @@ class QECBosonicState(_KernelState, BosonicState):
         result._max_memory = budget
         if fields := _collect_loss_fields((self, state)):
             result._loss_fields = fields
+        remember_readout(result)
         return result
 
 
