@@ -10,7 +10,7 @@ import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
 from ..state import BosonicState
-from .gkp import DecodeResult, _check_calibration, _quadrature_unit, gkp_decode
+from .gkp import DecodeResult, _check_calibration, gkp_decode
 
 
 class SteaneGKP(nn.Module):
@@ -20,14 +20,16 @@ class SteaneGKP(nn.Module):
     The q step uses a SUM of gain +1 from data to the plus ancilla. The p step
     uses a SUM of gain -1 from the zero ancilla to data. Each measurement is
     conditioned and corrected before the next step. Wires refer to the original
-    joint state, starting at zero.
+    joint state, starting at zero. Save the constructor settings separately
+    when using ``state_dict()``. Gradients through the conditional state hold
+    the sampled readings fixed and do not include the sampling distribution.
 
     Args:
         data_wire: Data mode receiving the two ideal displacements.
         q_ancilla_wire: Logical plus ancilla for the q measurement.
         p_ancilla_wire: Logical zero ancilla for the p measurement.
-        spacing: Logical grid spacing in QEC units (vacuum variance 1/2).
-            Defaults to :math:`\sqrt{\pi}`, independent of the photonic backend units.
+        spacing: Logical grid spacing in the circuit's quadrature units.
+            Defaults to :math:`\sqrt{\pi\hbar/2}/\kappa` at the time of correction.
         gain: Dimensionless feedback gain for both quadratures.
     """
 
@@ -44,16 +46,24 @@ class SteaneGKP(nn.Module):
         wires = (data_wire, q_ancilla_wire, p_ancilla_wire)
         if any(not isinstance(w, int) or isinstance(w, bool) or w < 0 for w in wires) or len(set(wires)) != 3:
             raise ValueError('Steane wires must be three distinct nonnegative integers')
-        spacing = math.sqrt(math.pi) if spacing is None else spacing
-        _check_calibration(spacing, gain)
         self.data_wire = data_wire
         self.q_ancilla_wire = q_ancilla_wire
         self.p_ancilla_wire = p_ancilla_wire
-        self.spacing = spacing
+        self._spacing = spacing
+        _check_calibration(self.spacing, gain)
         self.gain = gain
         # A native state has no preparation units. Guard reuse of the same covariance
         # without retaining tensors or writing metadata to the caller's circuit.
         self._covariance_units = WeakTensorKeyDictionary()
+
+    @property
+    def spacing(self) -> float:
+        """Return the explicit grid spacing or the current photonic default."""
+        if any(not math.isfinite(x) or x <= 0 for x in (dqp.hbar, dqp.kappa)):
+            raise ValueError('Photonic hbar and kappa must be finite and positive')
+        if self._spacing is not None:
+            return self._spacing
+        return math.sqrt(math.pi) * (math.sqrt(dqp.hbar / 2) / dqp.kappa)
 
     def __getstate__(self) -> dict:
         # Live tensor identities are local to this process.
@@ -78,15 +88,15 @@ class SteaneGKP(nn.Module):
         Returns:
             The remaining joint ``BosonicState`` in native units and original relative
             wire order. The record contains ``(q, p)`` samples, syndrome and displacement
-            of shape ``(2,)`` in QEC units, plus the original readings and source units.
+            of shape ``(2,)`` in the same units. Both displacements have already been applied.
         """
-        hbar, kappa = dqp.hbar, dqp.kappa
-        unit = _quadrature_unit(hbar, kappa)
+        units = (dqp.hbar, dqp.kappa)
+        spacing = self.spacing
         if isinstance(state, list) and len(state) == 3 and all(isinstance(t, torch.Tensor) for t in state):
             state = BosonicState(state)
         if not isinstance(state, BosonicState):
             raise TypeError('Expected a BosonicState or [cov, mean, weight]')
-        if not math.isclose(self._covariance_units.get(state.cov, unit), unit):
+        if self._covariance_units.get(state.cov, units) != units:
             raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
         n = state.nmode
         data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
@@ -94,7 +104,10 @@ class SteaneGKP(nn.Module):
             raise ValueError('Steane wire outside the input state')
         if any(t.shape[0] != 1 for t in (state.cov, state.mean, state.weight)):
             raise ValueError('SteaneGKP expects a single joint state (batch size one)')
-        joint = [state.cov, state.mean, state.weight]
+        # The Bosonic homodyne sampler reads the imaginary parts of both tensors.
+        mean = state.mean if state.mean.is_complex() else state.mean + 0j
+        weight = state.weight if state.weight.is_complex() else state.weight + 0j
+        joint = [state.cov, mean, weight]
         records = []
         # Registered homodynes condition the state. Separate circuits keep
         # the q correction before the second SUM and isolate repeated calls.
@@ -107,12 +120,12 @@ class SteaneGKP(nn.Module):
             cir.homodyne(ancilla, phi=state.cov.new_tensor(angle))
             cir(state=joint)
             sample = cir.measure_homodyne(shots=1)
-            record = gkp_decode(sample, self.spacing, self.gain, source_hbar=hbar, source_kappa=kappa)
+            record = gkp_decode(sample, spacing, self.gain)
             records.append(record)
             cov, mean, weight = cir.state_measured
             # An ideal displacement translates every Gaussian term equally.
             shift = mean.new_zeros(2 * n, 1)
-            shift[index, 0] = record.native_displacement
+            shift[index, 0] = record.displacement
             joint = [cov, mean + shift, weight]
 
         # Conditional homodyne resets the measured wires to vacuum. Remove
@@ -120,17 +133,19 @@ class SteaneGKP(nn.Module):
         keep = [w for w in range(n) if w not in (aq, ap)]
         idx = keep + [n + w for w in keep]
         cov, mean, weight = joint
+        # Homodyne expands a shared covariance across terms. Its conditional
+        # update is independent of each term's mean and weight.
+        if state.cov.shape[1] == 1:
+            cov = cov[:, :1]
         output = BosonicState([cov[..., idx, :][..., idx], mean[..., idx, :], weight], cutoff=state.cutoff)
-        self._covariance_units[state.cov] = self._covariance_units[output.cov] = unit
+        self._covariance_units[state.cov] = self._covariance_units[output.cov] = units
         q, p = records
         result = DecodeResult(
             torch.stack([q.samples, p.samples]),
             torch.stack([q.syndrome, p.syndrome]),
             torch.stack([q.displacement, p.displacement]),
-            self.spacing,
+            spacing,
             self.gain,
-            raw_samples=torch.stack([q.raw_samples, p.raw_samples]),
-            source_hbar=hbar,
-            source_kappa=kappa,
+            feedback_applied=True,
         )
         return output, result

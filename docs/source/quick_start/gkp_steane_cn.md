@@ -1,18 +1,21 @@
 # 方格 GKP 的单轮 Steane 纠错
 
-`SteaneGKP` 接收已经制备好的 Bosonic 联合态，按 q、p 顺序各做一次条件零差测量及反馈。
-两路辅助模随后移除，剩余联合态可以交给下一段光路。
-单轮纠错和离线译码 `gkp_decode` 都用 `DecodeResult` 返回测量读数、综合征和反馈位移。
+## 核心接口
 
-## 运行一轮纠错
+- `SteaneGKP` 接收一个已制备的 Bosonic 联合态，依次测量并校正 q 和 p，返回剩余模式的条件态和纠错记录。
+- `gkp_decode` 从给定的读数、格距和增益计算综合征与建议位移，可用于离线回放。
+- `DecodeResult` 保存读数 `samples`、综合征 `syndrome`、位移 `displacement`、格距 `spacing`、增益 `gain` 和反馈执行标记 `feedback_applied`。
 
-DeepQuantum 默认使用 $\hbar=2$、$\kappa=1/\sqrt{2}$。本例保留这些设置。
-QEC 始终用 $\hbar=1$、$\kappa=1/\sqrt{2}$ 表示读数、综合征、反馈建议和格距，真空方差为 $1/2$。
-`SteaneGKP` 在测量后将读数转成 QEC 单位，反馈时将位移转回原生单位。光路中的联合态始终保留原生单位。
-纠错和译码都不会修改全局单位。从制备到最后一次物理读出，请保持光路的单位设置一致。
+## 单轮纠错
 
-数据模 0 先经历功率透射率为 0.8 的损耗，模 1 为逻辑加态，模 2 为逻辑零态。
-三模的制备和输入损耗都在纠错之前完成。
+纠错器沿用 `photonic` 的 `hbar` 和 `kappa`，按当前设置计算默认格距 $L=\sqrt{\pi\hbar/2}/\kappa$。
+本例在制备前选择 $\hbar=1$、$\kappa=1/\sqrt{2}$，对应 $L=\sqrt{\pi}$。
+沿用光路默认值 $\hbar=2$、$\kappa=1/\sqrt{2}$ 时，可省略下面两行单位设置，此时 $L=\sqrt{2\pi}$。
+从制备到最后一次光学读出，请保持单位一致。
+自定义 `spacing` 时请使用与读数相同的单位。
+
+数据模 0 经历透射率为 0.8 的损耗，辅助模 1 和 2 分别制备为逻辑加态和逻辑零态。
+示例参数用于演示接口，不能据此推断逻辑错误率会降低。
 
 ```python
 import math
@@ -23,6 +26,10 @@ import deepquantum as dq
 import deepquantum.photonic as dqp
 from deepquantum.photonic import qec
 
+# 可选，在制备前选择光路单位
+dqp.set_hbar(1)
+dqp.set_kappa(2**-0.5)
+
 torch.manual_seed(27)
 cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
 params = dict(phi=0.0, epsilon=0.32, amp_cutoff=0.005)
@@ -32,29 +39,22 @@ cir.gkp(2, theta=0.0, **params)
 cir.loss_t(0, 0.8)
 
 ec = qec.SteaneGKP(data_wire=0, q_ancilla_wire=1, p_ancilla_wire=2)
-joint = cir()
-state, record = ec(joint)
+state, record = ec(cir())
 
-assert isinstance(state, dqp.BosonicState) and state.nmode == 1
-assert isinstance(record, qec.DecodeResult) and record.samples.shape == (2,)
-assert record.hbar == 1 and record.spacing == math.sqrt(math.pi)
-assert (record.source_hbar, record.source_kappa) == (dqp.hbar, dqp.kappa)
-print(record.samples, record.syndrome, record.displacement)
-print(record.spacing, record.gain)
+assert math.isclose(record.spacing, math.sqrt(math.pi * dqp.hbar / 2) / dqp.kappa)
+assert record.feedback_applied
+print(record.samples, record.syndrome, record.displacement)  # 各按 (q, p) 排列
 ```
 
-输入可以是 `cir()` 返回的 `[cov, mean, weight]` 或原生 `BosonicState`。
-三个张量本身不携带光路的 `cutoff`。如需让输出态沿用指定的截断值，将上面的 `ec(joint)` 换成
-`ec(dqp.BosonicState(joint, cutoff=cir.cutoff))`。
-同一个纠错器会检查已见过的协方差张量是否仍使用相同单位。新输入、复制后的张量或重载后的纠错器无法据此还原制备单位。
-首版每次处理一个联合态，采样一对读数。
-模式编号按输入顺序从 0 开始，三个编号须不同。
-如果输入还含参考模，输出保留这些模和数据模之间的条件关联，按删除两个辅助模后的原相对顺序排列。
+每次调用只处理一个联合态，三个模式编号从 0 开始且互不相同。
+直接传入 `[cov, mean, weight]` 时，输出态使用默认 `cutoff`。
+如需保留指定值，可改用 `ec(dqp.BosonicState(cir(), cutoff=cir.cutoff))`。
+对条件态反向传播时，采样读数视为固定值，所得梯度未计入采样概率的变化。
 
-q 步从数据模到加态辅助模施加增益 $+1$ 的 SUM，测量该辅助模的 q。
-对这次读数对应的条件态校正 q 后，p 步从零态辅助模到数据模施加增益 $-1$ 的 SUM，测量零态辅助模的 p，再校正 p。
-返回态已经施加了记录中的理想位移，可以直接接续光路。
-`record.native_displacement` 给出已施加的原生位移，接续时切勿再次施加。
+## 输出态接续
+
+返回的 `BosonicState` 已施加两次理想反馈，请勿重复施加记录中的位移。
+移除两个辅助模后，数据模与参考模保留原相对顺序和条件关联。
 
 ```python
 tail = dq.QumodeCircuit(1, state)
@@ -63,44 +63,17 @@ cov, mean, weight = tail()
 assert cov.shape[-2:] == (2, 2)
 ```
 
-## 用相同的判决规则回放读数
+本例三模联合态含 $37^3=50\,653$ 个高斯分量，增加模式时请留意分量数的乘积。
+纠错器只能检查同一实例见过的协方差张量，无法从新张量还原制备单位。
 
-`samples`、`syndrome` 和 `displacement` 在单轮结果中均按 `(q, p)` 排列。
-`spacing` 为逻辑格距 $L$，`gain` 为无量纲反馈增益 $c$，默认值为 1。
-读数 $y$ 应已完成探测器增益、偏置和参考面的校准。
-综合征与位移满足
+## 离线解码
 
-$$
-r=y-L\left\lfloor y/L+1/2\right\rfloor,\qquad
--L/2\le r<L/2,\qquad \Delta=-c\,r .
-$$
+`gkp_decode` 将每个读数折回 $[-L/2,L/2)$，得到综合征 $r$ 和建议位移 $-\mathrm{gain}\,r$。
+读数恰好位于半格时，综合征取 $-L/2$。
+回放只使用保存的读数快照、格距和增益，之后改变全局单位不会影响结果。
 
 ```python
 replay = qec.gkp_decode(record.samples, spacing=record.spacing, gain=record.gain)
+assert not replay.feedback_applied
 torch.testing.assert_close(replay.displacement, record.displacement)
-
-# 直接回放原始读数时提供源端单位。格距仍然使用 QEC 单位。
-raw_replay = qec.gkp_decode(
-    record.raw_samples, spacing=record.spacing, gain=record.gain,
-    source_hbar=record.source_hbar, source_kappa=record.source_kappa,
-)
-torch.testing.assert_close(raw_replay.displacement, record.displacement)
-
-# 一条独立的实验记录，已换算到真空方差为 1/2 的单位。
-spacing = math.sqrt(math.pi)
-offline = qec.gkp_decode([1.25 * spacing, -0.5 * spacing], spacing=spacing, gain=0.8)
-print(offline.displacement / spacing)  # 约为 [-0.2, 0.4]
 ```
-
-`gkp_decode` 按元素处理标量、单轴或多条读数，保持输入形状，不调用物理引擎，也不再次执行位移。
-结果保留调用时的读数快照，复用输入张量不会改写历史记录。
-两种回放方式只选一种。`record.samples` 已经换算过，回放它时无需传源端单位。
-`SteaneGKP` 的默认格距为 $L=\sqrt{\pi}$。若沿用旧光路的自定义标定值，将原生格距除以
-$u=\sqrt{\hbar_{\rm src}/2}/\kappa_{\rm src}$ 后传入 `spacing`。反馈增益、分支权重和损耗透射率不变。
-
-| 量 | 默认光路单位 | QEC 单位 |
-|---|---|---|
-| 真空协方差 | $I$ | $I/2$ |
-| 方格码逻辑格距 | $\sqrt{2\pi}$ | $\sqrt{\pi}$ |
-| 读数 | `raw_samples` | `samples`，原始值除以 $\sqrt{2}$ |
-| 位移 | `native_displacement`，QEC 位移乘以 $\sqrt{2}$ | `displacement` |
