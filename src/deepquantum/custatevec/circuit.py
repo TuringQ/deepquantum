@@ -92,6 +92,7 @@ class CircuitExecutor:
         self._expectations: torch.Tensor | None = None
         module = load_gpu_executor(self.gpu_backend, double_precision=self.dtype == torch.complex128)
         if self._distributed:
+            torch.cuda.init()
             self._executor, self._layout = compile_distributed(module, plan, self.gpu_devices)
         else:
             self._executor = module.GPUCircuitExecutor(self.nqubit, index)
