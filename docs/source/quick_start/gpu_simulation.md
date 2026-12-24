@@ -253,6 +253,35 @@ Running the original circuit in PyTorch, accessing `circuit.init_state.state`, l
 saving a checkpoint or deep-copying the circuit materializes the dense initial state.
 For other initial states, pass the usual `init_state` to `QubitCircuit` before compiling.
 
+## Benchmark results
+
+Both benchmarks used `complex64` statevectors and five warm-up runs.
+For GHZ and QFT Roundtrip, we report the median of 20 runs, each including circuit execution and 1,024 shots.
+For QAOA MaxCut, we report the total time for 20 Adam steps.
+Speedup is the Lightning GPU runtime divided by the `CircuitExecutor` runtime for the same circuit and GPU count.
+
+### Speedup over PennyLane Lightning GPU on Single-GPU Systems
+
+Both backends ran 30-qubit circuits on the same NVIDIA A100 PCIe (80 GB).
+
+| Algorithm | `CircuitExecutor` | Lightning GPU | Speedup |
+| --- | ---: | ---: | ---: |
+| GHZ | 0.194 s | 0.190 s | 0.98× |
+| QFT Roundtrip | 4.556 s | 6.338 s | 1.39× |
+| QAOA MaxCut | 295.941 s | 471.796 s | 1.59× |
+
+### Speedup over PennyLane Lightning GPU on Multi-GPU Systems
+
+Both backends ran 30-qubit circuits by distributing one statevector across 2, 4 or 8 NVIDIA H200 GPUs on the same host.
+
+| Algorithm | 2 GPUs | 4 GPUs | 8 GPUs |
+| --- | ---: | ---: | ---: |
+| GHZ | 1.58× | 1.61× | 1.33× |
+| QFT Roundtrip | 1.62× | 2.07× | 2.45× |
+| QAOA MaxCut | 2.08× | 2.49× | 3.64× |
+
+On eight H200 GPUs, 20 QAOA MaxCut training steps took 16.481 s with `CircuitExecutor` and 60.019 s with Lightning GPU.
+
 ## Best practices
 
 Reuse the executor when only the inputs or parameter values change.
