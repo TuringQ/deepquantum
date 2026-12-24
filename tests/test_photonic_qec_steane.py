@@ -71,9 +71,38 @@ def test_gkp_decode_ties_and_neighbours(dtype, spacing):
     assert (left > 0).all() and (right < 0).all()
     assert (left < 0.5 * spacing).all() and (right >= -0.5 * spacing).all()
     torch.testing.assert_close(exact, torch.full_like(exact, -0.5 * spacing), rtol=0, atol=0)
+    # A Python list loses the measurement dtype, which matters at a half-grid boundary.
+    restored = torch.tensor(record.samples.tolist(), dtype=record.samples.dtype)
+    replay = qec.gkp_decode(restored, record.spacing, record.gain)
+    torch.testing.assert_close(replay.displacement, record.displacement, rtol=0, atol=0)
     if dtype == torch.double:
         replay = qec.gkp_decode(ties.tolist(), spacing)
         torch.testing.assert_close(replay.syndrome, exact, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16, torch.float32, torch.float64])
+def test_gkp_decode_distant_lattice_sites(device, dtype):
+    # At this index adding 0.5 rounds back to the integer itself.
+    site = 1 / torch.finfo(dtype).eps
+    samples = torch.tensor([-site, site, site + 1, site + 2], dtype=dtype, device=device)
+    record = qec.gkp_decode(samples, spacing=1.0)
+    torch.testing.assert_close(record.syndrome, torch.zeros_like(samples), rtol=0, atol=0)
+    torch.testing.assert_close(record.displacement, torch.zeros_like(samples), rtol=0, atol=0)
+    # A large reading need not land on a grid site for a different spacing.
+    residual = qec.gkp_decode(samples, spacing=0.75).syndrome
+    expected = samples.new_tensor([math.remainder(x, 0.75) for x in samples.tolist()])
+    torch.testing.assert_close(residual, expected, rtol=0, atol=0)
+
+
+def test_gkp_decode_extreme_readings():
+    samples = torch.full((32,), torch.finfo(torch.double).max, dtype=torch.double)
+    samples[::2].neg_()
+    record = qec.gkp_decode(samples, spacing=0.125)
+    torch.testing.assert_close(record.syndrome, torch.zeros_like(samples), rtol=0, atol=0)
+    for spacing in (1e-46, 1e40):
+        with pytest.raises(ValueError, match='spacing'):
+            qec.gkp_decode(torch.tensor(0.0, dtype=torch.float), spacing)
 
 
 @pytest.mark.parametrize(
@@ -259,11 +288,12 @@ def test_steane_default_spacing_follows_circuit(hbar, kappa, scale, monkeypatch)
     torch.testing.assert_close(replay.displacement, a.displacement, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('dtype', [torch.float, torch.double])
+@pytest.mark.parametrize('cov_dtype', [torch.float, torch.double])
+@pytest.mark.parametrize('mean_dtype', [torch.float, torch.double])
 @pytest.mark.parametrize('real_mean,real_weight', [(True, False), (False, True), (True, True)])
-def test_steane_real_inputs_match_complex(dtype, real_mean, real_weight):
-    cov = torch.eye(6, dtype=dtype) / 2
-    mean = torch.linspace(-0.5, 0.8, 12, dtype=dtype).reshape(2, 6)
+def test_steane_real_inputs_match_complex(cov_dtype, mean_dtype, real_mean, real_weight):
+    cov = torch.eye(6, dtype=cov_dtype) / 2
+    mean = torch.linspace(-0.5, 0.8, 12, dtype=mean_dtype).reshape(2, 6)
     weight = cov.new_tensor([0.35, 0.65])
     state = dqp.BosonicState([cov, mean if real_mean else mean + 0j, weight if real_weight else weight + 0j])
     original = [t.clone() for t in (state.cov, state.mean, state.weight)]
@@ -271,8 +301,9 @@ def test_steane_real_inputs_match_complex(dtype, real_mean, real_weight):
     torch.manual_seed(42)
     out, record = ec(state)
     torch.manual_seed(42)
-    expected, reference = ec(dqp.BosonicState([cov, mean + 0j, weight + 0j]))
-    torch.testing.assert_close([state.cov, state.mean, state.weight], original)
+    dtype = torch.double if torch.double in (cov_dtype, mean_dtype) else torch.float
+    expected, reference = ec(dqp.BosonicState([cov.to(dtype), mean.to(dtype) + 0j, weight.to(dtype) + 0j]))
+    torch.testing.assert_close([state.cov, state.mean, state.weight], original, atol=0, rtol=0)
     torch.testing.assert_close(record.samples, reference.samples)
     for key in ('cov', 'mean', 'weight'):
         torch.testing.assert_close(getattr(out, key), getattr(expected, key))
@@ -311,6 +342,22 @@ def test_steane_invalid_units(name, value, monkeypatch):
     with pytest.raises(ValueError, match=name):
         ec(state)
     assert qec.gkp_decode(0.25, spacing=1.0).syndrome.item() == 0.25
+
+
+@pytest.mark.parametrize('rank', [2, 3, 4])
+def test_steane_checks_original_covariance_units(rank):
+    cov = (torch.eye(6) / 2).reshape((1,) * (rank - 2) + (6, 6))
+    joint = [cov, torch.zeros(6, 1), torch.ones(1)]
+    ec = qec.SteaneGKP(0, 1, 2)
+    torch.manual_seed(17)
+    _, first = ec(joint)
+    dqp.set_kappa(1 / math.sqrt(2))
+    torch.manual_seed(17)
+    _, repeated = ec(joint)
+    torch.testing.assert_close(repeated.displacement, first.displacement)
+    dqp.set_kappa(0.5)
+    with pytest.raises(ValueError, match='units changed'):
+        ec(joint)
 
 
 def test_steane_rejects_changed_units(monkeypatch):

@@ -48,7 +48,9 @@ def gkp_decode(
         samples: Real scalar or array of readings in quadrature units. Each
             element is decoded independently, preserving shape and axis order.
             Python floats retain double precision, as do float64 tensors.
+            Restore the original tensor dtype when replaying serialized readings.
         spacing: Logical lattice spacing in the same units as the readings.
+            The spacing and its half must remain positive and finite in the sample dtype.
         gain: Dimensionless feedback multiplier. Defaults to one.
 
     Returns:
@@ -64,15 +66,31 @@ def gkp_decode(
         raise ValueError('samples must contain finite real quadrature readings')
     if not values.is_floating_point():
         values = values.to(torch.get_default_dtype())
+    step = values.new_tensor(spacing)
+    half = step / 2
+    if not (torch.isfinite(step) & (half > 0)):
+        raise ValueError('spacing and half-spacing must be positive and finite in the sample dtype')
     # The caller may overwrite a measurement buffer as soon as this call returns.
     values = values.clone()
     # Compare in quadrature units. Dividing a half-grid reading by an
     # irrational spacing can put it one ulp on the wrong side of a tie.
-    left = (values / spacing).floor()
-    midpoint = (left + 0.5) * spacing
-    nearest = left + (values >= midpoint)
-    half = values.new_tensor(0.5 * spacing)
-    syndrome = torch.where(values == midpoint, -half, values - nearest * spacing)
+    left = (values / step).floor()
+    midpoint = (left + 0.5) * step
+    lower = left * step
+    upper = (left + 1) * step
+    nearest = torch.where(values >= midpoint, upper, lower)
+    syndrome = torch.where(values == midpoint, -half, values - nearest)
+    # A distant midpoint can round onto a grid site. Use the remainder only
+    # where the three locations are no longer distinct and finite.
+    resolved = (lower < midpoint) & (midpoint < upper) & torch.isfinite(lower) & torch.isfinite(upper)
+    if not resolved.all():
+        remainder = torch.remainder(values, step)
+        # Some CPU vector kernels overflow the quotient even for finite inputs.
+        # Scalar remainder still handles those exceptional values correctly.
+        if values.is_cpu and (overflow := remainder.isnan()).any():
+            remainder[overflow] = torch.stack([x.remainder(step) for x in values[overflow]])
+        folded = torch.where(remainder >= half, remainder - step, remainder)
+        syndrome = torch.where(resolved, syndrome, folded)
     # Rounding the product at distant grid sites can move the residual just
     # beyond a boundary. Keep its sign and the half-open interval.
     syndrome = syndrome.clamp(min=-half, max=half.nextafter(-half))

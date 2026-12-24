@@ -71,9 +71,16 @@ assert cov.shape[-2:] == (2, 2)
 `gkp_decode` 将每个读数折回 $[-L/2,L/2)$，得到综合征 $r$ 和建议位移 $-\mathrm{gain}\,r$。
 读数恰好位于半格时，综合征取 $-L/2$。
 回放只使用保存的读数快照、格距和增益，之后改变全局单位不会影响结果。
+如果将读数导出为列表，请一并保存原始 `dtype`，回放时按原精度恢复张量，避免半格附近的判决翻转。
 
 ```python
 replay = qec.gkp_decode(record.samples, spacing=record.spacing, gain=record.gain)
 assert not replay.feedback_applied
 torch.testing.assert_close(replay.displacement, record.displacement)
+
+# 从列表恢复时使用导出时记录的精度
+readings, dtype = record.samples.tolist(), record.samples.dtype
+restored = torch.tensor(readings, dtype=dtype)
+offline = qec.gkp_decode(restored, record.spacing, record.gain)
+torch.testing.assert_close(offline.displacement, record.displacement)
 ```

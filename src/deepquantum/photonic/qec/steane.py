@@ -83,7 +83,8 @@ class SteaneGKP(nn.Module):
                 Bosonic circuit, in ``xxpp`` order with batch size one. Keep the
                 photonic units fixed from preparation through optical readout.
                 To retain a custom cutoff, supply a ``BosonicState`` with that cutoff.
-                A list of tensors uses the native default.
+                A list of tensors uses the native default. Mixed single and double
+                precision inputs are promoted locally to double precision.
 
         Returns:
             The remaining joint ``BosonicState`` in native units and original relative
@@ -92,11 +93,16 @@ class SteaneGKP(nn.Module):
         """
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
-        if isinstance(state, list) and len(state) == 3 and all(isinstance(t, torch.Tensor) for t in state):
+        if isinstance(state, BosonicState):
+            input_cov = state.cov
+        elif isinstance(state, list) and len(state) == 3 and all(isinstance(t, torch.Tensor) for t in state):
+            # Wrapping a 2D or 3D covariance creates a fresh view on each call.
+            input_cov = state[0]
             state = BosonicState(state)
-        if not isinstance(state, BosonicState):
+        else:
             raise TypeError('Expected a BosonicState or [cov, mean, weight]')
-        if self._covariance_units.get(state.cov, units) != units:
+        previous = self._covariance_units.get(input_cov, units)
+        if not all(math.isclose(a, b, rel_tol=1e-14) for a, b in zip(previous, units, strict=True)):
             raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
         n = state.nmode
         data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
@@ -104,10 +110,13 @@ class SteaneGKP(nn.Module):
             raise ValueError('Steane wire outside the input state')
         if any(t.shape[0] != 1 for t in (state.cov, state.mean, state.weight)):
             raise ValueError('SteaneGKP expects a single joint state (batch size one)')
-        # The Bosonic homodyne sampler reads the imaginary parts of both tensors.
-        mean = state.mean if state.mean.is_complex() else state.mean + 0j
-        weight = state.weight if state.weight.is_complex() else state.weight + 0j
-        joint = [state.cov, mean, weight]
+        # Homodyne solves with the covariance and the imaginary part of the mean.
+        # Match their precision locally, including the weights and gate parameters.
+        dtype = torch.promote_types(state.cov.dtype, torch.promote_types(state.mean.dtype, state.weight.dtype))
+        complex_dtype = torch.promote_types(dtype, torch.complex64)
+        mean = state.mean.to(complex_dtype)
+        cov = state.cov.to(mean.real.dtype)
+        joint = [cov, mean, state.weight.to(complex_dtype)]
         records = []
         # Registered homodynes condition the state. Separate circuits keep
         # the q correction before the second SUM and isolate repeated calls.
@@ -116,8 +125,8 @@ class SteaneGKP(nn.Module):
             ([ap, data], -1.0, ap, math.pi / 2, n + data),
         ):
             cir = QumodeCircuit(n, 'vac', backend='bosonic')
-            cir.cx(wires, inputs=state.cov.new_tensor(strength))
-            cir.homodyne(ancilla, phi=state.cov.new_tensor(angle))
+            cir.cx(wires, inputs=cov.new_tensor(strength))
+            cir.homodyne(ancilla, phi=cov.new_tensor(angle))
             cir(state=joint)
             sample = cir.measure_homodyne(shots=1)
             record = gkp_decode(sample, spacing, self.gain)
@@ -138,7 +147,7 @@ class SteaneGKP(nn.Module):
         if state.cov.shape[1] == 1:
             cov = cov[:, :1]
         output = BosonicState([cov[..., idx, :][..., idx], mean[..., idx, :], weight], cutoff=state.cutoff)
-        self._covariance_units[state.cov] = self._covariance_units[output.cov] = units
+        self._covariance_units[input_cov] = self._covariance_units[output.cov] = units
         q, p = records
         result = DecodeResult(
             torch.stack([q.samples, p.samples]),
