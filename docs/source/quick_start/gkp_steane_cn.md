@@ -58,7 +58,7 @@ q 步从数据模到加态辅助模施加增益 $+1$ 的 SUM，测量该辅助�
 
 ```python
 tail = dq.QumodeCircuit(1, state)
-tail.ps(0, 0.2)
+tail.ps(0, state.cov.new_tensor(0.2))
 cov, mean, weight = tail()
 assert cov.shape[-2:] == (2, 2)
 ```

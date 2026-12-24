@@ -130,7 +130,7 @@ def test_steane_gkp_round_and_replay(device, hbar, monkeypatch):
     torch.testing.assert_close(record.displacement, replay.displacement)
     # A later native optical circuit must accept the returned state directly.
     tail = dq.QumodeCircuit(1, state)
-    tail.x(0, inputs=0.25)
+    tail.x(0, inputs=state.cov.new_tensor(0.25))
     cov, mean, weight = tail.to(device)()
     torch.testing.assert_close(cov, state.cov)
     torch.testing.assert_close(mean, state.mean + state.mean.new_tensor([[0.25], [0.0]]))
@@ -210,8 +210,8 @@ def test_steane_native_and_canonical_runs_match(monkeypatch):
 
 def test_steane_keeps_input_cutoff_local():
     cir = dq.QumodeCircuit(3, 'vac', backend='bosonic', cutoff=13)
-    cir.ps(0, 0.0)
     source = dqp.BosonicState('vac', nmode=3, cutoff=13)
+    cir.ps(0, source.cov.new_tensor(0.0))
     joint = cir(state=source)
     original = [t.clone() for t in joint]
     ec = qec.SteaneGKP(0, 1, 2)
