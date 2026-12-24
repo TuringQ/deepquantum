@@ -19,6 +19,7 @@ from .bargmann import (
     _annihilation_means,
     _apply_bargmann,
     _bargmann_derivative,
+    _coefficient_capacity,
     _homodyne_moments,
     _moment_generating,
     _photon_number_moments,
@@ -322,8 +323,9 @@ class BargmannState(nn.Module):
             K_\rho(z,w) &= \sum_{n,m} \rho_{n,m} \frac{z^n w^m}{\sqrt{n!m!}}.
         \end{aligned}
 
-    Gaussian states have no auxiliary variables. Non-Gaussian states can use auxiliary
-    derivative variables or sums of exponential terms. The state is not normalized automatically.
+    Gaussian states have no auxiliary variables. Non-Gaussian states can use derivatives,
+    total photon counts or sums of exponential terms. For an unresolved count, ``state.polyexp.aux_sizes``
+    identifies the ket and bra variables that share the count. The state is not normalized automatically.
 
     Args:
         state: The Bargmann state. It can be a vacuum state with ``'vac'`` or ``'zeros'``,
@@ -353,6 +355,7 @@ class BargmannState(nn.Module):
         self.den_mat = den_mat
         polyexp, nmode = self._to_polyexp(state, nmode)
         self.nmode = nmode
+        self._aux_sizes = polyexp.aux_sizes
         self.cutoff = 5 if cutoff is None else int(cutoff)
         for name in ('mat_a', 'vec_b', 'coeff_c'):
             self.register_buffer(name, getattr(polyexp, name))
@@ -459,12 +462,16 @@ class BargmannState(nn.Module):
     @property
     def polyexp(self) -> BargmannPolyExp:
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
-        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c)
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes)
+
+    def _with_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannState':
+        """Replace the coefficient buffers while preserving the auxiliary variables of each count."""
+        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes))
 
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""
         sl = slice(index, index + 1) if isinstance(index, int) else index.reshape(-1)
-        return self._new(BargmannPolyExp._from_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl]))
+        return self._with_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl])
 
     @staticmethod
     def _common_dtype(states: Sequence['BargmannState']) -> tuple['BargmannState', ...]:
@@ -476,20 +483,22 @@ class BargmannState(nn.Module):
     def _cat_batch(states: list['BargmannState']) -> 'BargmannState':
         """Concatenate kernels on the same modes, padding absent terms and polynomial orders with zeros."""
         first = states[0]
+        sizes = max((s._aux_sizes for s in states), key=len)
+        if any(s._aux_sizes != sizes[: len(s._aux_sizes)] for s in states):
+            raise ValueError('Incompatible auxiliary variables in the same Bargmann batch')
         if all(s.coeff_c.shape[1:] == first.coeff_c.shape[1:] for s in states):
             values = [torch.cat([getattr(s, name) for s in states]) for name in ('mat_a', 'vec_b', 'coeff_c')]
-            return first._new(BargmannPolyExp._from_tensors(*values))
-        naux = max(s.polyexp.naux for s in states)
-        shapes = [(*s.coeff_c.shape[1:], *((1,) * (naux - s.polyexp.naux))) for s in states]
+            return first._with_tensors(*values)
+        shapes = [(*s.coeff_c.shape[1:], *((1,) * (len(sizes) - len(s._aux_sizes)))) for s in states]
         target = tuple(map(max, zip(*shapes, strict=True)))
         matrices, vectors, coefficients = [], [], []
         for state, shape in zip(states, shapes, strict=True):
-            extra, terms = naux - state.polyexp.naux, target[0] - shape[0]
+            extra, terms = sum(sizes) - sum(state._aux_sizes), target[0] - shape[0]
             matrices.append(torch.nn.functional.pad(state.mat_a, (0, extra, 0, extra, 0, terms)))
             vectors.append(torch.nn.functional.pad(state.vec_b, (0, extra, 0, terms)))
             pads = tuple(v for n, m in reversed(list(zip(shape, target, strict=True))) for v in (0, m - n))
             coefficients.append(torch.nn.functional.pad(state.coeff_c.reshape(-1, *shape), pads))
-        polyexp = BargmannPolyExp._from_tensors(torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients))
+        polyexp = BargmannPolyExp._from_tensors(torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes)
         return first._new(polyexp)
 
     def apply_unitary(self, kernel: BargmannPolyExp, wires: list[int]) -> 'BargmannState':
@@ -573,10 +582,8 @@ class BargmannState(nn.Module):
         if self.polyexp.naux:
             identity = torch.eye(self.polyexp.naux, dtype=transform.dtype, device=transform.device)
             transform = torch.block_diag(transform, identity)
-        return self._new(
-            BargmannPolyExp._from_tensors(
-                transform @ self.mat_a @ transform.mT, (transform @ self.vec_b.unsqueeze(-1)).squeeze(-1), self.coeff_c
-            )
+        return self._with_tensors(
+            transform @ self.mat_a @ transform.mT, (transform @ self.vec_b.unsqueeze(-1)).squeeze(-1), self.coeff_c
         )
 
     def partial_trace(self, wires: int | list[int]) -> 'BargmannState':
@@ -642,9 +649,21 @@ class BargmannState(nn.Module):
     def _norm(self, *, input_dtype: torch.dtype) -> torch.Tensor:
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
-        if not self.den_mat:
-            polyexp = polyexp.tensor_product(polyexp.conj())
-        value = polyexp.contract([(j, j + self.nmode) for j in range(self.nmode)]).evaluate()
+        pairs = [(j, j + self.nmode) for j in range(self.nmode)]
+        if self.den_mat:
+            value = polyexp.contract(pairs).evaluate()
+        else:
+            # A heralded ket needs derivatives on both sides. Split before allocating their outer product.
+            kernels = polyexp.batch_size * polyexp.nlin**2
+            capacity = (
+                _coefficient_capacity(polyexp.aux_shape * 2, polyexp.aux_sizes * 2, polyexp.mat_a)
+                if polyexp.naux
+                else kernels
+            )
+            if kernels > capacity:
+                value = polyexp._sum_chunks(capacity, lambda part: part.contract(pairs).evaluate(), projector=True)
+            else:
+                value = polyexp.tensor_product(polyexp.conj()).contract(pairs).evaluate()
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
@@ -656,7 +675,7 @@ class BargmannState(nn.Module):
         """Normalize using an already validated positive squared norm or trace."""
         denominator = probability if self.den_mat else probability.sqrt()
         coeff_c = self.coeff_c / denominator.reshape(-1, *([1] * (self.coeff_c.ndim - 1)))
-        return self._new(BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c))
+        return self._with_tensors(self.mat_a, self.vec_b, coeff_c)
 
     def _prepare_moments(
         self, wires: int | list[int] | None, *, require_positive: bool = True
@@ -909,6 +928,9 @@ class BargmannState(nn.Module):
         """Get the Fock state tensor.
 
         Axes follow local mode order. ``cutoff=C`` keeps photon numbers ``0, ..., C - 1``.
+        The recurrence can split batches and superpositions according to :func:`deepquantum.photonic.set_chunk_budget`.
+        Shared indices and a single term, including its auxiliary derivatives, must fit the
+        limit set by :func:`deepquantum.photonic.set_bargmann_memory_limit`.
 
         Args:
             cutoff: The Fock space truncation for readout. Default: ``None`` (which means ``self.cutoff``)

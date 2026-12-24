@@ -8,6 +8,7 @@ import torch
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
+from deepquantum.photonic import bargmann
 from deepquantum.photonic.bargmann import BargmannPolyExp, _fock_coefficients, gaussian_contract, gaussian_to_bargmann
 from deepquantum.photonic.state import BargmannState
 
@@ -100,6 +101,128 @@ def test_bargmann_padding_across_batch(device):
     ket[0, 2, 0], ket[1, 0, 1], ket[1, 0, 2] = 1, 1j, 1e-18
     state = BargmannState(ket, nmode=2)
     torch.testing.assert_close(state.to_fock(4), ket, atol=0, rtol=1e-6)
+
+
+@pytest.mark.parametrize('budget', [3600, 7000])
+def test_bargmann_chunked_superposition_and_derivatives(monkeypatch, budget):
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
+    # Each term represents a degree-two polynomial times exp(alpha*z).
+    # The smaller budget splits a single superposition, the larger one fits two complete rows.
+    alpha = torch.linspace(-0.5, 0.7, 15, dtype=dtype).reshape(5, 3).requires_grad_()
+    a = torch.tensor([[0, 1], [1, 0]], dtype=cdtype).expand(5, 3, 2, 2)
+    b = torch.stack([alpha, torch.zeros_like(alpha)], -1).to(cdtype)
+    c = torch.tensor([0.5j, 1.0, -0.2], dtype=cdtype).expand(5, 3, 3).requires_grad_()
+    state = BargmannState(BargmannPolyExp(a, b, c))
+    expected = state.to_fock(4)
+    dqp.set_bargmann_memory_limit('cpu', budget)
+    actual = state.to_fock(4)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.abs().square().sum(), (alpha, c)),
+        torch.autograd.grad(expected.abs().square().sum(), (alpha, c)),
+    )
+    dqp.set_bargmann_memory_limit('cpu', 2000)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence.*2000 bytes'):
+        state.to_fock(4)
+
+
+def test_bargmann_memory_limit_is_independent_of_chunk_target(monkeypatch):
+    monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
+    state = BargmannState().to(torch.double)
+    expected = state.to_fock(4)
+    # Four entries require 320 bytes of shared storage and 256 bytes per complex128 term.
+    dqp.set_chunk_budget('cpu', 1)
+    torch.testing.assert_close(state.to_fock(4), expected)
+    dqp.set_bargmann_memory_limit('cpu:0', 575)
+    dqp.set_chunk_budget('cpu', 1024**3)
+    with pytest.raises(MemoryError, match='576 bytes.*575 bytes.*set_bargmann_memory_limit'):
+        state.to_fock(4)
+    dqp.set_bargmann_memory_limit('cpu', 576)
+    torch.testing.assert_close(state.to_fock(4), expected)
+    dqp.set_bargmann_memory_limit('cpu', None)
+    assert bargmann._memory_limit(torch.device('cpu')) == 256 * 1024**2
+    assert dqp.utils._chunk_capacity(torch.device('cpu'), 1024**2) == 1024
+
+
+def test_bargmann_memory_limit_device_inheritance(monkeypatch):
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
+    first, second = torch.device('cuda:0'), torch.device('cuda:1')
+    dqp.set_bargmann_memory_limit('cuda', 512 * 1024**2)
+    dqp.set_bargmann_memory_limit(first, 1024**3)
+    assert bargmann._memory_limit(first) == 1024**3
+    assert bargmann._memory_limit(second) == 512 * 1024**2
+    dqp.set_bargmann_memory_limit(first, None)
+    assert bargmann._memory_limit(first) == 512 * 1024**2
+    for invalid in (0, -1, True):
+        with pytest.raises(ValueError, match='positive'):
+            dqp.set_bargmann_memory_limit(first, invalid)
+    with pytest.raises(TypeError):
+        dqp.set_bargmann_memory_limit(first, 1.5)
+
+
+def test_bargmann_binary_density_grid_budget(monkeypatch):
+    # The middle layer of eight binary axes gathers eight entries for each of 70 targets.
+    monkeypatch.setattr(bargmann, '_memory_limits', {})
+    cir = dq.QumodeCircuit(4, 'vac', backend='bargmann', den_mat=True)
+    cir.d(0, 0.0, 0.0, encode=True)
+    cir.double()
+    data = torch.linspace(0.1, 0.6, 20, dtype=dtype).reshape(10, 2)
+    state = cir(data)
+    dqp.set_bargmann_memory_limit('cpu', 256 * 1024)
+    rho = state.to_fock(2).reshape(10, 16, 16)
+    number = data[:, 0].square()
+    torch.testing.assert_close(rho.diagonal(dim1=-2, dim2=-1).sum(-1).real, (1 + number) * (-number).exp())
+    dqp.set_bargmann_memory_limit('cpu', 185 * 1024)
+    with pytest.raises(MemoryError, match='single Bargmann recurrence'):
+        state.to_fock(2)
+
+
+def test_bargmann_recurrence_cache_budget(monkeypatch):
+    # A six-level expansion has five nonzero targets with six 64-bit entries each.
+    monkeypatch.setattr(bargmann, '_max_cache_bytes', 240 * bargmann._cached_plans)
+    bargmann._recurrence_plan.cache_clear()
+    for _ in range(2):
+        BargmannState().to_fock(6)
+        BargmannState().to_fock(7)
+    assert bargmann._recurrence_plan.cache_info().currsize == 1
+    assert bargmann._recurrence_plan.cache_info().hits == 1
+
+
+def test_bargmann_recurrence_cache_after_inference():
+    bargmann._recurrence_plan.cache_clear()
+    with torch.inference_mode():
+        BargmannState().to_fock(6)
+    x = torch.tensor(0.3, dtype=dtype, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.d(0, x, 0.0)
+    vacuum = cir().to_fock(6)[0, 0].real
+    torch.testing.assert_close(torch.autograd.grad(vacuum, x)[0], -x * (-x.square() / 2).exp())
+
+
+def test_bargmann_norm_splits_projector_before_pairing(monkeypatch):
+    # Each term is a finite Fock ket. The norm includes interference between different terms.
+    a = torch.tensor([[0, 1], [1, 0]], dtype=cdtype).expand(4, 5, 2, 2)
+    b = torch.zeros(4, 5, 2, dtype=cdtype)
+    c = (
+        torch.linspace(-0.5, 0.6, 60, dtype=dtype).reshape(4, 5, 3)
+        * torch.exp(0.3j * torch.arange(5, dtype=dtype))[:, None]
+    )
+    c.requires_grad_()
+    state = BargmannState(BargmannPolyExp(a, b, c))
+    expected = c.sum(1).abs().square().sum(-1)
+    budget = 3500
+    monkeypatch.setattr(bargmann, '_max_work_bytes', budget)
+    product = BargmannPolyExp.tensor_product
+
+    def bounded_product(ket, bra):
+        assert ket.coeff_c.numel() * bra.nlin * math.prod(bra.aux_shape) * c.element_size() <= budget
+        return product(ket, bra)
+
+    monkeypatch.setattr(BargmannPolyExp, 'tensor_product', bounded_product)
+    actual = state.norm()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), c), torch.autograd.grad(expected.sum(), c))
 
 
 def test_zero_amplitude_is_differentiable():
@@ -315,6 +438,61 @@ def test_bargmann_hardware_batch_shares_noise_with_fock(den_mat):
     torch.testing.assert_close(results[0][0], results[1][0])
     for bargmann_grad, fock_grad in zip(results[0][1], results[1][1], strict=True):
         torch.testing.assert_close(bargmann_grad, fock_grad)
+
+
+@pytest.mark.parametrize('submodes', [False, True])
+def test_bargmann_paired_inputs_and_controls_share_hardware_noise(submodes):
+    source = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+    source.d(0, 0.0, 0.0, encode=True)
+    source.double()
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True)
+    cir.s2([0, 1], 0.0, 0.0, encode=True)
+    cir.bs([0, 1], [0.4, 0.3])
+    t = torch.tensor(0.8, dtype=dtype, requires_grad=True)
+    sigma = torch.tensor(0.03, dtype=dtype, requires_grad=True)
+    model = dqp.HardwareModel(seed=17).output(1).loss(t=t)
+    model.s2().r.gaussian(sigma=sigma)
+    if submodes:
+        model.s2().submodes(relative_r=[1.0, 0.5])
+    cir.set_hardware_model(model)
+    cir.double()
+    inputs = torch.tensor([[0.4, 0.2], [0.1, -0.3], [0.25, 0.7]], dtype=dtype, requires_grad=True)
+    data = torch.linspace(0.15, 0.45, 6, dtype=dtype).reshape(3, 2).requires_grad_()
+
+    def read(initial, controls):
+        model.manual_seed(17)
+        state = cir(controls, state=source(initial))
+        if submodes:
+            state = state.to_joint()
+        return state.quadrature_moments()
+
+    actual = read(inputs, data)
+    # A new forward without data reuses the last controls, outside the mapped calculation.
+    repeated = read(inputs[-1], None)
+    torch.testing.assert_close(repeated, tuple(x[-1:] for x in actual))
+    rows = [read(row, controls) for row, controls in zip(inputs, data, strict=True)]
+    expected = tuple(torch.cat(values) for values in zip(*rows, strict=True))
+    torch.testing.assert_close(actual, expected)
+    variables = (inputs, data, t, sigma)
+    torch.testing.assert_close(
+        torch.autograd.grad(sum(x.sum() for x in actual), variables),
+        torch.autograd.grad(sum(x.sum() for x in expected), variables),
+    )
+    with pytest.raises(ValueError, match='batch'):
+        read(inputs, data[:1])
+
+
+def test_bargmann_custom_output_plugin_preserves_density_representation():
+    class Density(torch.nn.Module):
+        def forward(self, state, run):
+            return state.to_dm()
+
+    cir = dq.QumodeCircuit(1, [1], backend='bargmann')
+    cir.ps(0, 0.0, encode=True)
+    cir.set_hardware_model(dqp.HardwareModel().output().use(Density()))
+    result = cir(torch.tensor([[0.1], [0.5]]))
+    assert result.den_mat and result.nmode == 1
+    torch.testing.assert_close(result.norm(), torch.ones(2))
 
 
 def test_replacing_hardware_model_invalidates_output():
@@ -563,6 +741,39 @@ def test_asymmetric_matrix_rejected():
     mat_a[0, 0, 0, 1] = 1
     with pytest.raises(ValueError, match='symmetric'):
         BargmannPolyExp(mat_a, vec_b, coeff_c)
+
+
+@pytest.mark.parametrize('sizes', [(), (0,), (3,), (4,), (True,), (1, 1)])
+def test_invalid_bargmann_auxiliary_block(sizes):
+    a, b, c = polyexp_tensors()
+    with pytest.raises(ValueError, match='aux_sizes'):
+        BargmannPolyExp(a, b, c.unsqueeze(-1), aux_sizes=sizes)
+
+
+def test_mixed_bargmann_counts_and_derivatives(monkeypatch):
+    # The three auxiliary axes select a two-mode total, an ordinary derivative and a one-mode count.
+    gen = torch.Generator().manual_seed(19)
+    a = torch.randn(2, 3, 8, 8, generator=gen, dtype=cdtype) * 0.08
+    a = (a + a.mT).requires_grad_()
+    b = (torch.randn(2, 3, 8, generator=gen, dtype=cdtype) * 0.2).requires_grad_()
+    c = torch.randn(2, 3, 3, 2, 2, generator=gen, dtype=cdtype, requires_grad=True)
+    kernel = BargmannPolyExp(a, b, c, aux_sizes=(4, 1, 2))
+    full = _fock_coefficients(a.flatten(0, 1), b.flatten(0, 1), a.new_ones(6), (3,) * 5 + (2,) * 3)
+    full = full.reshape(2, 3, 3, 3, 3, 3, 3, 2, 2, 2)
+    expected = sum(
+        (full[:, :, :, j, h - j, j, h - j, :, k, k] * c[:, :, None, h, :, k]).sum((1, 3))
+        for h in range(3)
+        for j in range(h + 1)
+        for k in range(2)
+    )
+    monkeypatch.setattr(dqp.utils, '_chunk_budgets', {})
+    dqp.set_chunk_budget('cpu', 1)
+    actual = kernel.to_fock((3,))
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-13)
+    # Preserve the symmetric kernel convention when differentiating the quadratic term.
+    da, db, dc = torch.autograd.grad(actual.real.sum(), (a, b, c))
+    ra, rb, rc = torch.autograd.grad(expected.real.sum(), (a, b, c))
+    torch.testing.assert_close((da + da.mT, db, dc), (ra + ra.mT, rb, rc), rtol=1e-11, atol=1e-13)
 
 
 @pytest.mark.parametrize('dtype', [torch.complex64, torch.complex128])

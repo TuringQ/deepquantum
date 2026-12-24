@@ -55,34 +55,47 @@ def save_adj(filename: str, data: ArrayLike | torch.Tensor) -> None:
 
 
 def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
-    """Set the working-memory budget for automatic photonic readout chunks on a device.
+    """Set the target size for automatic photonic readout chunks on a device.
 
     Ryser permanents size their subsets and Gaussian ``get_prob`` queries size their input
-    batches from the estimated bytes in an intermediate tensor. Other tensors, enclosing
-    ``vmap`` calls and autograd can use additional memory. An explicit ``set_perm_chunksize``
+    batches from the estimated bytes in an intermediate tensor. An explicit ``set_perm_chunksize``
     takes precedence for permanents of that device and dtype.
+
+    Bargmann Fock and total-count recurrences split batches and superposition terms.
+    Each chunk targets 8 MiB by default and can always contain at least one term, subject
+    to the separate :func:`deepquantum.photonic.set_bargmann_memory_limit` safety check.
 
     Args:
         device: Target device. An unindexed accelerator sets the default for that device type.
-        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited or 8 MiB default.
+        nbytes: Positive number of bytes. Pass ``None`` to restore the inherited budget or default chunk size.
     """
+    _set_device_budget(_chunk_budgets, device, nbytes)
+
+
+def _set_device_budget(budgets: dict[torch.device, int], device: torch.device | str, nbytes: int | None) -> None:
+    """Set or clear a device override, treating all CPU indices as one device."""
     device = torch.device(device)
     if device.type == 'cpu':
         device = torch.device('cpu')
     if nbytes is None:
-        _chunk_budgets.pop(device, None)
+        budgets.pop(device, None)
         return
     if isinstance(nbytes, bool) or nbytes <= 0:
         raise ValueError('nbytes must be a positive integer')
-    _chunk_budgets[device] = index(nbytes)
+    budgets[device] = index(nbytes)
+
+
+def _device_budget(budgets: dict[torch.device, int], device: torch.device, default: int) -> int:
+    """Resolve a device-specific budget before falling back to the device type and algorithm default."""
+    budget = budgets.get(device)
+    if budget is None and device.index is not None:
+        budget = budgets.get(torch.device(device.type))
+    return budget or default
 
 
 def _chunk_capacity(device: torch.device, bytes_per_item: int) -> int:
     """Return the number of work items that fit the device budget, with a minimum of one."""
-    budget = _chunk_budgets.get(device)
-    if budget is None and device.index is not None:
-        budget = _chunk_budgets.get(torch.device(device.type))
-    return max(1, (budget or _DEFAULT_CHUNK_BYTES) // bytes_per_item)
+    return max(1, _device_budget(_chunk_budgets, device, _DEFAULT_CHUNK_BYTES) // bytes_per_item)
 
 
 @cache

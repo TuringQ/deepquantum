@@ -23,7 +23,7 @@ from . import (
     utils,
 )
 from .ansatz import Clements, GaussianBosonSampling, GraphGBS
-from .bargmann import BargmannPolyExp
+from .bargmann import BargmannPolyExp, set_bargmann_memory_limit
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import DistributedQumodeCircuit, QumodeCircuit
 from .decompose import UnitaryDecomposer

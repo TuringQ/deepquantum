@@ -23,6 +23,7 @@ import deepquantum.photonic as dqp
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
+from .bargmann import _total_photon_probabilities
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
@@ -108,10 +109,7 @@ if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
 
 
-# These operations transform first moments as X @ mean at every control setting.
-# Exact types let custom affine gates with an added displacement use the general formula.
-_ZERO_MEAN_PRESERVING_OPS = {
-    Barrier,
+_PASSIVE = (
     PhaseShift,
     BeamSplitter,
     BeamSplitterPhi,
@@ -119,12 +117,20 @@ _ZERO_MEAN_PRESERVING_OPS = {
     BeamSplitterSingle,
     MZI,
     UAnyGate,
+    PhotonLoss,
+)
+_ACTIVE = (Squeezing, Squeezing2, Displacement, DisplacementPosition, DisplacementMomentum, OPA, DisplacementChannel)
+
+# These operations transform first moments as X @ mean at every control setting.
+# Exact types let custom affine gates with an added displacement use the general formula.
+_ZERO_MEAN_PRESERVING_OPS = {
+    *_PASSIVE,
+    Barrier,
     Squeezing,
     Squeezing2,
     QuadraticPhase,
     ControlledX,
     ControlledZ,
-    PhotonLoss,
     OPA,
 }
 
@@ -1565,6 +1571,8 @@ class QumodeCircuit(Operation):
         ) -> list[torch.Tensor] | BargmannState:
             self.encode(controls)
             if submodes is not None:
+                if not self._with_delay:
+                    return submodes._apply_optics(sample, run, spatial, ((op, op) for op in self.operators))
                 from .submode import _clone_operation
 
                 gates = (
@@ -1594,9 +1602,31 @@ class QumodeCircuit(Operation):
             batch = state.mat_a.shape[0]
             if batch not in (1, len(data)):
                 raise ValueError('The batch sizes of data and state do not match')
-            return BargmannState._cat_batch(
-                [evolve(row, state if batch == 1 else state._select_batch(i)) for i, row in enumerate(data)]
-            )
+            if len(data) == 1:
+                return evolve(data[0], state)
+            # User operations can branch on scalar controls or change the kernel representation.
+            if (model is not None and (type(model) is not HardwareModel or model._has_custom_plugins)) or any(
+                type(op) not in _PASSIVE + _ACTIVE + (Barrier,) for _, op, _, _ in self._tdm_gate_map
+            ):
+                return BargmannState._cat_batch(
+                    [evolve(row, state if batch == 1 else state._select_batch(i)) for i, row in enumerate(data)]
+                )
+
+            def evolve_kernel(
+                controls: torch.Tensor, tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                sample = state._with_tensors(*tensors)
+                output = evolve(controls, sample)
+                return output.mat_a[0], output.vec_b[0], output.coeff_c[0]
+
+            # Each mapped kernel keeps its singleton batch axis, distinct from the superposition terms.
+            inputs = (state.mat_a, state.vec_b, state.coeff_c)
+            if batch > 1:
+                inputs = tuple(x.unsqueeze(1) for x in inputs)
+            with self._preserve_encoders():
+                result = vmap(evolve_kernel, in_dims=(0, None if batch == 1 else 0), randomness='same')(data, inputs)
+            self.encode(data[-1])
+            return state._with_tensors(*result)
         moments = [x.expand(len(data), -1, -1) for x in state]
         return vmap(evolve, randomness='same')(data, moments)
 
@@ -1713,7 +1743,7 @@ class QumodeCircuit(Operation):
 
     @contextmanager
     def _preserve_encoders(self) -> Generator[None, None, None]:
-        """Restore encoded controls and cached matrices after a TDM readout step."""
+        """Restore encoded controls and cached matrices after a mapped forward or TDM readout step."""
         saved = [
             (op, {**op.__dict__, '_buffers': op._buffers.copy()})
             for encoder in self.encoders
@@ -2362,6 +2392,11 @@ class QumodeCircuit(Operation):
     ) -> dict | list[dict] | tuple | None:
         """Measure the final state.
 
+        Bargmann PNR sampling extends the count distribution beyond the Fock cutoff as needed.
+        For a port with several orthogonal modes the detector reports their total photon count.
+        A conditional Bargmann state retains this total in a single coefficient axis per port.
+        The number of count combinations can grow when measuring several ports in sequence.
+
         Args:
             shots: The number of times to sample from the quantum state. Default: 1024
             with_prob: A flag that indicates whether to return the probabilities along with the number of occurrences.
@@ -2411,6 +2446,7 @@ class QumodeCircuit(Operation):
             results = results[0]
         return results
 
+    @_loss_readout
     def _sample_count_records(
         self, shots: int, wires: int | list[int] | None, detector: str, with_state: bool, with_prob: bool
     ) -> tuple | dict | list[dict]:
@@ -2455,8 +2491,19 @@ class QumodeCircuit(Operation):
                 for state, weight, rows in branches:
                     counts = self._sample_port_counts(state, group, detector, uniform_values[b, rows, j], weight)
                     records[b, rows, j] = counts
-                    if last and probability is None and indices is None:
-                        continue
+                    if last and indices is None:
+                        if probability is None:
+                            continue
+                        if detector == 'pnrd' and len(group) > 1:
+                            # Recompute the sampled weights with gradients, without building discarded posteriors.
+                            # The branch still includes the probability of all previous counts.
+                            marginal = state._marginal(group)
+                            probs = self._port_pnr_probabilities(marginal, int(counts.max()) + 1, weights[b])
+                            event_probs = probs[counts]
+                            if not bool((event_probs > 0).all()):
+                                raise ValueError('Sampled a numerically unresolved event; use higher precision.')
+                            probability[b, rows] = event_probs
+                            continue
                     for count in counts.unique().tolist():
                         selected = rows[counts == count]
                         child = state._condition_on_counts([group], (count,), detector)
@@ -2554,13 +2601,12 @@ class QumodeCircuit(Operation):
             vacuum = self._event_weight(vacuum_state.norm()[0] / weight)
             click = self._event_weight(1 - vacuum)
             return (uniform < click).long()
-        # P(N < k) is fully contained in a local Fock box of width k. Extend the box
-        # until the CDF exceeds every uniform random number, without renormalizing the truncated distribution.
+        # Extend the CDF until it exceeds every draw, without renormalizing a truncated distribution.
         width = 2
         cdf = None
         while True:
             try:
-                tensor = marginal.to_fock(width)
+                mass = self._port_pnr_probabilities(marginal, width, weight)
             except MemoryError as exc:
                 # A gap in the distribution can span many widths. Only stop at the
                 # recurrence's pre-allocation guard, never assign missing mass to a bin.
@@ -2569,16 +2615,25 @@ class QumodeCircuit(Operation):
                         'PNR tail unresolved within the working-set limit. Check the state precision.'
                     ) from exc
                 raise
-            dim = width ** len(group)
-            diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
-            diagonal = self._event_weight(diagonal / weight)
-            flat = torch.arange(dim, device=diagonal.device)
-            total = sum((flat // width**j) % width for j in range(len(group)))
-            mass = diagonal.new_zeros(len(group) * (width - 1) + 1).scatter_add_(0, total, diagonal)
-            cdf = mass[:width].cumsum(0)
+            cdf = mass.cumsum(0)
             if bool((uniform < cdf[-1]).all()):
                 return torch.searchsorted(cdf, uniform, right=True).to(device)
             width *= 2
+
+    def _port_pnr_probabilities(self, marginal: BargmannState, width: int, weight: torch.Tensor) -> torch.Tensor:
+        """Get the probabilities of total counts below the requested width for one sample at one port."""
+        # For a polynomial ket, computing amplitudes first avoids squaring all its auxiliary axes.
+        if marginal.nmode > 1 and (marginal.den_mat or not marginal.polyexp.naux):
+            return self._event_weight(_total_photon_probabilities(marginal.to_dm().polyexp, width)[0] / weight)
+        # All occupations with total count below width fit in a local Fock box of this width.
+        tensor = marginal.to_fock(width)
+        dim = width**marginal.nmode
+        diagonal = tensor.reshape(dim, dim).diagonal().real if marginal.den_mat else tensor.flatten().abs().square()
+        diagonal = self._event_weight(diagonal / weight)
+        flat = torch.arange(dim, device=diagonal.device)
+        total = sum((flat // width**j) % width for j in range(marginal.nmode))
+        mass = diagonal.new_zeros(marginal.nmode * (width - 1) + 1).scatter_add_(0, total, diagonal)
+        return mass[:width]
 
     def _prob_dict_to_measure_result(self, prob_dict: dict, shots: int, with_prob: bool) -> dict:
         """Get the measurement result from the dictionary of probabilities."""
@@ -3423,6 +3478,7 @@ class QumodeCircuit(Operation):
         means = extract_blocks(mean, indices).reshape(-1, 2, 1)
         return covs, means
 
+    @_loss_readout
     def post_select(
         self,
         wires: int | list[int] | tuple[int, ...] | torch.Tensor,
