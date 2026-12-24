@@ -1,6 +1,7 @@
 """Independent conditional-state and replay tests for square GKP correction."""
 
 import math
+import pickle
 
 import pytest
 import torch
@@ -10,6 +11,32 @@ import deepquantum.photonic as dqp
 from deepquantum.photonic import qec
 
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
+
+
+def test_qec_public_api():
+    assert set(qec.__all__) == {'SteaneGKP', 'gkp_decode', 'DecodeResult'}
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('hbar', [1.0, 2.0])
+def test_decode_snapshots_reused_measurement_buffer(device, hbar):
+    buffer = torch.tensor([0.25, 0.0, -0.3, 0.0], dtype=torch.double, device=device)
+    samples = buffer[::2]
+    original = samples.clone()
+    result = qec.gkp_decode(samples, spacing=2.0, source_hbar=hbar)
+    buffer.fill_(0.75)
+    assert isinstance(result, qec.DecodeResult)
+    torch.testing.assert_close(result.raw_samples, original)
+    torch.testing.assert_close(result.samples, original / math.sqrt(hbar))
+    torch.testing.assert_close(result.syndrome, result.samples)
+    torch.testing.assert_close(result.displacement, -result.samples)
+
+
+def test_decode_snapshot_preserves_gradients():
+    samples = torch.tensor([0.25, -0.3], dtype=torch.double, requires_grad=True)
+    result = qec.gkp_decode(samples, spacing=2.0, gain=0.8)
+    result.displacement.sum().backward()
+    torch.testing.assert_close(samples.grad, torch.full_like(samples, -0.8))
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -79,7 +106,7 @@ def test_steane_gkp_round_and_replay(device, hbar, monkeypatch):
     monkeypatch.setattr(dqp, 'hbar', hbar)
     monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
     torch.manual_seed(27)
-    cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
+    cir = dq.QumodeCircuit(3, 'vac', backend='bosonic', cutoff=13)
     params = dict(phi=0.0, epsilon=0.32, amp_cutoff=0.005)
     cir.gkp(0, theta=0.0, **params)
     cir.gkp(1, theta=math.pi / 2, **params)
@@ -88,8 +115,9 @@ def test_steane_gkp_round_and_replay(device, hbar, monkeypatch):
     joint = cir.to(device)()
     ec = qec.SteaneGKP(data_wire=0, q_ancilla_wire=1, p_ancilla_wire=2)
     state, record = ec(joint)
-    assert isinstance(state, dqp.BosonicState) and state.nmode == 1
-    assert isinstance(record, qec.GKPRecord) and record.samples.shape == (2,)
+    assert type(state) is dqp.BosonicState and state.nmode == 1
+    assert isinstance(record, qec.DecodeResult) and record.samples.shape == (2,)
+    assert cir.cutoff == 13
     assert record.spacing == pytest.approx(math.sqrt(math.pi))
     assert (record.hbar, record.kappa) == (1.0, 2**-0.5)
     assert (record.source_hbar, record.source_kappa) == (dqp.hbar, dqp.kappa) == (hbar, 2**-0.5)
@@ -180,6 +208,23 @@ def test_steane_native_and_canonical_runs_match(monkeypatch):
     torch.testing.assert_close(replay.displacement, b.displacement)
 
 
+def test_steane_keeps_input_cutoff_local():
+    cir = dq.QumodeCircuit(3, 'vac', backend='bosonic', cutoff=13)
+    cir.ps(0, 0.0)
+    source = dqp.BosonicState('vac', nmode=3, cutoff=13)
+    joint = cir(state=source)
+    original = [t.clone() for t in joint]
+    ec = qec.SteaneGKP(0, 1, 2)
+    ec(joint)
+    for cutoff in (13, 7, 13):
+        state = dqp.BosonicState(joint, cutoff=cutoff)
+        out, _ = ec(state)
+        assert type(out) is dqp.BosonicState
+        assert out.cutoff == state.cutoff == cutoff
+        assert source.cutoff == cir.cutoff == 13
+        torch.testing.assert_close(cir.state, original)
+
+
 def test_steane_rejects_changed_units(monkeypatch):
     monkeypatch.setattr(dqp, 'hbar', 2.0)
     ec = qec.SteaneGKP(0, 1, 2)
@@ -188,11 +233,14 @@ def test_steane_rejects_changed_units(monkeypatch):
     joint = cir(torch.tensor([0.8], requires_grad=True))
     state, _ = ec(joint)
     monkeypatch.setattr(dqp, 'hbar', 1.0)
-    for obj in (joint, cir.init_state, dqp.BosonicState(joint), state):
+    # Only covariances seen by this corrector are known. A fresh state in
+    # the new units can reuse dimensionless weights from an earlier run.
+    for obj in (joint, dqp.BosonicState(joint), state):
         with pytest.raises(ValueError, match='units changed'):
             ec(obj)
-    with pytest.raises(ValueError, match='different quadrature units'):
-        state.tensor_product(dqp.BosonicState('vac'))
+    fresh = dqp.BosonicState('vac', nmode=3)
+    _, result = ec([fresh.cov, fresh.mean, joint[2]])
+    assert result.source_hbar == 1.0
 
 
 def test_steane_call_independence():
@@ -210,6 +258,15 @@ def test_steane_call_independence():
     torch.testing.assert_close(first.mean, repeated.mean)
     torch.testing.assert_close(first.cov, repeated.cov)
     torch.testing.assert_close(first.weight, repeated.weight)
+
+
+def test_steane_round_trip_without_live_tensor_references():
+    joint = dqp.BosonicState('vac', nmode=3)
+    ec = qec.SteaneGKP(0, 1, 2, gain=0.75)
+    ec(joint)
+    restored = pickle.loads(pickle.dumps(ec))
+    _, result = restored(joint)
+    assert result.gain == 0.75
 
 
 def test_steane_invalid_inputs():

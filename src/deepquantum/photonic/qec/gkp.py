@@ -18,7 +18,7 @@ def _quadrature_unit(hbar: float, kappa: float) -> float:
 
 
 @dataclass(frozen=True)
-class GKPRecord:
+class DecodeResult:
     """Calibrated measurements and ideal feedback in QEC units (vacuum variance 1/2).
 
     Attributes:
@@ -33,6 +33,7 @@ class GKPRecord:
         source_hbar: Reduced Planck constant of the original readings.
         source_kappa: Quadrature normalization of the original readings.
 
+    The readings are snapshots, so the caller can reuse the input buffer.
     All readings and shifts have the same shape. A Steane round returns a pair in
     ``(q, p)`` order. A record alone does not apply the suggested displacement.
     """
@@ -68,7 +69,7 @@ def gkp_decode(
     *,
     source_hbar: float = 1.0,
     source_kappa: float = _QEC_KAPPA,
-) -> GKPRecord:
+) -> DecodeResult:
     """Fold calibrated readings onto a square GKP grid without running a circuit.
 
     Args:
@@ -94,7 +95,9 @@ def gkp_decode(
         raise ValueError('samples must contain finite real quadrature readings')
     if not values.is_floating_point():
         values = values.to(torch.get_default_dtype())
-    raw_samples = values
+    # The caller may overwrite a measurement buffer as soon as this call returns.
+    raw_samples = values.clone()
+    values = raw_samples
     if unit != 1.0:
         values = raw_samples / unit
     # Compare in quadrature units. Dividing a half-grid reading by an
@@ -115,4 +118,4 @@ def gkp_decode(
     # Rounding the product at distant grid sites can move the residual just
     # beyond a boundary. Keep its sign and the half-open interval.
     syndrome = syndrome.clamp(min=-half, max=half.nextafter(-half))
-    return GKPRecord(values, syndrome, -gain * syndrome, spacing, gain, raw_samples, source_hbar, source_kappa)
+    return DecodeResult(values, syndrome, -gain * syndrome, spacing, gain, raw_samples, source_hbar, source_kappa)
