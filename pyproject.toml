@@ -86,7 +86,7 @@ version = { attr = 'deepquantum.__version__' }
 
 [tool.setuptools.package-data]
 'deepquantum.photonic' = ['cache/*']
-'deepquantum.custatevec' = ['*.cpp', '*.cu']
+'deepquantum.custatevec' = ['*.cpp', '*.cu', '*.h']
 
 [tool.jupytext]
 formats = 'ipynb,py:percent'

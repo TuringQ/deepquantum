@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 from collections.abc import Iterator
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ from ..gate import (
 )
 from ..layer import Observable
 from ..operation import Gate
+from ..state import QubitState
+from ..utils import _default_complex_dtype, apply_complex_fix
 from ._encoding import EncodingPlan
 
 OP_MATRIX = 0
@@ -62,11 +65,63 @@ _OBSERVABLE_GATES = {
 }
 
 
+class _ZeroStateBuffers(UserDict):
+    """Materialize the state on the first buffer read."""
+
+    def __init__(self, nqubit: int) -> None:
+        super().__init__()
+        self.nqubit = nqubit
+        self.spec = torch.empty(0, dtype=_default_complex_dtype())
+
+    def __getitem__(self, key: str) -> Any:
+        value = self.data[key]
+        if key == 'state' and value is None and self.spec is not None:
+            # Keep the buffer mutable after inference mode exits.
+            with torch.inference_mode(False):
+                value = self.spec.new_zeros((2**self.nqubit, 1))
+                value[0] = 1
+            self.data[key] = value
+            self.spec = None
+        return value
+
+
+class ZeroState(QubitState):
+    """Represent the all-zero pure state without allocating its dense amplitudes.
+
+    Pass this state as ``init_state`` to ``QubitCircuit`` so ``CircuitExecutor`` can initialize
+    amplitudes directly on the selected devices. Running the circuit in PyTorch,
+    reading ``state``, enumerating buffers or saving a checkpoint allocates the full
+    ``(2**nqubit, 1)`` tensor on the state's current device.
+
+    Args:
+        nqubit: Number of qubits in the circuit.
+    """
+
+    def __init__(self, nqubit: int) -> None:
+        # Skip the dense allocation in QubitState.__init__.
+        torch.nn.Module.__init__(self)
+        self.nqubit = nqubit
+        self.den_mat = False
+        self._buffers = _ZeroStateBuffers(nqubit)
+        self.register_buffer('state', None)
+
+    @property
+    def _is_lazy_zero(self) -> bool:
+        return self._buffers.spec is not None and self._buffers.data['state'] is None
+
+    def _apply(self, fn: Any) -> ZeroState:
+        if self._is_lazy_zero:
+            self._buffers.spec = apply_complex_fix(fn, {'state': self._buffers.spec})['state']
+            return self
+        return super()._apply(fn)
+
+
 @dataclass(frozen=True)
 class CompiledCircuitPlan:
     """Host-side circuit plan consumed in one call by the native executor."""
 
     nqubit: int
+    dtype: torch.dtype
     initial_state: torch.Tensor | None
     opcodes: np.ndarray
     targets: tuple[tuple[int, ...], ...]
@@ -90,7 +145,7 @@ def _error(index: int, gate: Any, message: str) -> ValueError:
     return ValueError(f'CircuitExecutor rejected gate #{index} ({type(gate).__name__}): {message}')
 
 
-def _static_matrix(gate: Any, index: int) -> torch.Tensor:
+def _static_matrix(gate: Any, index: int, dtype: torch.dtype) -> torch.Tensor:
     try:
         update = gate.update_matrix
         matrix = update() if getattr(update, '__func__', None) is Gate.update_matrix else deepcopy(gate).update_matrix()
@@ -100,7 +155,7 @@ def _static_matrix(gate: Any, index: int) -> torch.Tensor:
         raise _error(index, gate, 'matrix is not a torch.Tensor')
     if matrix.requires_grad:
         raise _error(index, gate, 'matrix requires grad')
-    return matrix.detach().to(dtype=torch.complex64, device='cpu').resolve_conj().resolve_neg().contiguous()
+    return matrix.detach().to(dtype=dtype, device='cpu').resolve_conj().resolve_neg().contiguous()
 
 
 def _classify_fixed_matrix(
@@ -197,24 +252,30 @@ def compile_pauli_observables(
     return tuple(paulis), tuple(bits)
 
 
-def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
+def compile_circuit(circuit: QubitCircuit, *, dtype: torch.dtype | None = None) -> CompiledCircuitPlan:
     """Snapshot a pure-state circuit and bind its trainable parameters by tensor identity."""
     if circuit.den_mat or circuit.mps:
         raise ValueError('CircuitExecutor supports pure statevectors only (den_mat=False, mps=False)')
-    encoding = EncodingPlan(circuit)
-    initial = circuit.init_state.state.reshape(-1)
-    if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
-        raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
-    if initial.requires_grad:
-        raise ValueError('CircuitExecutor initial state must be non-differentiable')
-    if initial[0] == 1 and initial[1:].count_nonzero() == 0:
-        initial_state = None
-    else:
-        if not torch.isfinite(initial).all() or initial.norm() == 0:
-            raise ValueError('CircuitExecutor initial state must be finite and nonzero')
-        initial_state = initial.detach().to(
-            dtype=torch.complex64, device='cpu', copy=True, memory_format=torch.contiguous_format
-        )
+    init = circuit.init_state
+    lazy_zero = isinstance(init, ZeroState) and init._is_lazy_zero
+    if dtype is None:
+        dtype = init._buffers.spec.dtype if lazy_zero else init.state.dtype
+    if dtype not in (torch.complex64, torch.complex128):
+        raise ValueError('dtype must be torch.complex64 or torch.complex128')
+    encoding = EncodingPlan(circuit, dtype)
+    initial_state = None
+    if not lazy_zero:
+        initial = init.state.reshape(-1)
+        if initial.numel() != 1 << circuit.nqubit or initial.dtype not in (torch.complex64, torch.complex128):
+            raise ValueError('CircuitExecutor initial state must be one pure complex statevector')
+        if initial.requires_grad:
+            raise ValueError('CircuitExecutor initial state must be non-differentiable')
+        if initial[0] != 1 or initial[1:].count_nonzero() != 0:
+            if not torch.isfinite(initial).all() or initial.norm() == 0:
+                raise ValueError('CircuitExecutor initial state must be finite and nonzero')
+            initial_state = initial.detach().to(
+                dtype=dtype, device='cpu', copy=True, memory_format=torch.contiguous_format
+            )
 
     opcodes: list[int] = []
     targets: list[tuple[int, ...]] = []
@@ -335,11 +396,11 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
         dim = 1 << len(wires)
         dynamic = encoding.add_matrix(gate)
         if dynamic:
-            matrix = torch.eye(dim, dtype=torch.complex64)
+            matrix = torch.eye(dim, dtype=dtype)
         elif any(tensor.requires_grad for tensor in chain(gate.parameters(), gate.buffers())):
             raise _error(index, gate, 'trainable inputs are unsupported for generic matrix gates')
         else:
-            matrix = _static_matrix(gate, index)
+            matrix = _static_matrix(gate, index, dtype)
         if matrix.shape != (dim, dim):
             raise _error(index, gate, f'expected a {dim}x{dim} matrix, got {tuple(matrix.shape)}')
         permutation, diagonal = (), ()
@@ -367,6 +428,7 @@ def compile_circuit(circuit: QubitCircuit) -> CompiledCircuitPlan:
     )
     return CompiledCircuitPlan(
         nqubit=circuit.nqubit,
+        dtype=dtype,
         initial_state=initial_state,
         opcodes=np.asarray(opcodes, dtype=np.int32),
         targets=tuple(targets),

@@ -103,6 +103,26 @@ def test_corex_optional(monkeypatch):
         load_ixquantum_executor()
 
 
+def test_distributed_executor_initializes_cuda_before_compile(monkeypatch):
+    from deepquantum.custatevec import circuit
+
+    calls = []
+
+    def compile_distributed(module, plan, devices):
+        calls.append('compile')
+        return None, None
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 2)
+    monkeypatch.setattr(torch.cuda, 'init', lambda: calls.append('init'))
+    monkeypatch.setattr(circuit, 'resolve_backend', lambda backend: 'cuquantum')
+    monkeypatch.setattr(circuit, 'load_gpu_executor', lambda *args, **kwargs: None)
+    monkeypatch.setattr(circuit, 'compile_distributed', compile_distributed)
+
+    dq.custatevec.CircuitExecutor(dq.QubitCircuit(2), devices=[0, 1])
+    assert calls == ['init', 'compile']
+
+
 def test_loader_reuses_extension_only_for_same_resolved_sdk(tmp_path, monkeypatch):
     import torch.utils.cpp_extension as extension
 

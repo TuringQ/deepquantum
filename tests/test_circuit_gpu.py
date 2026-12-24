@@ -1,4 +1,4 @@
-"""Numerical comparisons for the optional single-GPU cuStateVec executor."""
+"""Numerical comparisons for single- and multi-GPU cuStateVec execution."""
 
 import math
 import os
@@ -509,7 +509,9 @@ def test_memory_report_and_borrowed_state(gpu):
     assert report['adjoint_bytes'] == 0
     runner.expectation().sum().backward()
     report = runner.memory_report()
-    assert report['adjoint_bytes'] == report['state_bytes']
+    assert report['adjoint_bytes'] == 0
+    assert report['forward_state_bytes_per_device'] == state.nbytes
+    assert report['backward_state_bytes_per_device'] == 2 * state.nbytes
     assert report['live_workspace_bytes'] == 0
     with torch.no_grad():
         assert runner().data_ptr() == state.data_ptr()
@@ -1186,3 +1188,370 @@ def test_native_calls_restore_device(gpu):
     runner.close()
     runner.close()
     assert torch.cuda.current_device() == original
+
+
+@pytest.fixture
+def distributed(gpu_backend):
+    runners = []
+
+    def make(circuit, count=2, *, dtype=None):
+        if torch.cuda.device_count() < count:
+            pytest.skip(f'requires {count} GPUs')
+        runner = dq.custatevec.CircuitExecutor(circuit, backend=gpu_backend, devices=list(range(count)), dtype=dtype)
+        runners.append(runner)
+        return runner
+
+    yield make
+    for runner in runners:
+        runner.close()
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_executor_precision_override(distributed, count):
+    circuit = dq.QubitCircuit(3, init_state=dq.custatevec.ZeroState(3))
+    circuit.x(0)
+    double = distributed(circuit, count, dtype=torch.complex128)
+    circuit.double()
+    single = distributed(circuit, count, dtype=torch.complex64)
+    for runner, dtype in [(double, torch.complex128), (single, torch.complex64)]:
+        state = runner()
+        assert (state if count == 1 else state.gather()).dtype == dtype
+        assert runner.measure(8) == {'100': 8}
+    assert circuit.init_state._is_lazy_zero
+
+
+@pytest.mark.parametrize('count', [1, 2])
+@pytest.mark.parametrize('batch', [None, 2])
+def test_double_precision(distributed, count, batch):
+    generator = torch.Generator().manual_seed(321)
+    initial = torch.randn(16, dtype=torch.complex128, generator=generator)
+    circuit = dq.QubitCircuit(4, init_state=initial / initial.norm())
+    circuit.rz(0, encode=True)
+    circuit.rx(1, encode=True)
+    circuit.cp(1, 0, encode=True)
+    circuit.cnot(1, 0)
+    circuit.u3(2, encode=True)
+    circuit.add(dq.Ry(inputs=0.47, nqubit=4, wires=3, requires_grad=True))
+    circuit.observable([0, 1, 2], 'xyz')
+    circuit.observable([2, 3], 'zz')
+    circuit.double()
+    reference = deepcopy(circuit)
+    runner = distributed(circuit, count)
+    shape = (circuit.ndata,) if batch is None else (batch, circuit.ndata)
+    data = torch.randn(shape, dtype=torch.float64, generator=generator, requires_grad=True)
+    ref_data = data.detach().clone().requires_grad_()
+    state = runner(data)
+    actual = state if count == 1 else state.gather()
+    torch.testing.assert_close(actual.cpu(), reference(ref_data), atol=1e-12, rtol=1e-12)
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu(), expected, atol=1e-12, rtol=1e-12)
+    values.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(data.grad, ref_data.grad, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(
+        next(circuit.parameters()).grad, next(reference.parameters()).grad, atol=1e-12, rtol=1e-12
+    )
+    assert runner.memory_report()['forward_state_bytes_per_device'] == initial.nbytes // count
+
+
+@pytest.mark.parametrize('count', [1, 2, 4])
+def test_zero_state_execution(distributed, count):
+    circuit = dq.QubitCircuit(3, init_state=dq.custatevec.ZeroState(3))
+    reference = dq.QubitCircuit(3)
+    for c in (circuit, reference):
+        c.x(2)
+        c.rx(0, encode=True)
+        c.add(dq.Ry(inputs=0.47, nqubit=3, wires=1, requires_grad=True))
+        c.cnot(0, 1)
+        c.observable(1)
+    circuit.cuda(0)
+    runner = distributed(circuit, count)
+    x = torch.tensor([0.32], requires_grad=True)
+    y = x.detach().clone().requires_grad_()
+    state = runner(x)
+    actual = state if count == 1 else state.gather()
+    torch.testing.assert_close(actual.cpu(), reference(y), atol=2e-5, rtol=2e-4)
+    assert runner.measure(32, wires=[2]) == {'1': 32}
+    value = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(value.cpu(), expected, atol=3e-5, rtol=3e-4)
+    value.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(x.grad, y.grad, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(
+        next(circuit.parameters()).grad.cpu(), next(reference.parameters()).grad, atol=1e-4, rtol=1e-3
+    )
+    assert circuit.init_state._is_lazy_zero
+    assert circuit.init_state.state.device == torch.device('cuda:0')
+
+
+@pytest.mark.parametrize('n', [3, 8, 15])
+def test_distributed_layout_reuse(distributed, n):
+    circuit = dq.QubitCircuit(n)
+    circuit.h(1)
+    circuit.h(0)
+    circuit.rx(0, encode=True)
+    for wire in range(1, n):
+        circuit.h(wire)
+    circuit.observable(0, 'x')
+    runner = distributed(circuit)
+    data = torch.tensor([0.34], requires_grad=True)
+    state = runner(data)
+    assert state.layout == tuple(range(n))
+    assert [t.numel() for t in state.shards] == [1 << (n - 1)] * 2
+    torch.testing.assert_close(state.gather().cpu(), circuit(data.detach()), atol=2e-5, rtol=2e-4)
+    stats = runner.communication_stats()
+    assert stats['forward_swap_calls'] == stats['forward_swap_pairs'] == 2
+    assert stats['estimated_bytes_sent'] == 8 * (1 << n)
+    values = runner.expectation()
+    values.sum().backward(retain_graph=True)
+    assert runner.communication_stats()['forward_calls'] == 1
+    # Both states cross the second layout boundary on the way back to Rx.
+    assert runner.communication_stats()['backward_swap_calls'] == 2
+    values.sum().backward()
+    torch.testing.assert_close(data.grad, torch.zeros_like(data), atol=1e-4, rtol=1e-3)
+    with pytest.raises(RuntimeError, match='stale'):
+        state.gather()
+
+
+@pytest.mark.parametrize('count', [2, 4])
+def test_distributed_rotation_schedule(distributed, count):
+    # A rotation must precede the next use of its wire as a control or target.
+    n = 10
+    circuit = dq.QubitCircuit(n)
+    for _ in range(2):
+        for wire in range(n):
+            circuit.rx(wire, encode=True)
+            circuit.rz(wire, encode=True)
+            circuit.rx(wire, encode=True)
+        for wire in range(n):
+            circuit.cnot(wire, (wire + 1) % n)
+    for wire in range(n):
+        circuit.observable([wire, (wire + 1) % n], 'zz')
+    runner = distributed(circuit, count)
+    reference = deepcopy(circuit).double()
+    x = torch.randn(circuit.ndata, generator=torch.Generator().manual_seed(1234), requires_grad=True)
+    y = x.detach().double().requires_grad_()
+    state = runner(x)
+    torch.testing.assert_close(state.gather().cpu().cdouble(), reference(y), atol=2e-5, rtol=2e-4)
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu().double(), expected, atol=3e-5, rtol=3e-4)
+    weights = torch.linspace(-0.7, 0.9, n).reshape_as(values)
+    values.backward(weights.to(values.device))
+    expected.backward(weights.double())
+    torch.testing.assert_close(x.grad.double(), y.grad, atol=1e-4, rtol=1e-3)
+    stats = runner.communication_stats()
+    assert stats['forward_swap_calls'] == 2
+    assert stats['backward_swap_calls'] == 4
+    assert stats['estimated_bytes_sent'] == 6 * 8 * (1 << n) * (count - 1) // count
+
+
+@pytest.mark.parametrize('count', [2, 4])
+@pytest.mark.parametrize('batch', [None, 3])
+def test_distributed_gradients(distributed, count, batch):
+    generator = torch.Generator().manual_seed(892)
+    initial = torch.randn(32, dtype=torch.complex64, generator=generator)
+    circuit = dq.QubitCircuit(5, init_state=initial / initial.norm())
+    circuit.rz(0, encode=True)
+    circuit.rzz([0, 1], encode=True)
+    circuit.cp(3, 0, encode=True)
+    circuit.z(0)
+    circuit.cnot(0, 3)
+    circuit.rbs([3, 4], controls=0, encode=True)
+    circuit.rxx([0, 1], encode=True)
+    circuit.rxy([0, 3], controls=1, encode=True)
+    circuit.u3(1, encode=True)
+    circuit.iswap([1, 4])
+    shared = dq.Ry(inputs=0.45, nqubit=5, wires=3, requires_grad=True)
+    circuit.add(shared)
+    circuit.add(shared.inverse(), wires=2, controls=0)
+    for bit in range(5):
+        circuit.observable(bit, 'y')
+    circuit.observable([0, 2, 4], 'xyz')
+    circuit.observable([2, 3], 'zz')
+    reference = deepcopy(circuit).double()
+    runner = distributed(circuit, count)
+    shape = (circuit.ndata,) if batch is None else (batch, circuit.ndata)
+    data = torch.randn(shape, generator=generator, requires_grad=True)
+    ref_data = data.detach().double().requires_grad_()
+    state = runner(data)
+    expected_state = reference(data=ref_data)
+    torch.testing.assert_close(state.gather().cpu().cdouble(), expected_state, atol=2e-5, rtol=2e-4)
+    if batch is None:
+        for source in (state, state.gather()):
+            external = runner.expectation_from_state(source, list(circuit.observables))
+            torch.testing.assert_close(external, runner.expectation(), atol=3e-5, rtol=3e-4)
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu().double(), expected, atol=3e-5, rtol=3e-4)
+    weights = torch.randn(values.shape, generator=generator)
+    values.backward(weights.to(values.device))
+    expected.backward(weights.double())
+    torch.testing.assert_close(data.grad.double(), ref_data.grad, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(shared.theta.grad.double(), next(reference.parameters()).grad, atol=1e-4, rtol=1e-3)
+    assert runner.communication_stats()['forward_calls'] == (batch or 1)
+    report = runner.memory_report()
+    assert report['adjoint_bytes'] == 0
+    assert report['forward_state_bytes_per_device'] == initial.nbytes // count
+    assert report['backward_state_bytes_per_device'] == 2 * initial.nbytes // count
+
+
+def test_distributed_measurement(distributed):
+    circuit = dq.QubitCircuit(4)
+    circuit.rz(0, encode=True)
+    circuit.cnot(0, 2)
+    circuit.cz(0, 1)
+    runner = distributed(circuit)
+    runner(torch.tensor([0.7]))
+    assert runner.communication_stats()['forward_swap_calls'] == 0
+    circuit.x(0)
+    circuit.h(1)
+    runner = distributed(circuit)
+    state = runner(torch.tensor([[0.3], [0.7]]))
+    assert state.layout != tuple(range(4))
+    assert runner.communication_stats()['forward_swap_calls'] == 2
+    for result in runner.measure(512, wires=[3, 1, 0], with_prob=True):
+        assert set(result) == {'100', '110'}
+        assert sum(count for count, _ in result.values()) == 512
+        for count, prob in result.values():
+            assert 150 < count < 362
+            assert prob.item() == pytest.approx(0.5, abs=2e-5)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_distributed_matrix_workspace(distributed, dtype):
+    # A six-target dense matrix requests extra workspace on cuStateVec.
+    h = torch.tensor([[1, 1], [1, -1]], dtype=torch.complex64)
+    matrix = h
+    for _ in range(5):
+        matrix = torch.kron(matrix, h)
+    circuit = dq.QubitCircuit(7)
+    circuit.h(0)
+    circuit.ry(6, encode=True)
+    circuit.any(matrix / 8, wires=list(range(1, 7)))
+    circuit.observable(6)
+    circuit.to(dtype=dtype)
+    reference = deepcopy(circuit)
+    runner = distributed(circuit)
+    if not runner.memory_report()['workspace_bytes']:
+        pytest.skip('SDK requires no extra workspace for this matrix')
+
+    data = torch.tensor([0.4], dtype=dtype, requires_grad=True)
+    ref_data = data.detach().clone().requires_grad_()
+    torch.testing.assert_close(runner(data).gather().cpu(), reference(ref_data))
+    assert runner.memory_report()['live_workspace_bytes'] == 0
+    values = runner.expectation()
+    expected = reference.expectation()
+    torch.testing.assert_close(values.cpu(), expected)
+    values.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(data.grad, ref_data.grad)
+    assert runner.memory_report()['live_workspace_bytes'] == 0
+
+
+def test_distributed_stale_state_and_streams(distributed):
+    circuit = dq.QubitCircuit(3)
+    circuit.rx(0, encode=True)
+    circuit.observable(0)
+    runner = distributed(circuit)
+    data = torch.tensor([0.42], requires_grad=True)
+    with torch.cuda.stream(torch.cuda.Stream(device=0)):
+        state = runner(data)
+    loss = runner.expectation().sum()
+    state.shards[1].zero_()
+    with pytest.raises(RuntimeError, match='modified'):
+        loss.backward()
+    runner(data)
+    loss = runner.expectation().sum()
+    runner(data)
+    with pytest.raises(RuntimeError, match='stale'):
+        loss.backward()
+
+
+def test_distributed_wire_swap_and_global_readout(distributed):
+    circuit = dq.QubitCircuit(2)
+    circuit.ry(0, inputs=0.34)
+    circuit.swap([0, 1])
+    circuit.cnot(0, 1)
+    circuit.rz(0, inputs=0.4)
+    circuit.observable([1, 0], 'xy')
+    reference = deepcopy(circuit).double()
+    runner = distributed(circuit)
+    state = runner()
+    torch.testing.assert_close(state.gather().cpu().cdouble(), reference(), atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(runner.expectation().cpu().double(), reference.expectation(), atol=3e-5, rtol=3e-4)
+    assert runner.communication_stats()['forward_swap_calls'] == 0
+
+
+def test_distributed_simultaneous_pairs(distributed):
+    initial = torch.randn(16, dtype=torch.complex64, generator=torch.Generator().manual_seed(128))
+    circuit = dq.QubitCircuit(4, init_state=initial / initial.norm())
+    circuit.ryy([0, 1], inputs=0.35)
+    circuit.swap([0, 2])
+    circuit.cp(0, 3, inputs=-0.52)
+    circuit.observable([0, 2, 3], 'yxy')
+    runner = distributed(circuit, 4)
+    state = runner()
+    torch.testing.assert_close(state.gather().cpu(), circuit(), atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(runner.expectation().cpu(), circuit.expectation(), atol=3e-5, rtol=3e-4)
+    stats = runner.communication_stats()
+    assert stats['forward_swap_calls'] == 1
+    assert stats['forward_swap_pairs'] == 2
+    assert stats['estimated_bytes_sent'] == 12 * 8
+
+
+def test_distributed_group_future_targets(distributed):
+    initial = torch.randn(64, dtype=torch.complex64, generator=torch.Generator().manual_seed(43))
+    circuit = dq.QubitCircuit(6, init_state=initial / initial.norm())
+    circuit.h(2)
+    circuit.h(0)
+    circuit.cp(4, 1, inputs=0.81)
+    circuit.rz(3, encode=True)
+    circuit.h(1)
+    circuit.h(0)
+    circuit.observable([5, 1, 3], 'yxx')
+    reference = deepcopy(circuit).double()
+    x = torch.tensor([0.49], requires_grad=True)
+    x_ref = x.detach().double().requires_grad_()
+    runner = distributed(circuit, 4)
+    state = runner(x)
+    torch.testing.assert_close(state.gather().cpu().cdouble(), reference(x_ref), atol=2e-5, rtol=2e-4)
+    assert state.layout != tuple(range(6))
+    stats = runner.communication_stats()
+    assert stats['forward_swap_calls'] == 1
+    assert stats['forward_swap_pairs'] == 2
+    assert stats['estimated_bytes_sent'] == 48 * 8
+    runner.expectation().sum().backward()
+    reference.expectation().sum().backward()
+    torch.testing.assert_close(x.grad.double(), x_ref.grad, atol=1e-4, rtol=1e-3)
+    assert runner.communication_stats()['backward_swap_calls'] == 0
+
+
+@pytest.mark.parametrize('count', [2, 4])
+def test_distributed_initial_global_column(distributed, count):
+    circuit = dq.QubitCircuit(5)
+    circuit.h(0)
+    circuit.cnot(0, 2)
+    circuit.ry(3, inputs=0.63)
+    circuit.cp(3, 0, encode=True)
+    circuit.cz(2, 0)
+    circuit.observable([0, 2], 'yx')
+    runner = distributed(circuit, count)
+    ref = deepcopy(circuit).double()
+    x = torch.tensor([0.52], requires_grad=True)
+    y = x.detach().double().requires_grad_()
+    torch.testing.assert_close(runner(x).gather().cpu().cdouble(), ref(y), atol=2e-5, rtol=2e-4)
+    runner.expectation().sum().backward()
+    ref.expectation().sum().backward()
+    assert y.grad.abs().item() > 0.01
+    torch.testing.assert_close(x.grad.double(), y.grad, atol=1e-4, rtol=1e-3)
+    assert runner.communication_stats()['forward_swap_calls'] == 0
+
+    circuit = dq.QubitCircuit(3)
+    circuit.y(0)
+    circuit.cnot(0, 2)
+    runner = distributed(circuit, count)
+    torch.testing.assert_close(runner().gather().cpu(), circuit(), atol=2e-5, rtol=2e-4)
+    assert runner.measure(32) == {'101': 32}

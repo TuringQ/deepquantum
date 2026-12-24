@@ -7,7 +7,56 @@ import pytest
 import torch
 
 import deepquantum as dq
+from deepquantum.custatevec._distributed import _schedule
 from deepquantum.custatevec.compiler import compile_circuit
+
+
+def test_zero_state_compilation_and_edits():
+    circuit = dq.QubitCircuit(4, init_state=dq.custatevec.ZeroState(4)).double()
+    circuit.h(0)
+    circuit.rx(1, encode=True)
+    circuit.ry(2)
+    plan = compile_circuit(circuit)
+    assert plan.initial_state is None
+    assert plan.matrices[0].dtype == torch.complex128
+    assert plan.parameter_sources[0] is next(circuit.parameters())
+    assert plan.encoding.ndata == 1
+    assert circuit.init_state._is_lazy_zero
+    clone = dq.QubitCircuit(4, init_state=deepcopy(circuit.init_state))
+    assert clone.init_state._is_lazy_zero
+    with torch.inference_mode():
+        initial = clone.init_state.state
+    assert initial.dtype == torch.cdouble
+    assert initial.shape == (16, 1)
+    assert initial[0] == 1 and initial.count_nonzero() == 1
+    initial[0], initial[3] = 0, 1
+    snapshot = compile_circuit(clone).initial_state
+    initial.zero_()
+    assert snapshot[3] == 1 and snapshot.count_nonzero() == 1
+    assert circuit.init_state._is_lazy_zero
+    assert dict(circuit.named_buffers())['init_state.state'] is circuit.init_state.state
+
+    source = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+    copied = deepcopy(source)
+    torch.testing.assert_close(copied.init_state.state, source.init_state.state)
+    assert copied.init_state.state.data_ptr() != source.init_state.state.data_ptr()
+
+
+def test_zero_state_native_forward_and_checkpoint():
+    circuit = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+    circuit.x(0)
+    expected = torch.tensor([[1], [0], [0], [0]], dtype=torch.cfloat)
+    torch.testing.assert_close(circuit(), expected.roll(2, 0))
+    checkpoint = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2)).state_dict()
+    torch.testing.assert_close(checkpoint['init_state.state'], expected)
+    with pytest.raises(RuntimeError, match='init_state.state'):
+        dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2)).load_state_dict({}, strict=True)
+    checkpoint['init_state.state'] = expected.roll(1, 0)
+    for assign in (False, True):
+        restored = dq.QubitCircuit(2, init_state=dq.custatevec.ZeroState(2))
+        restored.load_state_dict(checkpoint, strict=True, assign=assign)
+        torch.testing.assert_close(restored(), checkpoint['init_state.state'])
+        torch.testing.assert_close(compile_circuit(restored).initial_state, checkpoint['init_state.state'].flatten())
 
 
 def test_independent_parameters_with_shared_storage():
@@ -360,3 +409,58 @@ def test_compile_reuses_fixed_matrix_analysis_by_value(monkeypatch):
     recompiled = compile_circuit(circuit)
     assert recompiled.permutations == ((1, 0), (0, 1))
     assert plan.permutations == ((1, 0), (1, 0))
+
+
+def test_double_precision_plan():
+    circuit = dq.QubitCircuit(2).double()
+    circuit.init_state.state[1] = 1j * (0.25 + 2**-38)
+    circuit.rx(0, encode=True)
+    circuit.u3(1, encode=True)
+    plan = compile_circuit(circuit)
+    torch.testing.assert_close(plan.initial_state, circuit.init_state.state.flatten(), atol=0, rtol=0)
+    x = torch.tensor([0.5 + 2**-38, 0.2, -0.3, 0.8], dtype=torch.float64)
+    angles, (matrix,) = plan.encoding.bind(x, torch.empty(0, dtype=torch.float64))
+    torch.testing.assert_close(angles, x[:1], atol=0, rtol=0)
+    circuit.encode(x)
+    torch.testing.assert_close(matrix, circuit.operators[1].update_matrix(), atol=1e-14, rtol=1e-14)
+    assert plan.matrices[1].dtype == torch.complex128
+
+
+def test_precision_override():
+    circuit = dq.QubitCircuit(3, init_state=dq.custatevec.ZeroState(3))
+    circuit.h(0)
+    assert compile_circuit(circuit, dtype=torch.complex128).matrices[0].dtype == torch.complex128
+    circuit.double()
+    assert compile_circuit(circuit, dtype=torch.complex64).matrices[0].dtype == torch.complex64
+    assert circuit.init_state._is_lazy_zero
+    with pytest.raises(ValueError, match='dtype'):
+        compile_circuit(circuit, dtype=torch.float64)
+
+
+@pytest.mark.parametrize('gate', ['rxx', 'rbs'])
+def test_distributed_mixing_target_limit(gate):
+    circuit = dq.QubitCircuit(2)
+    circuit.cnot(0, 1)
+    circuit.rzz([0, 1], encode=True)
+    _schedule(compile_circuit(circuit), local=1)
+
+    getattr(circuit, gate)([0, 1], encode=True)
+    with pytest.raises(ValueError, match=r'operation 2.*2 mixing targets.*1 local qubit.*Reduce the number of GPUs'):
+        _schedule(compile_circuit(circuit), local=1)
+
+
+@pytest.mark.parametrize('global_bits', [1, 2, 3])
+def test_grouped_layout_at_local_qubit_limit(global_bits):
+    local = 30
+    n = local + global_bits
+    circuit = dq.QubitCircuit(n, init_state=dq.custatevec.ZeroState(n))
+    circuit.h(global_bits)
+    for wire in range(global_bits):
+        circuit.h(wire)
+    plan = compile_circuit(circuit)
+    layouts, swaps, _ = _schedule(plan, local)
+    assert [len(pairs) for pairs in swaps if pairs] == [global_bits]
+    for layout, targets in zip(layouts, plan.targets, strict=True):
+        assert sorted(layout) == list(range(n))
+        assert all(layout[bit] < local for bit in targets)
+    assert circuit.init_state._is_lazy_zero
