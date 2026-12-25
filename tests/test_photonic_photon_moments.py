@@ -143,6 +143,17 @@ def test_gaussian_single_mode_matches_joint_recurrence(device, centered, monkeyp
     torch.testing.assert_close(grad, expected, rtol=tol, atol=tol)
 
 
+def test_gaussian_kernel_keeps_complex_displacements():
+    """The continued Gaussian kernel uses d^T d, including the imaginary displacement."""
+    t = torch.tensor(1.0, dtype=torch.double, requires_grad=True)
+    mean = torch.stack([t.new_tensor(2.0), 1j * t]).reshape(2, 1)
+    raw = photon_number_moments_gaussian(torch.eye(2, dtype=t.dtype), mean, [0], powers=[(2,)])
+    n = 1 - t.square() / 4
+    expected = n + n.square()
+    torch.testing.assert_close(raw.squeeze(), expected)
+    torch.testing.assert_close(torch.autograd.grad(raw.sum(), t)[0], torch.autograd.grad(expected, t)[0])
+
+
 @pytest.mark.parametrize('den_mat', [False, True])
 def test_fock_number_state_non_gaussian_moments(den_mat):
     # Prepare |2, 1> on Bargmann and Fock backends.

@@ -261,7 +261,7 @@ def photon_number_moments_gaussian(
     batch = max(cov.shape[0], mean.shape[0])
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
-    if powers is not None and not normal_ordered:
+    if powers is not None and not normal_ordered and not mean.is_complex():
         active = [i for i in range(len(wires)) if any(row[i] for row in powers)]
         if len(active) == 1:
             i = active[0]
