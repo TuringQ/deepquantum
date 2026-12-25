@@ -235,6 +235,12 @@ def photon_number_moments_gaussian(
     batch = max(cov.shape[0], mean.shape[0])
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
+    if powers is not None and not normal_ordered:
+        active = [i for i in range(len(wires)) if any(row[i] for row in powers)]
+        if len(active) == 1:
+            i = active[0]
+            cov, mean = gaussian_marginal([cov, mean], [wires[i]])
+            return _single_mode_photon_moments(cov, mean, [(row[i],) for row in powers], centered=resolved_centered)
     cov, mean = gaussian_marginal([cov, mean], wires)
     if powers is None:
         cov_n, g2_num, first = gaussian_photon_second_moments(cov, mean)
@@ -917,6 +923,28 @@ def component_centered_moments(
     )
 
 
+def _single_mode_photon_moments(
+    cov: torch.Tensor, mean: torch.Tensor, powers: list[tuple[int, ...]], *, centered: bool
+) -> torch.Tensor:
+    r"""Compute factorial cumulants in the real quadratures of a single Gaussian mode.
+
+    With vacuum variance :math:`v_0`, set :math:`B=(V/v_0-I)/2` and :math:`u=d/\sqrt{v_0}`.
+    The kth derivative of :math:`(I-xB)^{-1}` at zero is :math:`P_k=k! B^k`.
+    """
+    dtype = cov.dtype if cov.device.type == 'mps' else torch.float64
+    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    power = torch.eye(2, dtype=dtype, device=cov.device).expand_as(cov)
+    b = (cov / vacuum - power) * 0.5
+    u = mean.to(dtype) / math.sqrt(vacuum)
+    fac_cum = {}
+    for k in range(1, max(row[0] for row in powers) + 1):
+        displacement = (u.mT @ power @ u).flatten() * (k / 4)
+        power = k * (power @ b)
+        fac_cum[(k,)] = power.diagonal(dim1=-2, dim2=-1).sum(-1) / (2 * k) + displacement
+    base = power.new_ones(cov.shape[0])
+    return _moments_from_factorial_cumulants(fac_cum, powers, base, centered=centered, out_dtype=cov.dtype)
+
+
 def _gaussian_cumulant_photon_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -949,22 +977,15 @@ def _gaussian_cumulant_photon_moments(
     acc_real = torch.float64 if mat_a.device.type != 'mps' else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
     grouped = component_weight is not None
-    if with_reference:
+    if component_weight is not None:
         base = component_weight.to(acc_complex)
-        coeff, total = base[:, :-1], base[:, -1].real
-    elif grouped:
-        coeff = component_weight.to(acc_complex)
-        anchor = coeff.abs().argmax(1, keepdim=True)
-        total = coeff.sum(1).real
-        check_moment_weight(total, normalize)
-        zero_mass = total == 0
-        divisor = torch.where(zero_mass, torch.ones_like(total), total)
-        base = coeff.reshape(-1)
     else:
         base = mat_a.real.new_ones(batch, dtype=acc_real) if weight is None else weight.to(acc_real).expand(batch)
     active = [i for i in range(nwire) if any(row[i] > 0 for row in powers)]
     if not active:
         if grouped:
+            total = base[:, -1].real if with_reference else base.sum(1).real
+            check_moment_weight(total, normalize)
             base = 1 + 0 * total if normalize else total
         return base.unsqueeze(-1).repeat(1, len(powers)).to(out_dtype)
 
@@ -985,13 +1006,13 @@ def _gaussian_cumulant_photon_moments(
     # Using A/4 and b/2 scales each order-k cumulant by 4**(-k).
     # The moment recurrence preserves this scaling because the degrees add.
     scaled = (weight is not None or grouped) and acc_real == torch.float32
+    offset = 0
     if scaled:
         a_act = a_act * 0.25
         b_act = b_act * 0.5
         # Keep the highest requested moment near its natural scale to avoid amplifying
         # reverse gradients. Cap the seed boost to leave room for lower moments.
         offset = min(16, max(map(sum, reduced_powers)))
-        base = base * 4.0**offset
 
     # For shared covariance, b^T Q b - r^T Q r = (b-r)^T Q (b+r) for symmetric Q.
     left = b_act
@@ -1036,18 +1057,59 @@ def _gaussian_cumulant_photon_moments(
         else:
             fac_cum[r] = tr_r + disp_r if grouped else (tr_r + disp_r).real
 
+    return _moments_from_factorial_cumulants(
+        fac_cum,
+        reduced_powers,
+        base,
+        centered=centered,
+        out_dtype=out_dtype,
+        offset=offset,
+        with_reference=with_reference,
+        normalize=normalize,
+    )
+
+
+def _moments_from_factorial_cumulants(
+    fac_cum: dict[tuple[int, ...], torch.Tensor],
+    reduced_powers: list[tuple[int, ...]],
+    base: torch.Tensor,
+    *,
+    centered: bool,
+    out_dtype: torch.dtype,
+    offset: int = 0,
+    with_reference: bool = False,
+    normalize: bool = True,
+) -> torch.Tensor:
+    """Convert factorial cumulants in ascending degree order to raw or central moments.
+
+    The seed is a vector of state weights or a matrix of component weights. With a
+    nonzero offset, the input cumulants of degree k include a factor of 4**(-k).
+    """
+    zero = (0,) * len(reduced_powers[0])
+    grouped = base.ndim == 2
+    if with_reference:
+        coeff, total = base[:, :-1], base[:, -1].real
+    elif grouped:
+        coeff = base
+        anchor = coeff.abs().argmax(1, keepdim=True)
+        total = coeff.sum(1).real
+        check_moment_weight(total, normalize)
+        zero_mass = total == 0
+        divisor = torch.where(zero_mass, torch.ones_like(total), total)
+        base = coeff.reshape(-1)
+    if offset:
+        base = base * 4.0**offset
+
     max_ord = max((max(row, default=0) for row in reduced_powers), default=0)
     stirling = stirling_second(max_ord)
     cum: dict[tuple[int, ...], torch.Tensor] = {}
-    for r in ordered:
+    for r in fac_cum:
         deg = sum(r)
-        if deg == 0:
-            continue
         if centered and deg == 1:
             if with_reference:
                 residual = fac_cum[r][:, :-1]
                 shift = (residual * coeff).sum(1, keepdim=True).real
-                cum[r] = torch.cat([residual, -shift.to(acc_complex)], 1)
+                cum[r] = torch.cat([residual, -shift.to(base.dtype)], 1)
             elif grouped:
                 # Only the first cumulant changes under translation. Use one real reference
                 # so that equal component means cancel before multiplying by the weights.
@@ -1056,7 +1118,7 @@ def _gaussian_cumulant_photon_moments(
                 shift = (residual * coeff).sum(1).real / divisor
                 cum[r] = (residual - shift[:, None]).reshape(-1)
             else:
-                cum[r] = a_act.real.new_zeros(batch)
+                cum[r] = torch.zeros_like(base)
             continue
         ranges = [range(1, c + 1) if c else (0,) for c in r]
         acc = None
@@ -1066,7 +1128,7 @@ def _gaussian_cumulant_photon_moments(
                 if c:
                     coef *= stirling[c][j]
             # The factorial cumulant is scaled by its own degree, not the target degree.
-            term = fac_cum[m] * (coef / 4 ** (deg - sum(m))) if scaled else _scale_by_int(fac_cum[m], coef)
+            term = fac_cum[m] * (coef / 4 ** (deg - sum(m))) if offset else _scale_by_int(fac_cum[m], coef)
             acc = term if acc is None else acc + term
         assert acc is not None
         cum[r] = acc
@@ -1079,9 +1141,7 @@ def _gaussian_cumulant_photon_moments(
         """Apply the moment recurrence or its product rule at a fixed center."""
         mom = {zero: base}
         dmom = {zero: dbase}
-        for r in ordered:
-            if sum(r) == 0:
-                continue
+        for r in fac_cum:
             p = next(i for i, c in enumerate(r) if c)
             r_prime = r[:p] + (r[p] - 1,) + r[p + 1 :]
             ranges = [range(c + 1) if c else (0,) for c in r_prime]
@@ -1103,7 +1163,7 @@ def _gaussian_cumulant_photon_moments(
                     product = dcum[q_plus] * mom[rem] + cumulants[q_plus] * dmom[rem]
                     dterm = _scale_by_int(product, coef)
                     dmom[r] = dmom[r] + dterm if r in dmom else dterm
-            mom[r] = a_act.real.new_zeros(batch) if acc is None else acc
+            mom[r] = torch.zeros_like(base) if acc is None else acc
         if with_reference:
             return torch.stack([mom[row][:, -1].real for row in reduced_powers], dim=-1)
         values = mom if dcum is None else dmom
@@ -1146,7 +1206,7 @@ def _gaussian_cumulant_photon_moments(
             # The centered first moment is identically zero. Preserve its zero gradient.
             columns = [0 * result[:, i] if sum(r) == 1 else result[:, i] for i, r in enumerate(reduced_powers)]
             result = torch.stack(columns, -1)
-    if scaled:
+    if offset:
         result = result * torch.tensor(
             [4.0 ** (sum(row) - offset) for row in reduced_powers], device=result.device, dtype=result.dtype
         )

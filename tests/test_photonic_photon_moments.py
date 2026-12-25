@@ -86,6 +86,63 @@ def test_squeezed_and_tmsv_exact_correlations(backend):
     torch.testing.assert_close(g2_2[0], expected_g2_2)
 
 
+@pytest.mark.parametrize('squeezed', [False, True])
+def test_gaussian_fourth_moment_of_one_mode(squeezed):
+    """The marginal count is Poisson for a coherent state and geometric for a two-mode squeezed vacuum."""
+    r = torch.tensor(0.45, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    if squeezed:
+        cir.s2([0, 1], r, 0.0)
+        n = r.sinh().square()
+        raw = n + 14 * n**2 + 36 * n**3 + 24 * n**4
+        central = n + 10 * n**2 + 18 * n**3 + 9 * n**4
+    else:
+        cir.d(0, r, 0.0)
+        n = r.square()
+        raw = n + 7 * n**2 + 6 * n**3 + n**4
+        central = n + 3 * n**2
+    cir.double()
+    cir()
+    for centered, expected in [(False, raw), (True, central)]:
+        marginal = cir.photon_number_moments(powers=[(4, 0)], centered=centered)
+        selected = cir.photon_number_moments(wires=[0], powers=[(4,)], centered=centered)
+        torch.testing.assert_close(marginal, selected)
+        torch.testing.assert_close(marginal.squeeze(), expected, atol=1e-12, rtol=1e-11)
+        grad = torch.autograd.grad(marginal.sum(), r, retain_graph=True)[0]
+        torch.testing.assert_close(grad, torch.autograd.grad(expected, r, retain_graph=True)[0])
+    if squeezed:
+        joint = cir.photon_number_moments(powers=[(2, 2)])
+        torch.testing.assert_close(joint.squeeze(), raw)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('centered', [False, True])
+def test_gaussian_single_mode_matches_joint_recurrence(device, centered, monkeypatch):
+    monkeypatch.setattr(dqp, 'hbar', 0.5)
+    monkeypatch.setattr(dqp, 'kappa', 1.0)
+    dtype = torch.double if device == 'cpu' else torch.float
+    cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    cir.thermal(0, 0.4)
+    cir.s(1, encode=True)
+    cir.d(1, encode=True)
+    cir.bs([0, 1], [0.39, -0.21])
+    cir.to(dtype)
+    cir.to(device)
+    data = torch.tensor(
+        [[0.31, 0.41, 0.73, 0.27], [0.18, -0.2, 0.35, 0.6]], device=device, dtype=dtype, requires_grad=True
+    )
+    cir(data)
+    rows = [(4, 0), (0, 0), (2, 0), (8, 0), (1, 0), (4, 0), (3, 0)]
+    values = cir.photon_number_moments([1, 0], powers=rows, centered=centered)
+    # Adding a marginal on the other wire forces the general multimode calculation.
+    joint = cir.photon_number_moments([1, 0], powers=[*rows, (0, 4)], centered=centered)
+    tol = 3e-5 if device == 'mps' else 1e-11
+    torch.testing.assert_close(values, joint[:, :-1], rtol=tol, atol=tol)
+    grad = torch.autograd.grad(values.sum(), data, retain_graph=True)[0]
+    expected = torch.autograd.grad(joint[:, :-1].sum(), data)[0]
+    torch.testing.assert_close(grad, expected, rtol=tol, atol=tol)
+
+
 @pytest.mark.parametrize('den_mat', [False, True])
 def test_fock_number_state_non_gaussian_moments(den_mat):
     # Prepare |2, 1> on Bargmann and Fock backends.
