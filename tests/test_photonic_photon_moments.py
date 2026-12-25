@@ -1033,7 +1033,7 @@ def test_single_gaussian_zero_weight_derivatives_are_linear():
         torch.testing.assert_close(fn(torch.tensor(0.3)), torch.tensor(0.3), msg=fn.__name__)
 
 
-def _poisson_raw_moment(lam: float, order: int) -> float:
+def _poisson_raw_moment(lam: float | torch.Tensor, order: int) -> float | torch.Tensor:
     # Touchard recurrence E[n^(k+1)] = lam * sum_i C(k, i) E[n^i], independent of the implementation.
     moments = [1.0]
     for k in range(order):
@@ -1056,8 +1056,9 @@ def _weighted_coherent(backend, w, alpha):
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('components', [1, 2])
 @pytest.mark.parametrize(('nbar', 'weight'), [(10, 1e-6), (20, 1e-8)])
-def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
+def test_weighted_thermal_moments_and_gradient(device, components, nbar, weight):
     # Thermal factorial moments are j! nbar**j. Convert with exact integer Stirling numbers.
     order = 20
     stirling = [1]
@@ -1068,14 +1069,47 @@ def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
     slope = weight * sum(j * term for j, term in enumerate(terms)) / nbar
 
     n = torch.tensor(float(nbar), device=device, requires_grad=True)
-    cov = (2 * n + 1) * torch.eye(2, device=device)[None, None]
-    mean = torch.zeros(1, 1, 2, 1, dtype=torch.cfloat, device=device)
-    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
-    cir(state=[cov, mean, torch.tensor([[weight], [0.0]], device=device)])
-    result = cir.photon_number_moments(powers=[(order,)], normalize=False)
-    assert result[0].item() == pytest.approx(expected, rel=1e-5)
-    assert result[1].item() == 0
-    assert torch.autograd.grad(result.sum(), n)[0].item() == pytest.approx(slope, rel=1e-5)
+    cov = (1 + 2 * torch.stack([n, 0 * n]).repeat(2)).diag()[None, None]
+    mean = torch.zeros(1, 1, 4, 1, dtype=torch.cfloat, device=device)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    weights = torch.tensor([[weight], [0.0]], device=device).expand(-1, components) / components
+    cir(state=[cov, mean, weights])
+    for wires, rows in [([0], [(order,)]), ([0, 1], [(order, 0), (0, 1)])]:
+        result = cir.photon_number_moments(wires, powers=rows, normalize=False)[:, 0]
+        assert result[0].item() == pytest.approx(expected, rel=1e-5)
+        assert result[1].item() == 0
+        assert torch.autograd.grad(result.sum(), n, retain_graph=True)[0].item() == pytest.approx(slope, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_weighted_raw_marginals_with_joint_products(device):
+    """Preserve weak Poisson terms and their gradients when other powers share the request."""
+    a = torch.tensor([2.0**-12, 2.0**-40], device=device, requires_grad=True)
+    w = torch.tensor([1e-20, 0.0], device=device, requires_grad=True)
+    x = torch.stack([a, torch.ones_like(a)], -1)
+    cov = torch.eye(4, device=device).expand(2, 2, 4, 4)
+    mean = torch.cat([2 * x, torch.zeros_like(x)], -1).cfloat()[:, None, :, None].expand(-1, 2, -1, -1)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, w[:, None].expand(-1, 2) / 2])
+
+    alpha, weight = a.detach().cpu().double(), w.detach().cpu().double()
+    lam = alpha.square()
+    raw = _poisson_raw_moment(lam, 40)
+    slope = 2 * (_poisson_raw_moment(lam, 41) - lam * raw) / alpha
+    for rows in [[(40, 0)], [(0, 1), (40, 0), (1, 1), (0, 0), (40, 0)]]:
+        values = cir.photon_number_moments(powers=rows, normalize=False)
+        expected = {(40, 0): weight * raw, (0, 1): weight, (1, 1): weight * lam, (0, 0): weight}
+        torch.testing.assert_close(
+            values.cpu().double(), torch.stack([expected[row] for row in rows], -1), rtol=4e-5, atol=0
+        )
+        da, dw = torch.autograd.grad(values[:, rows.index((40, 0))].sum(), (a, w), retain_graph=True)
+        torch.testing.assert_close(da.cpu().double(), weight * slope, rtol=4e-5, atol=0)
+        torch.testing.assert_close(dw.cpu().double(), raw, rtol=4e-5, atol=0)
+
+    cir(state=[cov, mean, w.new_full((2, 2), 5e-31)])
+    normalized = cir.photon_number_moments(powers=[(40, 0)])
+    torch.testing.assert_close(normalized[:, 0].cpu().double(), raw, rtol=4e-5, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(normalized.sum(), a)[0].cpu().double(), slope, rtol=4e-5, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)

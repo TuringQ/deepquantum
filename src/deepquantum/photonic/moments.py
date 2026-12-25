@@ -332,27 +332,80 @@ def photon_number_moments_bosonic(
         return component_centered_moments(
             mat_a, vec_b, weight, powers, normalize=normalize, out_dtype=out_dtype, with_reference=prepared
         )
-    factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
     acc_real = torch.float64 if cov.device.type != 'mps' else out_dtype
     weight_e = (
         weight.to(acc_real)
         if not weight.is_complex()
         else weight.to(torch.complex128 if acc_real == torch.float64 else torch.complex64)
     )
-    paired = [order + order for order in factorial_orders]
-    weighted = weighted_photon_wick(
-        mat_a, vec_b, paired, weight_e, normal_ordered=normal_ordered, with_reference=prepared
-    )
-    weighted = weighted[:, -1] if prepared else weighted.sum(1)
-    fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
-    return combine_factorial_moments(
-        fmap,
-        powers,
+    return component_wick_moments(
+        mat_a,
+        vec_b,
+        weight_e,
         total_weight if prepared else weight_e.sum(-1).real,
+        powers,
         normal_ordered=normal_ordered,
-        centered=False,
         normalize=normalize,
+        with_reference=prepared,
     ).to(out_dtype)
+
+
+def component_wick_moments(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    coeff: torch.Tensor,
+    weight: torch.Tensor,
+    powers: list[tuple[int, ...]],
+    *,
+    normal_ordered: bool,
+    normalize: bool,
+    with_reference: bool = False,
+) -> torch.Tensor:
+    """Sum weighted Gaussian components for raw or factorial photon-number moments."""
+    columns = {}
+    remaining = powers
+    if mat_a.device.type == 'mps' and not normal_ordered:
+        check_moment_weight(weight, normalize)
+        if normalize:
+            # Dividing after the Stirling transform would amplify its adjoints by 1 / weight.
+            coeff = coeff / weight[:, None]
+            weight = 1 + 0 * weight
+            normalize = False
+        # Each marginal needs its own scale, including when queried alongside joint products.
+        groups: dict[int, list[tuple[int, ...]]] = {}
+        for row in dict.fromkeys(powers):
+            active = [i for i, k in enumerate(row) if k]
+            if len(active) == 1:
+                groups.setdefault(active[0], []).append(row)
+            elif not active:
+                columns[row] = weight
+        for i, rows in groups.items():
+            idx = [i, i + len(powers[0])]
+            values = _mps_raw_marginal(
+                mat_a[..., idx, :][..., idx], vec_b[..., idx], coeff, [row[i] for row in rows], with_reference
+            )
+            columns.update(zip(rows, values.unbind(-1), strict=True))
+        remaining = [row for row in powers if row not in columns]
+
+    if remaining:
+        orders = required_factorial_orders(remaining, normal_ordered=normal_ordered, centered=False)
+        weighted = weighted_photon_wick(
+            mat_a,
+            vec_b,
+            [row + row for row in orders],
+            coeff,
+            normal_ordered=normal_ordered,
+            with_reference=with_reference,
+        )
+        weighted = weighted[:, -1] if with_reference else weighted.sum(1)
+        fmap = dict(zip(orders, weighted.unbind(-1), strict=True))
+        result = combine_factorial_moments(
+            fmap, remaining, weight, normal_ordered=normal_ordered, centered=False, normalize=normalize
+        )
+        if not columns:
+            return result
+        columns.update(zip(remaining, result.unbind(-1), strict=True))
+    return torch.stack([columns[row] for row in powers], -1)
 
 
 def quadrature_mean_fock(
@@ -1161,6 +1214,50 @@ def wick_moments(
             value = value + count * entries[key] * moments[other]
         moments[order] = value
     return torch.stack([moments[order] for order in powers], dim=-1)
+
+
+def _mps_raw_marginal(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    coeff: torch.Tensor,
+    degrees: list[int],
+    with_reference: bool,
+) -> torch.Tensor:
+    """Combine single-mode Wick terms with Stirling numbers before restoring their scale on MPS."""
+    # Boost the seed by 2**b, retaining headroom for large weights and for the
+    # derivative w.r.t. the seed at low intensity. All reference terms share a scale.
+    intensity = torch.maximum(vec_b.detach().abs().amax(-1).square(), mat_a.detach().abs().amax((-1, -2)))
+    magnitude = coeff.detach().abs()
+    if with_reference:
+        intensity = intensity.amax(1, keepdim=True)
+        magnitude = magnitude.amax(1, keepdim=True)
+    dim = intensity.clamp(2.0**-112, 1.0).log2()
+    boost = (112.0 + dim - magnitude.clamp_min(1).log2()).clamp_min(0)
+    # Defer up to 16 bits of attenuation until after summation, so that small
+    # contributions to a representable result are not flushed to zero individually.
+    final = dim.clamp_min(-16.0)
+
+    # Wick evaluates 2**(b - j*s) F_j. Fold its inverse into S(k,j) in log
+    # space, leaving at most 64 bits of growth in any single multiplier.
+    kmax = max(degrees)
+    stirling = stirling_second(kmax)
+    logs = vec_b.real.new_tensor([[math.log2(c) for c in stirling[k][1:]] + [-math.inf] * (kmax - k) for k in degrees])
+    orders = torch.arange(1, kmax + 1, device=mat_a.device, dtype=logs.dtype)
+    budget = (boost + final).unsqueeze(-1)
+    shift = ((budget - (logs.amax(0) - 64).clamp_min(0)) / orders).amin(-1, keepdim=True)
+    scale = torch.exp2(-0.5 * shift)
+    factors = wick_moments(
+        mat_a * scale.square().unsqueeze(-1),
+        vec_b * scale,
+        [(j, j) for j in range(1, kmax + 1)],
+        weight=coeff * torch.exp2(boost),
+        with_reference=with_reference,
+    )
+    if with_reference:
+        factors = factors[:, -1:]
+    transform = torch.exp2(logs + (orders * shift - budget).unsqueeze(-2))
+    raw = (factors.real.unsqueeze(-2) * transform).sum(-1)
+    return (raw * torch.exp2(final.unsqueeze(-1))).sum(1)
 
 
 def weighted_photon_wick(
