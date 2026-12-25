@@ -1405,8 +1405,14 @@ gbs()
 samples = gbs.measure(shots=100, mcmc=True)
 
 # %% [markdown]
-# `dqp.GBS_Graph`可以构建图问题相关的高斯玻色采样线路，参数 `adj_mat` 表示输入对应的邻接矩阵，`cutoff`表示每条线路探测到的最大光子数+1，`mean_photon_num` 表示每条线路对应的平均光子数之和，默认设为mode数，即每条线路对应的平均光子数为1，`detector` 为
-# `'pnrd'`表示单光子分辨探测器，默认设为`'pnrd'`，`'threshold'`表示阈值探测器。
+# `dqp.GraphGBS` 根据图的对称邻接矩阵 `adj_mat` 构建高斯玻色采样线路，每个节点对应一个模式。
+# `mean_photon_num` 指定所有模式的总平均光子数，默认等于节点数。
+#
+# 运行线路后，`photon_number_moments()` 直接从高斯态计算光子数协方差矩阵 `photon_cov` 和均值向量 `photon_mean`。
+# 在下面的六节点图中，各模式的平均光子数随图结构而变化，`photon_mean.sum()` 约为 6。
+#
+# 采样时，`detector` 默认为光子数分辨探测器 `'pnrd'`，也可设为阈值探测器 `'threshold'`。
+# 本例的 `cutoff=2` 将每个模式的采样结果限制在 0 和 1，不影响从高斯态直接计算的光子数矩。
 # 参数噪声通过 `set_hardware_model` 配置。
 
 # %%
@@ -1421,8 +1427,9 @@ a = np.array(
         [0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
     ]
 )
-gbs = dqp.GBS_Graph(adj_mat=a, cutoff=2)
+gbs = dqp.GraphGBS(adj_mat=a, cutoff=2)
 state = gbs()
+photon_cov, photon_mean = gbs.photon_number_moments()
 sample = gbs.measure(shots=5000, mcmc=True)
 gbs.draw()
 
