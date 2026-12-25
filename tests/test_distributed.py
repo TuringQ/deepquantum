@@ -120,6 +120,33 @@ def _check_photonic_moments():
         vacuum.photon_number_moments()
     assert vacuum.photon_number_moments(powers=[(3,)], centered=True, normalize=False).item() == 0
 
+    # Initially only rank zero has support. Both ranks contribute after the first beam splitter.
+    amplitudes = torch.tensor([0.7, -0.3j, 0.15], dtype=torch.cdouble, requires_grad=True)
+    data = torch.tensor([0.37, 0.21, -0.48, 0.26], dtype=torch.double, requires_grad=True)
+    terms = [(amplitudes[0], [0, 0, 1]), (amplitudes[1], [0, 1, 0]), (amplitudes[2], [0, 1, 1])]
+    circuit = dq.DistributedQumodeCircuit(3, terms, cutoff=2)
+    reference = dq.QumodeCircuit(3, terms, cutoff=2, basis=False)
+
+    def loss(cir):
+        cir.bs([0, 2], encode=True)
+        cir.bs([1, 2], encode=True)
+        cir.bs([0, 1], [0.29, -0.13])
+        cir.double()
+        with torch.inference_mode():
+            cir(data)
+            assert not cir.photon_number_moments()[0].requires_grad
+        cir(data)
+        total = sum(value.sum() for value in readout(cir))
+        # A second forward must not overwrite the first graph.
+        cir(-data)
+        return total + cir.photon_number_moments([2, 0], powers=[(2, 1)], centered=True).sum()
+
+    actual, expected = loss(circuit), loss(reference)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.autograd.grad(actual, (amplitudes, data))
+    grad_ref = torch.autograd.grad(expected, (amplitudes, data))
+    torch.testing.assert_close(grad, grad_ref)
+
 
 def _check_photonic_swaps():
     # Infer one dtype on every rank, including ranks without an occupied basis state.

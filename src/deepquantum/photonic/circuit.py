@@ -4929,7 +4929,6 @@ class DistributedQumodeCircuit(QumodeCircuit):
             self.init_state = DistributedFockState(init_state, self.nmode, self.cutoff)
         self.cutoff = self.init_state.cutoff
 
-    @torch.no_grad()
     def forward(
         self, data: torch.Tensor | None = None, state: DistributedFockState | None = None
     ) -> DistributedFockState:
@@ -4937,7 +4936,10 @@ class DistributedQumodeCircuit(QumodeCircuit):
 
         This method applies the ``operators`` of the photonic quantum circuit to the initial state or the given state
         and returns the resulting state. If ``data`` is given, it is used as the input for the ``encoders``.
-        The ``data`` must be a 1D tensor.
+        The ``data`` must be a 1D tensor. Use the same gate parameters and input list on
+        every rank. Differentiating the same photon-number loss on all ranks gives
+        global gradients for these shared inputs and local gradients for ``state.amps``.
+        Use ``torch.no_grad()`` for inference with trainable inputs.
 
         Args:
             data: The input data for the ``encoders``. Default: ``None``
