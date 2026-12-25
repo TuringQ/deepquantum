@@ -15,18 +15,33 @@ import torch
 
 import deepquantum.photonic as dqp
 
-from ..qmath import partial_trace
+from ..communication import _share_with_shards, _sum_shards
+from ..qmath import decimal_to_list, partial_trace
 from ..utils import _validation_values
 
 
+def _fock_shard(state: 'torch.Tensor | dqp.DistributedFockState') -> tuple[torch.Tensor, list[int]]:
+    """Keep a singleton axis for each leading mode whose occupation is fixed by the rank."""
+    if isinstance(state, torch.Tensor):
+        return state, []
+    digits = decimal_to_list(state.rank, state.cutoff, state.nmode_global)
+    return state.amps.reshape([1] * (1 + len(digits)) + list(state.amps.shape)), digits
+
+
+def _fock_levels(num: torch.Tensor, wires: list[int], digits: list[int]) -> list[torch.Tensor]:
+    """Return the photon numbers represented on each selected axis, in readout order."""
+    return [num[digits[i] : digits[i] + 1] if i < len(digits) else num for i in wires]
+
+
 def photon_number_mean_var_fock(
-    state: torch.Tensor, nmode: int, cutoff: int, wires: list[int], den_mat: bool = False
+    state: 'torch.Tensor | dqp.DistributedFockState', nmode: int, cutoff: int, wires: list[int], den_mat: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the photon-number mean and variance for each selected Fock mode.
 
     Each result has shape ``(batch, len(wires))``. Moments retain the state weight,
     and variance is computed as the second moment minus the squared first moment.
     """
+    state, digits = _fock_shard(state)
     if den_mat:
         rho = state.reshape(-1, cutoff**nmode, cutoff**nmode)
         prob = torch.diagonal(rho, dim1=1, dim2=2).reshape([-1] + [cutoff] * nmode).real
@@ -34,18 +49,18 @@ def photon_number_mean_var_fock(
         if state.ndim == nmode:
             state = state.unsqueeze(0)
         prob = abs(state) ** 2
-    num_op = torch.arange(cutoff, device=state.device)
-    num_exp_list = []
-    var_list = []
-    for i in wires:
+    levels = _fock_levels(torch.arange(cutoff, device=state.device), wires, digits)
+    first = []
+    second = []
+    for i, num in zip(wires, levels, strict=True):
         traced = [j + 1 for j in range(nmode) if j != i]
         p_i = prob.sum(traced) if traced else prob
-        num_exp = (num_op * p_i).sum(dim=-1)  # (batch,)
-        num2_exp = ((num_op**2) * p_i).sum(dim=-1)  # (batch,)
-        var = num2_exp - num_exp**2
-        num_exp_list.append(num_exp)
-        var_list.append(var)
-    return torch.stack(num_exp_list, dim=-1), torch.stack(var_list, dim=-1)
+        first.append((num * p_i).sum(dim=-1))
+        second.append((num.square() * p_i).sum(dim=-1))
+    mean, raw = torch.stack(first, -1), torch.stack(second, -1)
+    if digits:
+        mean, raw = _sum_shards(torch.stack([mean, raw])).unbind()
+    return mean, raw - mean.square()
 
 
 def photon_number_mean_var_cv(
@@ -70,7 +85,7 @@ def photon_number_mean_var_cv(
 
 
 def photon_number_moments_fock(
-    state: torch.Tensor,
+    state: 'torch.Tensor | dqp.DistributedFockState',
     nmode: int,
     cutoff: int,
     wires: list[int],
@@ -83,6 +98,7 @@ def photon_number_moments_fock(
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Compute photon-number moments from Fock probabilities, tracing out unselected modes."""
     resolved_centered = resolve_photon_centering(powers, normal_ordered, centered)
+    state, digits = _fock_shard(state)
     if den_mat:
         rho = state.reshape(-1, cutoff**nmode, cutoff**nmode)
         prob = torch.diagonal(rho, dim1=1, dim2=2).reshape([-1] + [cutoff] * nmode).real
@@ -97,27 +113,37 @@ def photon_number_moments_fock(
     perm = [0] + [kept.index(w) + 1 for w in wires]
     prob = prob.permute(perm)
     nwire = len(wires)
-    weight = prob.flatten(1).sum(-1)
-    check_moment_weight(weight, normalize)
     out_dtype = prob.dtype
+    acc_dtype = torch.float64 if prob.device.type != 'mps' else out_dtype
+    weight = prob.flatten(1).sum(-1)
+    if digits:
+        # Use the same reduction precision for the denominator and the zeroth moment.
+        weight = _sum_shards(weight if powers is None else weight.to(acc_dtype))
+    check_moment_weight(weight, normalize)
 
     def marginal(p: torch.Tensor, active: list[int]) -> torch.Tensor:
         traced = [axis + 1 for axis in range(nwire) if axis not in active]
         return p.sum(dim=traced) if traced else p
 
-    def first_moments(p: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
-        return torch.stack([(marginal(p, [i]) * levels).sum(-1) for i in range(nwire)], dim=-1)
+    def first_moments(p: torch.Tensor, levels: list[torch.Tensor]) -> torch.Tensor:
+        first = torch.stack([(marginal(p, [i]) * num).sum(-1) for i, num in enumerate(levels)], dim=-1)
+        return _sum_shards(first) if digits else first
+
+    def centers(first: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        # Every shard centers about the same global mean. Its derivative includes
+        # the dependence of every shard's centered powers on that mean.
+        mean = first / torch.where(w <= 0, torch.ones_like(w), w)[:, None]
+        return _share_with_shards(mean) if digits else mean
 
     if powers is None:
-        num = torch.arange(cutoff, dtype=out_dtype, device=prob.device)
+        levels = _fock_levels(torch.arange(cutoff, dtype=out_dtype, device=prob.device), wires, digits)
 
         def second_moments(p: torch.Tensor, w: torch.Tensor, first: torch.Tensor) -> torch.Tensor:
             if resolved_centered:
-                safe_w = torch.where(w <= 0, torch.ones_like(w), w)
-                means = first / safe_w[:, None]
-                factors = (num - means.unsqueeze(-1)).unbind(1)
+                means = centers(first, w)
+                factors = [num - means[:, i : i + 1] for i, num in enumerate(levels)]
             else:
-                factors = (num,) * nwire
+                factors = levels
             out = p.new_zeros(p.shape[0], nwire, nwire)
             for i, x in enumerate(factors):
                 diagonal = x * (x - 1) if normal_ordered else x.square()
@@ -127,14 +153,14 @@ def photon_number_moments_fock(
                     value = (marginal(p, [i, j]) * product).sum(dim=(-2, -1))
                     out[:, i, j] = value
                     out[:, j, i] = value
-            return out
+            return _sum_shards(out) if digits else out
 
-        first = first_moments(prob, num)
+        first = first_moments(prob, levels)
         second = second_moments(prob, weight, first)
         if resolved_centered and not normalize and bool((weight == 0).any()):
 
             def jvp_fock_cov(dw: torch.Tensor, dprob: torch.Tensor) -> torch.Tensor:
-                directional = second_moments(dprob, dw, first_moments(dprob, num))
+                directional = second_moments(dprob, dw, first_moments(dprob, levels))
                 return _zero_dir_finalize(directional, dw, dprob)
 
             second = _ZeroWeightCentered.apply(second, weight == 0, jvp_fock_cov, weight, prob)
@@ -143,8 +169,7 @@ def photon_number_moments_fock(
             first = first / weight[:, None]
         return second, first
 
-    acc_dtype = torch.float64 if prob.device.type != 'mps' else out_dtype
-    num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
+    levels_acc = _fock_levels(torch.arange(cutoff, dtype=acc_dtype, device=prob.device), wires, digits)
 
     def eval_fock_powers(w_in: torch.Tensor, p_in: torch.Tensor, target_rows: list[tuple[int, ...]]) -> torch.Tensor:
         p_acc = p_in.to(acc_dtype)
@@ -152,34 +177,35 @@ def photon_number_moments_fock(
         # Upstream scaling can make even a very large joint factor representable.
         if p_acc.requires_grad:
             p_acc = _ReverseGradMask.apply(p_acc, torch.finfo(out_dtype).max)
-        w_acc = w_in.to(acc_dtype)
-        safe_w = torch.where(w_acc <= 0, torch.ones_like(w_acc), w_acc)
-        means_acc = first_moments(p_acc, num_acc) / safe_w[:, None] if resolved_centered else None
+        means_acc = centers(first_moments(p_acc, levels_acc), w_in.to(acc_dtype)) if resolved_centered else None
         cols = []
         for row in target_rows:
             active = [i for i, k in enumerate(row) if k > 0]
             if not active:
-                cols.append(w_acc)
+                # The final reduction sums the weight exactly once across ranks.
+                cols.append((p_in.flatten(1).sum(-1) if digits else w_in).to(acc_dtype))
                 continue
             if resolved_centered and sum(row) == 1:
-                cols.append(torch.zeros_like(w_acc))
+                cols.append(torch.zeros_like(w_in, dtype=acc_dtype))
                 continue
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
             p_act = marginal(p_acc, active)
             for wire in reversed(active):
-                shape = [1] * (p_act.ndim - 1) + [cutoff]
+                num = levels_acc[wire]
+                shape = [1] * (p_act.ndim - 1) + [len(num)]
                 if resolved_centered:
                     assert means_acc is not None
                     shape[0] = p_act.shape[0]
-                    base = (num_acc[None, :] - means_acc[:, wire : wire + 1]).reshape(shape)
+                    base = (num[None, :] - means_acc[:, wire : wire + 1]).reshape(shape)
                 else:
-                    base = num_acc.reshape(shape)
+                    base = num.reshape(shape)
                 # |n - mean| <= cutoff - 1 for physical probabilities, as for raw and factorial moments.
                 terms = _fock_level_terms(p_act, base, row[wire], falling=normal_ordered, max_base=cutoff - 1)
                 p_act = terms.sum(dim=-1)
             cols.append(p_act)
-        return torch.stack(cols, dim=-1)
+        result = torch.stack(cols, dim=-1)
+        return _sum_shards(result) if digits else result
 
     zero_mask = weight == 0
     if resolved_centered and not normalize and bool(zero_mask.any()):

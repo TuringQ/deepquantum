@@ -622,13 +622,19 @@ def test_bargmann_tdm_loop_photon_number_moments_matches_global():
     torch.testing.assert_close(p_loop, p_g, atol=1e-12, rtol=1e-11)
 
 
-@pytest.mark.parametrize('method', ['photon_number_moments', 'photon_number_mean_var'])
-def test_distributed_moment_guard(method):
-    """Expose the distributed readout limitation at the public method boundary."""
-    cir = dq.DistributedQumodeCircuit(1, 'vac', cutoff=2)
+def test_distributed_moments_without_process_group():
+    """A single shard retains the Fock weight and the cutoff of the supplied state."""
+    state = dq.DistributedFockState([(0.5, [2, 1]), (0.5j, [0, 0])], cutoff=3)
+    cir = dq.DistributedQumodeCircuit(2, state)
     cir()
-    with pytest.raises(NotImplementedError, match='distributed'):
-        getattr(cir, method)()
+    cov, mean = cir.photon_number_moments([1, 0])
+    torch.testing.assert_close(mean, torch.tensor([[0.5, 1.0]]))
+    torch.testing.assert_close(cov, torch.tensor([[[0.25, 0.5], [0.5, 1.0]]]))
+    factorial = cir.photon_number_moments([1, 0], powers=[(0, 0), (1, 2)], normal_ordered=True, normalize=False)
+    torch.testing.assert_close(factorial, torch.tensor([[0.5, 0.5]]))
+    mean, var = cir.photon_number_mean_var([1, 0])
+    torch.testing.assert_close(mean, torch.tensor([[0.5, 0.25]]))
+    torch.testing.assert_close(var, torch.tensor([[0.75, 0.1875]]))
 
 
 def test_photon_number_moments_validation_and_unsupported():

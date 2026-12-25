@@ -3011,6 +3011,8 @@ class QumodeCircuit(Operation):
 
         Fock readout uses the first and second moments without dividing by the
         retained state weight, then computes variance as second minus first squared.
+        On distributed Fock circuits, all ranks must call this method with the
+        same wires. Each rank receives the global mean and variance.
         Bargmann readout divides by the state weight. The stored state is not modified.
 
         Args:
@@ -3020,8 +3022,6 @@ class QumodeCircuit(Operation):
         Returns:
             Two tensors with shape ``(batch, len(wires))`` for the mean and variance.
         """
-        if isinstance(self, DistributedQumodeCircuit):
-            raise NotImplementedError('photon_number_mean_var does not support distributed circuits')
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             return submode_circuit.spatial_photon_number_mean_var(wires)
 
@@ -3137,8 +3137,12 @@ class QumodeCircuit(Operation):
         Note:
             Counts resolve photon number regardless of the detector setting. Fock states require
             ``basis=False`` and use the circuit cutoff. Gaussian, Bosonic and Bargmann states need no
-            cutoff. Only Bargmann supports delay loops, on the current spatial outputs. Distributed
-            circuits, matrix product states and orthogonal submodes are unsupported.
+            cutoff. Only Bargmann supports delay loops, on the current spatial outputs.
+            Matrix product states and orthogonal submodes are unsupported.
+
+            On distributed Fock circuits, all ranks must request the same moments and
+            differentiate the same loss. Each rank receives the global result, with
+            normalization and centering based on the full state.
 
             With ``normalize=False``, raw and factorial moments add over exclusive branches. At zero
             weight, central moments of order two and above vanish. Forward mode gives the right
@@ -3161,8 +3165,6 @@ class QumodeCircuit(Operation):
             >>> cir.photon_number_moments(powers=[(3, 0), (2, 1)]).tolist()
             [[116.0, 20.0]]
         """
-        if isinstance(self, DistributedQumodeCircuit):
-            raise NotImplementedError('photon_number_moments does not support distributed circuits')
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
             raise NotImplementedError(
                 'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
@@ -3609,7 +3611,7 @@ class QumodeCircuit(Operation):
 
     def _get_output_state(
         self,
-    ) -> 'torch.Tensor | BargmannState | dqp.SubmodeResult | list[torch.Tensor] | tuple[torch.Tensor, ...]':
+    ) -> 'torch.Tensor | DistributedFockState | BargmannState | dqp.SubmodeResult | Sequence[torch.Tensor]':
         """Get the quantum state retained by the latest forward pass."""
         state = self.state if self._state_raw is None else self._state_raw
         if state is None:
@@ -4891,7 +4893,8 @@ class QumodeCircuit(Operation):
 class DistributedQumodeCircuit(QumodeCircuit):
     """Photonic quantum circuit for a distributed Fock state.
 
-    Distributed states do not support ``photon_number_mean_var`` or ``photon_number_moments``.
+    Call ``photon_number_mean_var`` and ``photon_number_moments`` collectively on all
+    ranks. These methods reduce the requested statistics without gathering the state.
 
     Args:
         nmode: The number of modes in the circuit.
@@ -4918,11 +4921,13 @@ class DistributedQumodeCircuit(QumodeCircuit):
 
     def set_init_state(self, init_state: Any = None) -> None:
         """Set the initial state of the circuit."""
+        self._invalidate_state()
         if isinstance(init_state, DistributedFockState):
+            assert self.nmode == init_state.nmode
             self.init_state = init_state
         else:
             self.init_state = DistributedFockState(init_state, self.nmode, self.cutoff)
-            self.cutoff = self.init_state.cutoff
+        self.cutoff = self.init_state.cutoff
 
     @torch.no_grad()
     def forward(
