@@ -1215,11 +1215,17 @@ def weighted_photon_wick(
     # per variable, leaving 16 exponent bits of headroom in float32. Cap the seed boost at
     # 120 bits. These are range heuristics, not a guarantee for arbitrary orders.
     # The algebraic rescaling cancels identically, so only the shift estimator is detached.
-    pair_bound = ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
     if joint and normal_ordered:
-        # Sparse covariances can make the maximum pair contribution a large overestimate.
-        # Leave up to 112 bits for pair growth without changing the scale of coherent states.
-        pair_bound = torch.maximum(pair_bound.clamp_max(1), pair_bound * 2.0 ** (-112.0 / degree))
+        # For a thermal mode, k pairs contribute k! nbar**k. Use the geometric mean
+        # (k!)**(1/k) per pair. A cross-mode pair can occur at most min(ki, kj)
+        # times in a row, even if (k, 1) and (1, k) are requested together.
+        counts = mat_a.real.new_tensor([[math.exp(math.lgamma(k + 1) / k) if k else 0 for k in row] for row in paired])
+        pairs = counts.new_zeros(mat_a.shape[-2:])
+        for row in counts:
+            pairs = torch.maximum(pairs, torch.minimum(row[:, None], row))
+        pair_bound = (mat_a.detach().abs() * pairs).amax(-1).sqrt()
+    else:
+        pair_bound = ((degree - 1) * mat_a.detach().abs().amax(-1)).sqrt()
     bound = vec_b.detach().abs() + pair_bound
     if with_reference:
         # All terms entering the same sum must have the same scale.
@@ -1232,24 +1238,25 @@ def weighted_photon_wick(
         # another even when either mode alone would exceed the float32 range.
         logs = torch.where(bound > 0, log_bound, 0.0)
         growth = (logs.unsqueeze(-2) * orders).sum(-1)
-        # Cap the restoration factor in both directions for direct factorial queries.
+        # Limit the final exponent *after* boosting the seed. Capping it earlier
+        # can leave the adjoint of the dim factor larger than float32 can hold.
+        limit = 112.0
+        if weight is not None:
+            available = -weight.detach().abs().clamp(2.0**-120, 1.0).log2()
+            if with_reference:
+                available = available.amin(1, keepdim=True)
+            room = (112.0 + growth.amin(-1)).clamp_min(0)
+            boost = torch.minimum(growth.amax(-1).clamp_min(0), torch.minimum(available, room))
+            limit = limit + boost.unsqueeze(-1)
         if normal_ordered:
             growth = growth.abs()
-        shift = logs * (112.0 / growth.amax(-1, keepdim=True).clamp_min(112.0))
+        shift = logs * (limit / growth.amax(-1, keepdim=True).clamp_min(112.0)).clamp_max(1)
     else:
         shift = (log_bound.abs() - 112.0 / degree).ceil().clamp(0, 120.0 / degree) * log_bound.sign()
         shift = torch.maximum(shift, -shift.amax(-1, keepdim=True).clamp_min(0))
     row_shift = (shift.unsqueeze(-2) * orders).sum(-1)
     if weight is not None:
-        if joint:
-            # Protect the bright product's adjoints without overflowing the seed or
-            # underflowing the dimmest product's correction.
-            available = -weight.detach().abs().clamp(2.0**-120, 1.0).log2()
-            if with_reference:
-                available = available.amin(1, keepdim=True)
-            room = (112.0 + row_shift.amin(-1)).clamp_min(0)
-            boost = torch.minimum(row_shift.amax(-1).clamp_min(0), torch.minimum(available, room))
-        else:
+        if not joint:
             # Keep the original seed when separate orders include a dim mode.
             boost = torch.where(row_shift.amin(-1) < 0, 0.0, row_shift.amax(-1))
         weight = weight * torch.exp2(boost)

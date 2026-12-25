@@ -1232,8 +1232,8 @@ def test_factorial_moment_wire_permutation_and_gradient(device, backend, normali
 
 @pytest.mark.parametrize('device', _cpu_mps)
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
-@pytest.mark.parametrize('r', [0.22, 0.24])
-def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
+@pytest.mark.parametrize(('r', 'k'), [(0.22, 28), (0.24, 28), (0.1, 40)])
+def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r, k):
     """Check the value and squeezing derivative against the common geometric photon count."""
     squeeze = torch.tensor(r, device=device, requires_grad=True)
     cir = dq.QumodeCircuit(2, 'vac', backend=backend).to(device)
@@ -1241,7 +1241,6 @@ def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
     cir()
 
     # The counts coincide and their common geometric distribution has kth factorial moment k! nbar**k.
-    k = 28
     nbar = math.sinh(r) ** 2
     expected = math.factorial(k) * nbar**k * (k + (k + 1) * nbar)
     slope = expected * math.sinh(2 * r) * (k / nbar + (k + 1) / (k + (k + 1) * nbar))
@@ -1250,6 +1249,8 @@ def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
         assert value.item() == pytest.approx(expected, rel=2e-4, abs=0)
         grad = torch.autograd.grad(value.sum(), squeeze, retain_graph=True)[0]
         assert grad.item() == pytest.approx(slope, rel=2e-4, abs=0)
+    together = cir.photon_number_moments(powers=[(k, 1), (1, k)], normal_ordered=True)
+    torch.testing.assert_close(together, torch.full_like(together, expected), rtol=2e-4, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
@@ -1303,6 +1304,34 @@ def test_factorial_amplitude_gradient_on_separate_wires(device):
         assert bright.item() == pytest.approx(1e34, rel=1e-5)
         grad = torch.autograd.grad(bright, alpha, retain_graph=True)[0]
         assert grad.item() == pytest.approx(4e34, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize(
+    ('k', 'samples'),
+    [(12, [(1024, 1 / 32, 1e-6), (16384, 1 / 32, 1e-20), (1, 1 / 64, 1e-30)]), (16, [(32768, 1 / 8192, 1e-30)])],
+)
+def test_joint_thermal_factorial_marginal_scales(device, k, samples):
+    """An individual thermal factor can overflow or underflow before the joint product is formed."""
+    data = torch.tensor(samples, device=device)
+    n = data[:, :2].contiguous().requires_grad_()
+    alpha = torch.zeros_like(n, requires_grad=True)
+    cov = (1 + 2 * n.repeat(1, 2)).diag_embed()[:, None]
+    mean = torch.cat([2 * alpha, torch.zeros_like(alpha)], -1).cfloat()[:, None, :, None]
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, data[:, 2:]])
+
+    # Independent geometric counts have joint factorial moment w k! m! n0**k n1**m.
+    m = 8
+    ref = torch.tensor(samples, dtype=torch.double)
+    expected = ref[:, 2] * math.factorial(k) * math.factorial(m) * ref[:, 0] ** k * ref[:, 1] ** m
+    slope = expected[:, None] * torch.tensor([k, m]) / ref[:, :2]
+    for wires, row in [([0, 1], (k, m)), ([1, 0], (m, k))]:
+        y = cir.photon_number_moments(wires, powers=[row], normal_ordered=True, normalize=False)
+        da, dn = torch.autograd.grad(y.sum(), (alpha, n), retain_graph=True)
+        torch.testing.assert_close(y[:, 0].cpu().double(), expected, rtol=2e-4, atol=0)
+        torch.testing.assert_close(dn.cpu().double(), slope, rtol=2e-4, atol=0)
+        torch.testing.assert_close(da, torch.zeros_like(da), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
