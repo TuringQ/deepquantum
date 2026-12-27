@@ -1,0 +1,99 @@
+"""Combine independent Bosonic sources without losing correlations within a source."""
+
+import math
+import sys
+
+import torch
+
+from ...qmath import align_shape
+from ...state import BosonicState, combine_bosonic_states
+
+_PRODUCT_RTOL = 1e-5
+
+
+def _validate_budget(max_bytes: int | None) -> None:
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError('max_bytes must be a positive integer or None')
+
+
+def _check_size(nmode: int, nterms: int, dtype: torch.dtype, max_bytes: int | None, *, stage: str = 'joint') -> None:
+    """Bound one expanded ``[real cov, complex mean, complex weight]`` triple."""
+    _validate_budget(max_bytes)
+    dim = 2 * nmode
+    size = nterms * (dim**2 + 2 * dim + 2) * (torch.finfo(dtype).bits // 8)
+    limit = sys.maxsize if max_bytes is None else min(max_bytes, sys.maxsize)
+    if size > limit:
+        raise MemoryError(f'{stage} requires {size} bytes for expanded Bosonic tensors, limit is {limit} bytes')
+
+
+def _state_dtype(state: BosonicState) -> torch.dtype:
+    if not isinstance(state, BosonicState):
+        raise TypeError('Expected a BosonicState')
+    cov, mean, weight = state.cov, state.mean, state.weight
+    if cov.ndim != 4 or mean.ndim != 4 or weight.ndim != 2 or not weight.shape[1]:
+        raise ValueError('Expected nonempty Bosonic cov, mean and weight tensors')
+    if any(x.shape[0] != 1 for x in (cov, mean, weight)):
+        raise ValueError('Expected a single Bosonic state (batch size one)')
+    dim = 2 * state.nmode
+    if not dim or cov.shape[-2:] != (dim, dim) or mean.shape[-2:] != (dim, 1):
+        raise ValueError('Invalid xxpp shape for Bosonic covariance or mean')
+    if any(x.shape[1] not in (1, weight.shape[1]) for x in (cov, mean)):
+        raise ValueError('Bosonic component counts must match the weights or be shared')
+    if cov.device != mean.device or cov.device != weight.device:
+        raise ValueError('All Bosonic tensors must be on the same device')
+    if not cov.is_floating_point() or any(not (x.is_floating_point() or x.is_complex()) for x in (mean, weight)):
+        raise ValueError('Expected a real floating covariance and floating or complex mean and weight')
+    dtype = torch.promote_types(cov.dtype, torch.promote_types(mean.dtype, weight.dtype))
+    return torch.promote_types(dtype, torch.complex64)
+
+
+def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> list[torch.Tensor]:
+    mean = state.mean.to(dtype)
+    cov = state.cov.to(mean.real.dtype)
+    weight = state.weight.to(dtype)
+    if not all(torch.isfinite(x).all() for x in (cov, mean, weight)):
+        raise ValueError('Bosonic inputs must be finite')
+    total = weight.detach().sum()
+    tol = 64 * torch.finfo(state.weight.dtype).eps * total.real
+    if not torch.isfinite(total) or total.real <= 0 or total.imag.abs() > tol:
+        raise ValueError('Expected finite positive real total Bosonic weight')
+    return [cov, mean, weight]
+
+
+def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
+    """Take the ordered tensor product of independent, single-batch Bosonic states.
+
+    Args:
+        *states: One or more sources in input wire order, sharing units and device.
+        max_bytes: Optional bound on the expanded result tensors.
+
+    Returns:
+        A combined ``BosonicState`` in ``xxpp`` order with the first input's cutoff.
+    """
+    if not states:
+        raise ValueError('Expected at least one Bosonic state')
+    dtype = torch.complex64
+    for state in states:
+        dtype = torch.promote_types(dtype, _state_dtype(state))
+        if state.cov.device != states[0].cov.device:
+            raise ValueError('All sources must be on the same device')
+    _check_size(sum(s.nmode for s in states), math.prod(s.weight.shape[1] for s in states), dtype, max_bytes)
+    shared = all(s.cov.shape[1] == 1 for s in states)
+    factors = []
+    expected = states[0].weight.new_ones((), dtype=dtype)
+    for state in states:
+        terms = _prepare_terms(state, dtype)
+        cov, mean, weight = align_shape(*terms)
+        factor = BosonicState([terms[0] if shared else cov, mean, weight], cutoff=state.cutoff)
+        total = weight.detach().sum()
+        expected = expected * total.real
+        unit_norm = bool((total - 1).abs() <= 16 * torch.finfo(state.weight.dtype).eps)
+        factor._normalized_source = getattr(state, '_normalized_source', False) and unit_norm
+        factors.append(factor)
+    out = combine_bosonic_states(factors)
+    if len(states) == 1:
+        out.weight = out.weight.clone()
+    actual = out.weight.detach().sum()
+    if not (torch.isfinite(actual) & (actual.real > 0) & torch.isclose(actual, expected, rtol=_PRODUCT_RTOL, atol=0)):
+        raise ValueError('Unreliable total Bosonic weight after tensor product. Check precision and cancellation')
+    return out
