@@ -74,11 +74,12 @@ def test_identity_contraction():
 
 
 def coherent_superposition(alphas, amplitudes):
-    alphas, amplitudes = (torch.tensor(x, dtype=cdtype) for x in (alphas, amplitudes))
-    nterm = len(alphas)
-    coeff_c = amplitudes * torch.exp(-(alphas.abs() ** 2) / 2)
-    mat_a = torch.zeros(1, nterm, 1, 1, dtype=cdtype)
-    return BargmannState(BargmannPolyExp(mat_a, alphas.reshape(1, nterm, 1), coeff_c.reshape(1, nterm)))
+    """Superpose coherent states with one displacement, or a row of displacements, per term."""
+    alphas = torch.tensor(alphas, dtype=cdtype).reshape(len(alphas), -1)
+    nterm, nmode = alphas.shape
+    coeff_c = torch.as_tensor(amplitudes).to(cdtype) * torch.exp(-(alphas.abs() ** 2).sum(-1) / 2)
+    mat_a = torch.zeros(1, nterm, nmode, nmode, dtype=cdtype)
+    return BargmannState(BargmannPolyExp(mat_a, alphas[None], coeff_c[None]))
 
 
 def test_ket_norm_cancels_large_exponents():
@@ -104,6 +105,45 @@ def test_underflow_drops_only_negligible_terms():
     for state in (equal.to_dm(), equal.tensor_product(equal)):
         with pytest.raises(ValueError, match='finite'):
             state.norm()
+
+
+def test_partial_trace_clears_terms_by_their_weight():
+    # Tracing mode 1 cancels the exponent of the first branch and leaves that of the weak second one.
+    state = coherent_superposition([[0, 27], [27, 0], [3, 2]], [1, 1e-4, 0.5])
+    reduced = state.partial_trace(1)
+    torch.testing.assert_close(reduced.norm(), state.norm(), atol=2e-8, rtol=0)
+    # The weak branch carries 729 photons with weight 1e-8.
+    mean = state.photon_number_mean_var(0)[0]
+    torch.testing.assert_close(reduced.photon_number_mean_var()[0], mean, atol=2e-5, rtol=0)
+    # Tracing mode 0 leaves the large displacement in the dominant branch, which cannot be stored.
+    with pytest.raises(ValueError, match='finite'):
+        state.partial_trace(0).norm()
+
+
+def test_sequential_partial_traces():
+    single = coherent_superposition([0, 25], [1, 1e-4])
+    norm = single.norm()
+    state = single.tensor_product(single).tensor_product(single)
+    joint = state.partial_trace([0, 2])
+    for reduced in (joint, state.partial_trace(2).partial_trace(0), state.to_dm().partial_trace([0, 2])):
+        torch.testing.assert_close(reduced.norm(), norm**3, atol=1e-7, rtol=0)
+        torch.testing.assert_close(reduced.to_fock(4), joint.to_fock(4), atol=1e-7, rtol=0)
+
+
+def test_density_kernel_keeps_derivatives_at_zero_amplitude():
+    def slope(first, second):
+        amplitude = torch.tensor(0.0, dtype=dtype, requires_grad=True)
+        amplitudes = torch.stack([amplitude, torch.ones_like(amplitude)])
+        state = coherent_superposition([[first, 0], [second, 0]], amplitudes)
+        traces = state.to_dm().norm() + state.partial_trace(0).norm() + state.partial_trace(1).norm()
+        return torch.autograd.grad(traces.sum(), amplitude)[0]
+
+    # d<psi|psi>/da is twice the overlap with the other branch, although the first term has no weight.
+    expected = torch.tensor(6 * math.exp(-0.005), dtype=dtype)
+    torch.testing.assert_close(slope(26.3, 26.2), expected)
+    # A zero term that can no longer be stored must not be mistaken for a negligible one.
+    with pytest.raises(ValueError, match='finite'):
+        slope(26.7, 26.6)
 
 
 def test_thermal_trace():

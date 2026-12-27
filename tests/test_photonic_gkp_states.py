@@ -300,6 +300,43 @@ def test_lossy_bell_pair_at_high_squeezing(squeezing_db):
 
 
 @ket_units
+@pytest.mark.parametrize('squeezing_db', [13, 14, 15, 16])
+def test_partial_trace_of_bell_pair(squeezing_db):
+    epsilon = torch.tensor(damping(squeezing_db), dtype=torch.double, requires_grad=True)
+    qunaught = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+    bell = bell_pair(qunaught)
+    input_var = qunaught.photon_number_mean_var()[1].detach()
+    mean, var = (x.detach() for x in bell.photon_number_mean_var())
+    # Relative weight of terms that a density kernel cannot store in double precision, with a range of e^20
+    # reserved for later factors. Their large photon numbers amplify the effect on the moments.
+    lost = math.exp((math.log(torch.finfo(torch.double).tiny) + 20) * 10 ** (-squeezing_db / 10))
+    density = bell.to_dm()
+    for wire in range(2):
+        reduced = bell.partial_trace(wire)
+        reference = density.partial_trace(wire)
+        torch.testing.assert_close(reduced.norm(), torch.ones(1, dtype=torch.double), atol=1e-12 + lost, rtol=0)
+        torch.testing.assert_close(reduced.norm(), reference.norm(), atol=1e-12 + lost, rtol=0)
+        reduced_mean, reduced_var = reduced.photon_number_mean_var()
+        torch.testing.assert_close(reduced_mean[:, 0], mean[:, 1 - wire], rtol=1e-11 + 20 * lost, atol=0)
+        torch.testing.assert_close(reduced_var[:, 0], var[:, 1 - wire], rtol=1e-11 + 200 * lost, atol=0)
+        torch.testing.assert_close(reduced.to_fock(6), reference.to_fock(6), atol=1e-12 + lost, rtol=0)
+        (slope,) = torch.autograd.grad(reduced_mean.sum(), epsilon, retain_graph=True)
+        torch.testing.assert_close(slope, -2 * input_var[0, 0], rtol=1e-9 + 200 * lost, atol=0)
+
+
+@ket_units
+def test_heralded_bell_mode_at_high_squeezing():
+    qunaught = dqp.QunaughtState(epsilon=damping(14), backend='bargmann')
+    cir = dq.QumodeCircuit(2, bell_pair(qunaught), backend='bargmann')
+    bell = cir()
+    state, probability = cir.post_select([0], [2])
+    # The event probability is a diagonal element of the reduced density operator.
+    torch.testing.assert_close(probability, bell.partial_trace(1).to_fock(3)[:, 2, 2].real)
+    for conditional in (state, state.to_dm(), state.partial_trace([0])):
+        torch.testing.assert_close(conditional.norm(), torch.ones(1, dtype=torch.double), atol=1e-11, rtol=0)
+
+
+@ket_units
 @pytest.mark.parametrize('amp_cutoff', [0.1, 0.01, None])
 @pytest.mark.parametrize('name', ['0', '1', '+', 'T'])
 def test_forward_is_independent_of_autograd(name, amp_cutoff):

@@ -536,12 +536,12 @@ class BargmannState(nn.Module):
     def to_dm(self) -> 'BargmannState':
         r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket.
 
-        Products of ket coefficients that underflow are dropped if their relative weight is below 1e-7.
+        Products of ket coefficients that underflow are dropped if their relative weight in the trace
+        is below 1e-7.
         """
         if self.den_mat:
             return self
-        polyexp = self.polyexp
-        return self._new(polyexp._joint_terms(polyexp.conj()), den_mat=True)
+        return self._new(self.polyexp._density_kernel(), den_mat=True)
 
     def _density_terms(self) -> tuple[BargmannPolyExp, torch.Tensor | None]:
         """Get the density kernel and the logarithmic scales of its terms, if they are stored separately."""
@@ -562,7 +562,7 @@ class BargmannState(nn.Module):
             first, second = first.to_dm(), second.to_dm()
             polyexp = first.polyexp.tensor_product(second.polyexp)
         else:
-            polyexp = first.polyexp._joint_terms(second.polyexp)
+            polyexp = first.polyexp._joint_ket(second.polyexp)
         if first.den_mat:
             n, m = first.nmode, second.nmode
             ket = list(range(n)) + list(range(2 * n, 2 * n + m))
@@ -604,9 +604,9 @@ class BargmannState(nn.Module):
         wires = [wires] if isinstance(wires, int) else list(wires)
         if len(set(wires)) != len(wires) or any(w < 0 or w >= self.nmode for w in wires):
             raise ValueError('wires must contain distinct valid mode indices')
-        polyexp, log_scale = self._density_terms()
-        polyexp = polyexp._contract([(wire, wire + self.nmode) for wire in wires], log_scale)
-        return self._new(polyexp, den_mat=True)
+        if self.den_mat:
+            return self._new(self.polyexp.contract([(wire, wire + self.nmode) for wire in wires]))
+        return self._new(self.polyexp._density_kernel(wires), den_mat=True)
 
     def _marginal(self, keep: list[int]) -> 'BargmannState':
         """Retain the specified modes in order, tracing the rest without renormalizing."""

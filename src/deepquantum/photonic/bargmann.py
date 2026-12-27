@@ -17,7 +17,7 @@ from torch.nn import functional
 
 import deepquantum.photonic as dqp
 
-from ..utils import _default_complex_dtype
+from ..utils import _default_complex_dtype, _validation_values
 from .moments import (
     _zero_weight_centered_second,
     check_moment_weight,
@@ -340,28 +340,106 @@ class BargmannPolyExp:
         """
         ket, ket_scale = self._unit_terms()
         bra, bra_scale = (ket, ket_scale) if other is None else other._unit_terms()
-        return ket.tensor_product(bra.conj()), (ket_scale.unsqueeze(-1) + bra_scale.unsqueeze(-2)).flatten(-2)
+        return ket.tensor_product(bra.conj()), _pair_sums(ket_scale, bra_scale)
 
-    def _joint_terms(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
-        """Tensor product of kets or conjugate kets that removes negligible terms lost to underflow.
-
-        A lost term is cleared if its weight relative to the largest term is below 1e-7.
-        Its linear part would otherwise overflow in later integrals. A lost term with a larger
-        weight is kept, and those integrals then report a nonfinite value.
-        """
+    def _joint_ket(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
+        """Tensor product of two kets without the negligible terms whose coefficients underflow."""
         product = self.tensor_product(other)
         if product.nlin == 1:
             return product
         (left, left_scale), (right, right_scale) = self._unit_terms(), other._unit_terms()
-        left_size, right_size = (
-            f.coeff_c.detach().abs().reshape(f.batch_size, f.nlin, -1).amax(-1) for f in (left, right)
-        )
-        size = (left_size.unsqueeze(-1) * right_size.unsqueeze(-2)).flatten(-2)
-        scale = (left_scale.unsqueeze(-1) + right_scale.unsqueeze(-2)).flatten(-2)
-        lost = (scale < math.log(torch.finfo(scale.dtype).tiny)) & (size <= 1e-7 * size.amax(-1, keepdim=True))
-        vec_b = product.vec_b.masked_fill(lost.unsqueeze(-1), 0)
-        coeff_c = product.coeff_c.masked_fill(lost.reshape(*lost.shape, *([1] * len(product.aux_sizes))), 0)
-        return BargmannPolyExp._from_tensors(product.mat_a, vec_b, coeff_c, product.aux_sizes)
+        lost = _pair_sums(left_scale, right_scale) < _min_exponent(left_scale.dtype)
+        if not _any(lost):
+            return product
+        weight = left._term_norms(left_scale).unsqueeze(-1) * right._term_norms(right_scale).unsqueeze(-2)
+        weight = weight.flatten(-2)
+        return product._drop_negligible(lost, weight, weight.amax(-1, keepdim=True))[0]
+
+    def _density_kernel(self, traced: tuple[int, ...] | list[int] = ()) -> 'BargmannPolyExp':
+        r"""Form :math:`|\psi\rangle\langle\psi|` for a ket and trace out the selected modes.
+
+        Traced modes cancel only part of the exponent of a term. The rest belongs to the remaining
+        modes, and a coefficient that underflows cannot compensate it in a later integral.
+        """
+        if self.nlin == 1 and not traced:
+            return self.tensor_product(self.conj())
+        n = self.nfree
+        ket, scale = self._unit_terms()
+        # The exponents of the remaining modes are bounded by those of the complete ket and bra.
+        safe = self.nlin == 1 or len(traced) == n or not _any(2 * scale < _min_exponent(scale.dtype))
+        if safe and not traced:
+            return self.tensor_product(self.conj())
+        product = ket.tensor_product(ket.conj())
+        kernel, exponent, prefactor = product._integrate([(w, w + n) for w in traced])
+        exponent = exponent + _pair_sums(scale, scale)
+        lost = exponent.real.detach() < _min_exponent(scale.dtype)
+        if not safe and _any(lost):
+            bound = ket._detached(fill=True)
+            coeff_c = bound.tensor_product(bound.conj()).coeff_c
+            terms = BargmannPolyExp._from_tensors(kernel.mat_a, kernel.vec_b, coeff_c, kernel.aux_sizes)
+            weight = terms._trace_terms(exponent, lost) * prefactor.detach().abs()
+            # Overlaps between different terms do not exceed the largest norm.
+            largest = ket._term_norms(scale).amax(-1, keepdim=True) ** 2
+            kernel, lost = kernel._drop_negligible(lost, weight, largest)
+            exponent = exponent.masked_fill(lost, 0)
+        return kernel._scale_terms(torch.exp(exponent) * prefactor)
+
+    def _detached(self, fill: bool = False) -> 'BargmannPolyExp':
+        """Detach a ket. With ``fill=True``, give terms with zero coefficients the size of the largest one.
+
+        A zero amplitude has no weight, but its derivative can. The largest coefficient bounds both.
+        """
+        coeff_c = self.coeff_c.detach()
+        if fill:
+            size = coeff_c.abs().reshape(self.batch_size, self.nlin, -1).amax(-1)
+            shape = (*size.shape, *([1] * len(self.aux_sizes)))
+            largest = size.amax(-1, keepdim=True).expand_as(size).reshape(shape)
+            coeff_c = torch.where((size == 0).reshape(shape), largest + 0j, coeff_c)
+        return BargmannPolyExp._from_tensors(self.mat_a.detach(), self.vec_b.detach(), coeff_c, self.aux_sizes)
+
+    def _trace_terms(self, exponent: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+        """Magnitudes of the selected terms in the trace of a density kernel, with zeros for the others."""
+        source = self._detached()
+        tensors = [x.reshape(-1, 1, *x.shape[2:]) for x in (source.mat_a, source.vec_b, source.coeff_c)]
+        exponent, mask = exponent.detach().reshape(-1, 1), selected.reshape(-1)
+        with _validation_values(selected) as (_, mapped):
+            pass
+        # Boolean indexing changes the shape and is not available under vmap.
+        if not mapped:
+            tensors, exponent = [x[mask] for x in tensors], exponent[mask]
+        half = self.nfree // 2
+        terms = BargmannPolyExp._from_tensors(*tensors, self.aux_sizes)
+        value = terms._contract([(i, i + half) for i in range(half)], exponent).evaluate().abs()
+        if not mapped:
+            value = value.new_zeros(mask.shape).masked_scatter(mask, value)
+        return value.reshape(selected.shape)
+
+    def _term_norms(self, scale: torch.Tensor) -> torch.Tensor:
+        """Norms of the unit terms and scales from :meth:`_unit_terms`, using the bound for zero coefficients."""
+        source = self._detached(fill=True)
+        tensors = (x.reshape(-1, 1, *x.shape[2:]) for x in (source.mat_a, source.vec_b, source.coeff_c))
+        terms = BargmannPolyExp._from_tensors(*tensors, self.aux_sizes)
+        pairs = [(i, i + self.nfree) for i in range(self.nfree)]
+        value = terms.tensor_product(terms.conj())._contract(pairs, 2 * scale.reshape(-1, 1)).evaluate()
+        return value.abs().sqrt().reshape(scale.shape)
+
+    def _drop_negligible(
+        self, lost: torch.Tensor, weight: torch.Tensor, largest: torch.Tensor
+    ) -> tuple['BargmannPolyExp', torch.Tensor]:
+        """Clear lost terms with weights below 1e-7 of the largest one and return their mask.
+
+        The linear part of a cleared term would otherwise overflow in later integrals. A lost term with a
+        larger weight is kept, and those integrals then report a nonfinite value.
+        """
+        lost = lost & (weight <= 1e-7 * largest)
+        vec_b = self.vec_b.masked_fill(lost.unsqueeze(-1), 0)
+        coeff_c = self.coeff_c.masked_fill(lost.reshape(*lost.shape, *([1] * len(self.aux_sizes))), 0)
+        return BargmannPolyExp._from_tensors(self.mat_a, vec_b, coeff_c, self.aux_sizes), lost
+
+    def _scale_terms(self, factor: torch.Tensor) -> 'BargmannPolyExp':
+        """Multiply the terms by factors of shape ``(B, L)``."""
+        coeff_c = self.coeff_c * factor.reshape(*factor.shape, *([1] * len(self.aux_sizes)))
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes)
 
     def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
@@ -372,20 +450,24 @@ class BargmannPolyExp:
 
     def _contract(self, pairs: list[tuple[int, int]], log_scale: torch.Tensor | None = None) -> 'BargmannPolyExp':
         """Integrate pairs of free variables, adding ``log_scale`` of shape ``(B, L)`` to the exponents."""
+        kernel, exponent, prefactor = self._integrate(pairs)
+        if log_scale is not None:
+            exponent = exponent + log_scale
+        return kernel._scale_terms(torch.exp(exponent) * prefactor)
+
+    def _integrate(self, pairs: list[tuple[int, int]]) -> tuple['BargmannPolyExp', torch.Tensor, torch.Tensor]:
+        """Integrate pairs of free variables, returning the exponents and determinant factors separately."""
         if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
             raise ValueError('Only free variables can be integrated')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
         mat_a, vec_b, exponent, prefactor, _ = _contract_exponent(mat_a, vec_b, pairs)
-        if log_scale is not None:
-            exponent = exponent + log_scale.reshape(-1)
-        factor = torch.exp(exponent) * prefactor
         nkeep = mat_a.shape[-1]
-        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * len(self.aux_sizes)))
-        return BargmannPolyExp._from_tensors(
-            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
+        kernel = BargmannPolyExp._from_tensors(
+            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), self.coeff_c, self.aux_sizes
         )
+        return kernel, exponent.reshape(batch, nlin), prefactor.reshape(batch, nlin)
 
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
@@ -465,6 +547,22 @@ class BargmannPolyExp:
             f'BargmannPolyExp(batch={self.batch_size}, nlin={self.nlin}, nfree={self.nfree}, '
             f'aux_shape={self.aux_shape}, dtype={self.dtype})'
         )
+
+
+def _any(mask: torch.Tensor) -> bool:
+    """Check a mask for true entries, including all mapped samples under vmap."""
+    with _validation_values(mask) as (values, _):
+        return bool(values.any())
+
+
+def _pair_sums(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Add per-term values of two factors in the term order of their tensor product."""
+    return (left.unsqueeze(-1) + right.unsqueeze(-2)).flatten(-2)
+
+
+def _min_exponent(dtype: torch.dtype) -> float:
+    """Smallest exponent of a stored coefficient, leaving a range of e^20 for determinants and moments."""
+    return math.log(torch.finfo(dtype).tiny) + 20
 
 
 # State and gate conversions
