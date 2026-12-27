@@ -73,6 +73,39 @@ def test_identity_contraction():
     torch.testing.assert_close(out.coeff_c[0, 0], torch.tensor(1, dtype=cdtype))
 
 
+def coherent_superposition(alphas, amplitudes):
+    alphas, amplitudes = (torch.tensor(x, dtype=cdtype) for x in (alphas, amplitudes))
+    nterm = len(alphas)
+    coeff_c = amplitudes * torch.exp(-(alphas.abs() ** 2) / 2)
+    mat_a = torch.zeros(1, nterm, 1, 1, dtype=cdtype)
+    return BargmannState(BargmannPolyExp(mat_a, alphas.reshape(1, nterm, 1), coeff_c.reshape(1, nterm)))
+
+
+def test_ket_norm_cancels_large_exponents():
+    # Each factor exp(-|alpha|**2) underflows in the plain ket-bra product.
+    state = coherent_superposition([0, 30], [1, 2j])
+    torch.testing.assert_close(state.norm(), torch.tensor([5.0], dtype=dtype))
+    mean, var = state.photon_number_mean_var()
+    torch.testing.assert_close(mean, torch.tensor([[720.0]], dtype=dtype))
+    torch.testing.assert_close(var, torch.tensor([[0.8 * (900**2 + 900) - 720**2]], dtype=dtype))
+    # Two modes reach the same total exponent with coefficients that are still representable.
+    state = coherent_superposition([0, 25], [1, 1])
+    pair = state.tensor_product(state)
+    torch.testing.assert_close(pair.norm(), torch.tensor([4.0], dtype=dtype))
+    torch.testing.assert_close(pair.partial_trace(0).norm(), torch.tensor([4.0], dtype=dtype))
+
+
+def test_underflow_drops_only_negligible_terms():
+    weak = coherent_superposition([0, 30], [1, 1e-4])
+    density = weak.to_dm()
+    torch.testing.assert_close(density.norm(), torch.ones(1, dtype=dtype), atol=2e-8, rtol=0)
+    # Losing a branch with a significant weight must not return a finite wrong value.
+    equal = coherent_superposition([0, 30], [1, 1])
+    for state in (equal.to_dm(), equal.tensor_product(equal)):
+        with pytest.raises(ValueError, match='finite'):
+            state.norm()
+
+
 def test_thermal_trace():
     q = 0.3
     rho = polyexp([[0, q], [q, 0]], [0, 0], 1 - q)

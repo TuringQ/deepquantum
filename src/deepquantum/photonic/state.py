@@ -534,11 +534,18 @@ class BargmannState(nn.Module):
         return self._new(polyexp)
 
     def to_dm(self) -> 'BargmannState':
-        r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket."""
+        r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket.
+
+        Products of ket coefficients that underflow are dropped if their relative weight is below 1e-7.
+        """
         if self.den_mat:
             return self
         polyexp = self.polyexp
-        return self._new(polyexp.tensor_product(polyexp.conj()), den_mat=True)
+        return self._new(polyexp._joint_terms(polyexp.conj()), den_mat=True)
+
+    def _density_terms(self) -> tuple[BargmannPolyExp, torch.Tensor | None]:
+        """Get the density kernel and the logarithmic scales of its terms, if they are stored separately."""
+        return (self.polyexp, None) if self.den_mat else self.polyexp._projector()
 
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
@@ -553,7 +560,9 @@ class BargmannState(nn.Module):
         first, second = self, other
         if first.den_mat or second.den_mat:
             first, second = first.to_dm(), second.to_dm()
-        polyexp = first.polyexp.tensor_product(second.polyexp)
+            polyexp = first.polyexp.tensor_product(second.polyexp)
+        else:
+            polyexp = first.polyexp._joint_terms(second.polyexp)
         if first.den_mat:
             n, m = first.nmode, second.nmode
             ket = list(range(n)) + list(range(2 * n, 2 * n + m))
@@ -595,9 +604,9 @@ class BargmannState(nn.Module):
         wires = [wires] if isinstance(wires, int) else list(wires)
         if len(set(wires)) != len(wires) or any(w < 0 or w >= self.nmode for w in wires):
             raise ValueError('wires must contain distinct valid mode indices')
-        density = self.to_dm()
-        polyexp = density.polyexp.contract([(wire, wire + self.nmode) for wire in wires])
-        return density._new(polyexp)
+        polyexp, log_scale = self._density_terms()
+        polyexp = polyexp._contract([(wire, wire + self.nmode) for wire in wires], log_scale)
+        return self._new(polyexp, den_mat=True)
 
     def _marginal(self, keep: list[int]) -> 'BargmannState':
         """Retain the specified modes in order, tracing the rest without renormalizing."""
@@ -651,9 +660,7 @@ class BargmannState(nn.Module):
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
         pairs = [(j, j + self.nmode) for j in range(self.nmode)]
-        if self.den_mat:
-            value = polyexp.contract(pairs).evaluate()
-        else:
+        if not self.den_mat:
             # A heralded ket needs derivatives on both sides. Split before allocating their outer product.
             kernels = polyexp.batch_size * polyexp.nlin**2
             capacity = (
@@ -662,9 +669,16 @@ class BargmannState(nn.Module):
                 else kernels
             )
             if kernels > capacity:
-                value = polyexp._sum_chunks(capacity, lambda part: part.contract(pairs).evaluate(), projector=True)
-            else:
-                value = polyexp.tensor_product(polyexp.conj()).contract(pairs).evaluate()
+                value = polyexp._sum_chunks(
+                    capacity, lambda part, scale: part._contract(pairs, scale).evaluate(), projector=True
+                )
+                return self._check_trace(value, input_dtype)
+        polyexp, log_scale = self._density_terms()
+        return self._check_trace(polyexp._contract(pairs, log_scale).evaluate(), input_dtype)
+
+    @staticmethod
+    def _check_trace(value: torch.Tensor, input_dtype: torch.dtype) -> torch.Tensor:
+        """Return the real part of a finite trace after checking its imaginary roundoff."""
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
@@ -683,11 +697,12 @@ class BargmannState(nn.Module):
     ) -> tuple[BargmannPolyExp, torch.Tensor]:
         """Validate selected modes and construct the moment generating function and state weight."""
         wires = moment_wires(wires, self.nmode)
-        density = self.to_dm()
-        weight = density.norm()
+        polyexp, log_scale = self._density_terms()
+        trace = polyexp._contract([(j, j + self.nmode) for j in range(self.nmode)], log_scale).evaluate()
+        weight = self._check_trace(trace, self.mat_a.real.dtype)
         if require_positive and bool((weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
-        return _moment_generating(density.polyexp, wires), weight
+        return _moment_generating(polyexp, wires, log_scale), weight
 
     @_loss_readout
     def quadrature_mean(
@@ -1173,37 +1188,32 @@ def _grid_ket(
 
     Args:
         spacing: Distance between neighboring peaks for :math:`\hbar=1`.
-        amplitudes: Complex amplitudes of the even and odd peaks.
+        amplitudes: Complex amplitudes of one or two interleaved combs, assigned to the peaks in turn.
         epsilon: The finite energy damping parameter.
-        amp_cutoff: Peak amplitude threshold relative to the largest peak.
+        amp_cutoff: Damping envelope threshold relative to the largest peak of the same comb.
         cutoff: The default Fock space truncation for readout.
     """
     eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff)
+    # The envelope exp(-x**2 * tanh(epsilon) / 2) selects the peaks. Leaving out the amplitudes keeps the
+    # truncated combs fixed for all Bloch angles, including zero amplitudes with nonzero angle derivatives.
+    ncomb = len(amplitudes)
+    bound = -2 * math.log(amp_cutoff) / math.tanh(eps) / spacing**2
+    smax = math.isqrt(math.floor(bound + ncomb - 1))
+    if (smax * spacing) ** 2 / 2 > -math.log(torch.finfo(torch.double).tiny):
+        raise ValueError('The squeezing exceeds the double-precision range of the ket. Increase epsilon or amp_cutoff')
     # The coefficients exp(-x**2 / 2) underflow in single precision at moderate squeezing.
     epsilon = torch.as_tensor(epsilon, dtype=torch.double)
-    # Include one more peak, since the largest one can be next to the origin.
-    smax = math.ceil(math.sqrt(-2 * math.log(amp_cutoff) / math.tanh(eps)) / spacing) + 1
     s = torch.arange(-smax, smax + 1, device=epsilon.device)
-    amplitudes = amplitudes.to(epsilon.device)[s % 2]
+    s = s[s**2 - (s % ncomb) ** 2 < bound]
+    amplitudes = amplitudes.to(epsilon.device)[s % ncomb]
     x = s.double() * spacing
-    # A peak with zero amplitude still contributes to the angle derivatives.
-    size = torch.ones_like(x) if amplitudes.requires_grad else amplitudes.abs()
-    size = size * torch.exp(-(x**2) * math.tanh(eps) / 2)
-    keep = size > amp_cutoff * size.max()
-    x, amplitudes = x[keep], amplitudes[keep]
     nterm = len(x)
     # Buffers need their own memory to be restored from a state_dict.
     mat_a = (-torch.exp(-2 * epsilon) + 0j).expand(1, nterm, 1, 1).clone()
     vec_b = (2**0.5 * torch.exp(-epsilon) * x + 0j).reshape(1, nterm, 1)
     coeff_c = (amplitudes * torch.exp(-(x**2) / 2)).reshape(1, nterm)
     state = BargmannState(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c), cutoff=cutoff)
-    try:
-        norm = state.norm()
-    except ValueError as exc:
-        raise ValueError(
-            'The squeezing exceeds the double-precision range of the ket. Increase epsilon or amp_cutoff'
-        ) from exc
-    return state._normalize(norm)
+    return state._normalize(state.norm())
 
 
 # ruff: noqa: E741
@@ -1218,8 +1228,9 @@ class GKPState(BosonicState):
     Args:
         theta: angle :math:`\theta` in Bloch sphere. Default: ``None``
         phi: angle :math:`\phi` in Bloch sphere. Default: ``None``
-        amp_cutoff: The amplitude threshold for keeping the terms. It applies to the Gaussian weights with
-            ``backend='bosonic'``, or to the relative peak amplitudes with ``backend='bargmann'``.
+        amp_cutoff: The amplitude threshold for keeping the terms. With ``backend='bosonic'``, it applies to
+            the Gaussian weights. With ``backend='bargmann'``, it applies to the damping envelope of the peaks
+            of each logical state, relative to its largest peak and independently of the Bloch angles.
             Default: ``None`` (which means 0.1 for ``'bosonic'`` and 1e-4 for ``'bargmann'``)
         epsilon: The finite energy damping parameter. Default: 0.05
         cutoff: The Fock space truncation. Default: ``None``
@@ -1227,8 +1238,9 @@ class GKPState(BosonicState):
 
     Note:
         With ``backend='bargmann'``, the call returns a normalized double-precision ``BargmannState`` ket
-        instead of a ``GKPState``. Its default truncation supports up to about 16 dB of squeezing,
-        where the squeezing in dB is :math:`-10\log_{10}\tanh\epsilon`.
+        instead of a ``GKPState``. The ket keeps the peaks of both logical states, even with zero amplitude.
+        With the default truncation, double precision supports one mode up to about 18 dB of squeezing,
+        :math:`-10\log_{10}\tanh\epsilon`, and products of several modes up to about 16 dB.
     """
 
     def __new__(
@@ -1375,7 +1387,7 @@ class QunaughtState(BosonicState):
 
     Args:
         amp_cutoff: The amplitude threshold for keeping the terms. It applies to the Gaussian weights with
-            ``backend='bosonic'``, or to the relative peak amplitudes with ``backend='bargmann'``.
+            ``backend='bosonic'``, or to the damping envelope of the peaks with ``backend='bargmann'``.
             Default: ``None`` (which means 1e-3 for ``'bosonic'`` and 1e-4 for ``'bargmann'``)
         epsilon: The finite energy damping parameter, as in ``GKPState``. Default: 0.05
         cutoff: The Fock space truncation. Default: ``None``
@@ -1383,7 +1395,7 @@ class QunaughtState(BosonicState):
 
     Note:
         With ``backend='bargmann'``, the call returns a normalized double-precision ``BargmannState`` ket
-        instead of a ``QunaughtState``. Its default truncation supports up to about 16 dB of squeezing.
+        instead of a ``QunaughtState``. See ``GKPState`` for the supported squeezing.
     """
 
     def __new__(
@@ -1398,7 +1410,7 @@ class QunaughtState(BosonicState):
         if not _is_bargmann_backend(backend):
             return super().__new__(cls)
         amp_cutoff = 1e-4 if amp_cutoff is None else amp_cutoff
-        return _grid_ket((2 * math.pi) ** 0.5, torch.ones(2, dtype=torch.cdouble), epsilon, amp_cutoff, cutoff)
+        return _grid_ket((2 * math.pi) ** 0.5, torch.ones(1, dtype=torch.cdouble), epsilon, amp_cutoff, cutoff)
 
     def __init__(
         self,

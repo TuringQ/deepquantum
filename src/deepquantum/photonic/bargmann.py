@@ -305,17 +305,82 @@ class BargmannPolyExp:
             mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes
         )
 
+    def _unit_terms(self) -> tuple['BargmannPolyExp', torch.Tensor]:
+        r"""Rescale each term of a ket by the exponential part of its norm.
+
+        For :math:`x=(b,b^*)`, the squared norm of :math:`\exp(z^TAz/2+b^Tz)` is proportional to
+        :math:`e^{2g}` with
+
+        .. math::
+
+            g = \frac14 x^T \begin{pmatrix} -A & I \\ I & -A^* \end{pmatrix}^{-1} x.
+
+        The coefficient of a normalized state contains a matching factor :math:`e^{-g}`.
+
+        Returns:
+            The terms with coefficients :math:`c e^g`, and :math:`-g` with shape ``(B, L)`` to restore them.
+            The scales are constants, so derivatives do not pass through them.
+        """
+        n = self.nfree
+        mat_a, vec_b = self.mat_a[..., :n, :n].detach(), self.vec_b[..., :n].detach()
+        eye = torch.eye(n, dtype=self.dtype, device=self.device).expand_as(mat_a)
+        matrix = torch.cat([torch.cat([-mat_a, eye], -1), torch.cat([eye, -mat_a.conj()], -1)], -2)
+        x = torch.cat([vec_b, vec_b.conj()], -1).unsqueeze(-1)
+        size = (x * torch.linalg.solve_ex(matrix, x)[0]).sum((-1, -2)).real / 4
+        # The contraction itself reports a singular integral.
+        size = torch.where(torch.isfinite(size), size, 0)
+        coeff_c = self.coeff_c * torch.exp(size).reshape(*size.shape, *([1] * len(self.aux_sizes)))
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes), -size
+
+    def _projector(self, other: 'BargmannPolyExp | None' = None) -> tuple['BargmannPolyExp', torch.Tensor]:
+        """Form the kernel of ``|self><other|`` for kets, by default with ``other=self``.
+
+        The product of two small coefficients can underflow although the contraction multiplies it by
+        a large exponential. Use unit terms and return the logarithms to add to that exponent.
+        """
+        ket, ket_scale = self._unit_terms()
+        bra, bra_scale = (ket, ket_scale) if other is None else other._unit_terms()
+        return ket.tensor_product(bra.conj()), (ket_scale.unsqueeze(-1) + bra_scale.unsqueeze(-2)).flatten(-2)
+
+    def _joint_terms(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
+        """Tensor product of kets or conjugate kets that removes negligible terms lost to underflow.
+
+        A lost term is cleared if its weight relative to the largest term is below 1e-7.
+        Its linear part would otherwise overflow in later integrals. A lost term with a larger
+        weight is kept, and those integrals then report a nonfinite value.
+        """
+        product = self.tensor_product(other)
+        if product.nlin == 1:
+            return product
+        (left, left_scale), (right, right_scale) = self._unit_terms(), other._unit_terms()
+        left_size, right_size = (
+            f.coeff_c.detach().abs().reshape(f.batch_size, f.nlin, -1).amax(-1) for f in (left, right)
+        )
+        size = (left_size.unsqueeze(-1) * right_size.unsqueeze(-2)).flatten(-2)
+        scale = (left_scale.unsqueeze(-1) + right_scale.unsqueeze(-2)).flatten(-2)
+        lost = (scale < math.log(torch.finfo(scale.dtype).tiny)) & (size <= 1e-7 * size.amax(-1, keepdim=True))
+        vec_b = product.vec_b.masked_fill(lost.unsqueeze(-1), 0)
+        coeff_c = product.coeff_c.masked_fill(lost.reshape(*lost.shape, *([1] * len(product.aux_sizes))), 0)
+        return BargmannPolyExp._from_tensors(product.mat_a, vec_b, coeff_c, product.aux_sizes)
+
     def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
 
         The remaining free variables keep their relative order.
         """
+        return self._contract(pairs)
+
+    def _contract(self, pairs: list[tuple[int, int]], log_scale: torch.Tensor | None = None) -> 'BargmannPolyExp':
+        """Integrate pairs of free variables, adding ``log_scale`` of shape ``(B, L)`` to the exponents."""
         if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
             raise ValueError('Only free variables can be integrated')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
-        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
+        mat_a, vec_b, exponent, prefactor, _ = _contract_exponent(mat_a, vec_b, pairs)
+        if log_scale is not None:
+            exponent = exponent + log_scale.reshape(-1)
+        factor = torch.exp(exponent) * prefactor
         nkeep = mat_a.shape[-1]
         coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * len(self.aux_sizes)))
         return BargmannPolyExp._from_tensors(
@@ -329,22 +394,26 @@ class BargmannPolyExp:
             yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes)
 
     def _sum_chunks(
-        self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor], *, projector: bool = False
+        self, capacity: int, evaluate: Callable[..., torch.Tensor], *, projector: bool = False
     ) -> torch.Tensor:
-        """Evaluate rows in blocks, forming ket-bra products within each block when computing a ket norm."""
+        """Evaluate rows in blocks, forming ket-bra products within each block when computing a ket norm.
+
+        With ``projector=True``, ``evaluate`` receives the product and its scales from :meth:`_projector`.
+        """
         rows = max(1, capacity // (self.nlin**2 if projector else self.nlin))
         blocks = []
         for i in range(0, self.batch_size, rows):
             batch = slice(i, i + rows)
-            kernels = self._term_blocks(batch, capacity)
             if projector:
                 # Include cross terms in ket-major order. A row wider than the budget splits the bra too.
-                bras = [part.conj() for part in kernels]
+                bras = list(self._term_blocks(batch, capacity))
                 kets = self._term_blocks(batch, max(1, capacity // self.nlin))
-                kernels = (ket.tensor_product(bra) for ket in kets for bra in bras)
-            block = evaluate(next(kernels))
+                kernels = (ket._projector(bra) for ket in kets for bra in bras)
+            else:
+                kernels = ((part,) for part in self._term_blocks(batch, capacity))
+            block = evaluate(*next(kernels))
             for kernel in kernels:
-                block = block + evaluate(kernel)
+                block = block + evaluate(*kernel)
             blocks.append(block)
         return torch.cat(blocks)
 
@@ -961,7 +1030,9 @@ def _project_threshold(
 # Moment readout
 
 
-def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
+def _moment_generating(
+    polyexp: BargmannPolyExp, positions: list[int], log_scale: torch.Tensor | None = None
+) -> BargmannPolyExp:
     r"""Get the normally ordered moment generating function of a density kernel.
 
     Sources are ordered as creation variables ``s`` followed by annihilation
@@ -979,6 +1050,8 @@ def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> Bargma
     ket variables and right creation differentiates bra variables. Exponentiating
     these derivatives translates the kernel, including its auxiliary-variable
     couplings. No Fock cutoff is introduced.
+
+    ``log_scale`` holds the scales of a kernel from :meth:`BargmannPolyExp._projector`.
     """
     nmode, nwire = polyexp.nfree // 2, len(positions)
     nsource = 2 * nwire
@@ -989,7 +1062,7 @@ def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> Bargma
     mat_a[..., nsource:, :nsource] = polyexp.mat_a[..., selected]
     vec_b = torch.cat([polyexp.vec_b[..., selected], polyexp.vec_b], dim=-1)
     joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
-    return joint.contract([(nsource + p, nsource + p + nmode) for p in range(nmode)])
+    return joint._contract([(nsource + p, nsource + p + nmode) for p in range(nmode)], log_scale)
 
 
 def _bargmann_derivative(polyexp: BargmannPolyExp, positions: tuple[int, ...]) -> torch.Tensor:
@@ -1404,6 +1477,14 @@ def gaussian_contract(
         ``(K, n)``, ``factor`` has shape ``(K,)`` and ``keep`` lists the original indices of the
         kept variables, in their original order.
     """
+    mat_a, vec_b, exponent, prefactor, keep = _contract_exponent(mat_a, vec_b, pairs)
+    return mat_a, vec_b, torch.exp(exponent) * prefactor, keep
+
+
+def _contract_exponent(
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Integrate as in :func:`gaussian_contract`, returning the exponent and determinant part of ``f`` separately."""
     nvar = mat_a.shape[-1]
     first = [int(i) for i, _ in pairs]
     second = [int(j) for _, j in pairs]
@@ -1411,7 +1492,7 @@ def gaussian_contract(
     if len(set(integrated)) != len(integrated) or any(i < 0 or i >= nvar for i in integrated):
         raise ValueError('Integrated variable pairs must use distinct valid indices')
     remaining = list(range(nvar))
-    factor = mat_a.new_ones(mat_a.shape[0])
+    exponent, prefactor = mat_a.new_zeros(mat_a.shape[0]), mat_a.new_ones(mat_a.shape[0])
     omega = mat_a.new_tensor([[0, 1], [1, 0]])
     eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
     for first, second in pairs:
@@ -1435,9 +1516,10 @@ def gaussian_contract(
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
         det = torch.linalg.det(eye - omega @ mat_a_ii)
-        factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
+        exponent = exponent + (vec_b_i * sol[..., -1]).sum(-1) / 2
+        prefactor = prefactor / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
-    return mat_a, vec_b, factor, remaining
+    return mat_a, vec_b, exponent, prefactor, remaining
 
 
 # Fock coefficient recurrence
