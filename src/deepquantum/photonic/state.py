@@ -23,6 +23,7 @@ from .bargmann import (
     _bargmann_derivative,
     _coefficient_capacity,
     _homodyne_moments,
+    _min_exponent,
     _moment_generating,
     _photon_number_moments,
     _project_pnr,
@@ -344,6 +345,12 @@ class BargmannState(nn.Module):
         den_mat: Whether to use density matrix representation. Default: ``False`` (a ket)
 
     Note:
+        When moving a double-precision state to MPS, the buffers use complex64. For Gaussian
+        superpositions with very small coefficients, the real exponent is kept separately in
+        ``state.polyexp.log_scale``. Wigner evaluation of these states prepares Gaussian factors
+        on the CPU in double precision and returns the result on MPS. Differentiable
+        phase-space readouts also use CPU double precision for complex arithmetic.
+
         Gaussian moments are converted at their input precision. Use float64 moments for
         double-precision conversion. A Gaussian ket requires pure input and fixes the vacuum
         amplitude to be real and positive.
@@ -362,6 +369,7 @@ class BargmannState(nn.Module):
         self.cutoff = 5 if cutoff is None else int(cutoff)
         for name in ('mat_a', 'vec_b', 'coeff_c'):
             self.register_buffer(name, getattr(polyexp, name))
+        self.register_buffer('_log_scale', polyexp.log_scale)
 
     def _to_polyexp(self, state: Any, nmode: int | None) -> tuple[BargmannPolyExp, int]:
         """Convert the initial state to the requested ket or density representation."""
@@ -448,11 +456,73 @@ class BargmannState(nn.Module):
         return fock_to_bargmann(tensor, tensor.ndim - 1)
 
     def _apply(self, fn: Any) -> 'BargmannState':
-        tensors = {name: self._buffers.pop(name) for name in ('mat_a', 'vec_b', 'coeff_c')}
+        # Convert before replacing any buffer, so failed device moves leave the state intact.
+        try:
+            probe = fn(self.mat_a.real.new_empty(0))
+        except TypeError as exc:
+            # A device-only move from complex128 to Metal requires an implicit precision change.
+            if self.mat_a.dtype != torch.cdouble or 'mps' not in str(exc).lower():
+                raise
+            probe = fn(self.mat_a.real.new_empty(0, dtype=torch.float))
+            if probe.device.type != 'mps':
+                raise
+        dtype = {torch.float: torch.cfloat, torch.double: torch.cdouble}.get(probe.dtype, probe.dtype)
+        kernel = self.polyexp
+        if kernel.dtype == torch.cdouble and dtype == torch.cfloat and kernel.log_scale is None:
+            kernel = self._prepare_single_precision(kernel)
+        if probe.device.type == 'mps' and kernel.device.type != 'mps':
+            kernel = kernel.to(dtype=dtype)
+        kernel = kernel.to(dtype=dtype, device=probe.device)
+        for name in ('mat_a', 'vec_b', 'coeff_c', '_log_scale'):
+            self._buffers.pop(name)
         super()._apply(fn)
-        for name, value in apply_complex_fix(fn, tensors).items():
-            self.register_buffer(name, value)
+        for name in ('mat_a', 'vec_b', 'coeff_c'):
+            self.register_buffer(name, getattr(kernel, name))
+        self.register_buffer('_log_scale', kernel.log_scale)
         return self
+
+    def _prepare_single_precision(self, kernel: BargmannPolyExp) -> BargmannPolyExp:
+        """Separate small coefficients from their exponent *before* rounding to complex64."""
+        if kernel.naux or kernel.nlin == 1:
+            return kernel
+        if self.den_mat:
+            size = kernel.coeff_c.detach().abs()
+            scale = size.masked_fill(size == 0, 1).clamp_min(torch.finfo(size.dtype).tiny).log()
+            unit = kernel._scale_terms(torch.exp(-scale))
+        else:
+            # Use the Gaussian envelope also at zero amplitude, to keep angle derivatives.
+            unit, scale = kernel._unit_terms()
+        # A projector adds the exponents of two ket terms before contraction.
+        with _validation_values(scale if self.den_mat else 2 * scale) as (values, _):
+            if not bool((values < _min_exponent(torch.float)).any()):
+                return kernel
+        unit.log_scale = scale
+        return unit
+
+    def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args: Any) -> None:
+        # A checkpoint and its destination can use different coefficient representations.
+        keys = [prefix + name for name in ('mat_a', 'vec_b', 'coeff_c')]
+        scale_key = prefix + '_log_scale'
+        if all(key in state_dict for key in keys):
+            # PyTorch may cast on the source device before copying into a double buffer.
+            if self.mat_a.dtype == torch.cdouble and state_dict[keys[0]].device.type == 'mps':
+                for key in (*keys, scale_key):
+                    if key in state_dict:
+                        state_dict[key] = state_dict[key].cpu()
+            if (
+                scale_key not in state_dict
+                and self.mat_a.dtype == torch.cfloat
+                and state_dict[keys[0]].dtype == torch.cdouble
+            ):
+                kernel = BargmannPolyExp._from_tensors(*(state_dict[k] for k in keys), self._aux_sizes)
+                kernel = self._prepare_single_precision(kernel)
+                if kernel.log_scale is not None:
+                    state_dict[keys[2]], state_dict[scale_key] = kernel.coeff_c, kernel.log_scale
+            if scale_key in state_dict:
+                self._log_scale = self.mat_a.real.new_empty(self.mat_a.shape[:2])
+            else:
+                self._log_scale = None
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def _new(self, polyexp: BargmannPolyExp, den_mat: bool | None = None) -> 'BargmannState':
         """Wrap an evolution result with the same default readout cutoff."""
@@ -465,16 +535,20 @@ class BargmannState(nn.Module):
     @property
     def polyexp(self) -> BargmannPolyExp:
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
-        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes)
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes, self._log_scale)
 
     def _with_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannState':
         """Replace the coefficient buffers while preserving the auxiliary variables of each count."""
-        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes))
+        scale = None if self._log_scale is None else self._log_scale.expand(mat_a.shape[:2])
+        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, scale))
 
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""
         sl = slice(index, index + 1) if isinstance(index, int) else index.reshape(-1)
-        return self._with_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl])
+        scale = None if self._log_scale is None else self._log_scale[sl]
+        return self._new(
+            BargmannPolyExp._from_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl], self._aux_sizes, scale)
+        )
 
     @staticmethod
     def _common_dtype(states: Sequence['BargmannState']) -> tuple['BargmannState', ...]:
@@ -489,9 +563,15 @@ class BargmannState(nn.Module):
         sizes = max((s._aux_sizes for s in states), key=len)
         if any(s._aux_sizes != sizes[: len(s._aux_sizes)] for s in states):
             raise ValueError('Incompatible auxiliary variables in the same Bargmann batch')
+        scale = None
+        if any(s._log_scale is not None for s in states):
+            width = max(s.polyexp.nlin for s in states)
+            scale = torch.cat(
+                [torch.nn.functional.pad(s.polyexp._term_scales(), (0, width - s.polyexp.nlin)) for s in states]
+            )
         if all(s.coeff_c.shape[1:] == first.coeff_c.shape[1:] for s in states):
             values = [torch.cat([getattr(s, name) for s in states]) for name in ('mat_a', 'vec_b', 'coeff_c')]
-            return first._with_tensors(*values)
+            return first._new(BargmannPolyExp._from_tensors(*values, sizes, scale))
         shapes = [(*s.coeff_c.shape[1:], *((1,) * (len(sizes) - len(s._aux_sizes)))) for s in states]
         target = tuple(map(max, zip(*shapes, strict=True)))
         matrices, vectors, coefficients = [], [], []
@@ -501,7 +581,9 @@ class BargmannState(nn.Module):
             vectors.append(torch.nn.functional.pad(state.vec_b, (0, extra, 0, terms)))
             pads = tuple(v for n, m in reversed(list(zip(shape, target, strict=True))) for v in (0, m - n))
             coefficients.append(torch.nn.functional.pad(state.coeff_c.reshape(-1, *shape), pads))
-        polyexp = BargmannPolyExp._from_tensors(torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes)
+        polyexp = BargmannPolyExp._from_tensors(
+            torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes, scale
+        )
         return first._new(polyexp)
 
     def apply_unitary(self, kernel: BargmannPolyExp, wires: list[int]) -> 'BargmannState':
@@ -547,7 +629,9 @@ class BargmannState(nn.Module):
 
     def _density_terms(self) -> tuple[BargmannPolyExp, torch.Tensor | None]:
         """Get the density kernel and the logarithmic scales of its terms, if they are stored separately."""
-        return (self.polyexp, None) if self.den_mat else self.polyexp._projector()
+        if not self.den_mat:
+            return self.polyexp._projector()
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes), self._log_scale
 
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.

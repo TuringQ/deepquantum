@@ -105,6 +105,8 @@ class BargmannPolyExp:
     * Variables are ordered as all free variables followed by all auxiliary variables.
     * Axis layout: ``mat_a (B, L, N, N)``, ``vec_b (B, L, N)``, ``coeff_c (B, L, *aux_shape)``, where ``B`` is
       the batch axis and ``L`` the axis of a coherent linear superposition (summed over).
+    * If ``log_scale`` is present, each term carries an additional real factor
+      ``exp(log_scale[b, l])`` to retain small coefficients in single precision.
     * Integrals use the Bargmann measure :math:`d\mu(z)=e^{-|z|^2}d^2z/\pi`.
 
     Algebraic operations do not modify input coefficients in place.
@@ -159,11 +161,17 @@ class BargmannPolyExp:
 
     @classmethod
     def _from_tensors(
-        cls, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, aux_sizes: tuple[int, ...] | None = None
+        cls,
+        mat_a: torch.Tensor,
+        vec_b: torch.Tensor,
+        coeff_c: torch.Tensor,
+        aux_sizes: tuple[int, ...] | None = None,
+        log_scale: torch.Tensor | None = None,
     ) -> 'BargmannPolyExp':
         """Construct an internal result whose tensor layout and dtype are already established."""
         result = cls.__new__(cls)
         result._set_tensors(mat_a, vec_b, coeff_c, aux_sizes)
+        result.log_scale = log_scale
         return result
 
     def _set_tensors(
@@ -184,6 +192,7 @@ class BargmannPolyExp:
             vec_b = vec_b[..., keep]
             coeff_c = coeff_c[(slice(None), slice(None), *(0 if size == 1 else slice(None) for size in aux_shape))]
         self.mat_a, self.vec_b, self.coeff_c = mat_a, vec_b, coeff_c
+        self.log_scale: torch.Tensor | None = None
 
     @property
     def nfree(self) -> int:
@@ -231,11 +240,13 @@ class BargmannPolyExp:
             raise ValueError('Bargmann coefficients require a complex dtype')
         if (dtype is None or dtype == self.dtype) and (device is None or torch.device(device) == self.device):
             return self
+        mat_a = self.mat_a.to(device=device, dtype=dtype)
         return BargmannPolyExp._from_tensors(
-            self.mat_a.to(device=device, dtype=dtype),
+            mat_a,
             self.vec_b.to(device=device, dtype=dtype),
             self.coeff_c.to(device=device, dtype=dtype),
             self.aux_sizes,
+            None if self.log_scale is None else self.log_scale.to(mat_a.real),
         )
 
     def expand_batch(self, batch: int) -> 'BargmannPolyExp':
@@ -249,11 +260,14 @@ class BargmannPolyExp:
             self.vec_b.expand(batch, *self.vec_b.shape[1:]),
             self.coeff_c.expand(batch, *self.coeff_c.shape[1:]),
             self.aux_sizes,
+            None if self.log_scale is None else self.log_scale.expand(batch, -1),
         )
 
     def conj(self) -> 'BargmannPolyExp':
         r"""Complex-conjugate all coefficients, giving the kernel :math:`F^\#` of the bra side."""
-        return BargmannPolyExp._from_tensors(self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj(), self.aux_sizes)
+        return BargmannPolyExp._from_tensors(
+            self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj(), self.aux_sizes, self.log_scale
+        )
 
     def reorder(self, perm: list[int]) -> 'BargmannPolyExp':
         """Reorder free variables: new variable ``i`` is old variable ``perm[i]``."""
@@ -264,7 +278,11 @@ class BargmannPolyExp:
         idx = torch.tensor(list(perm) + list(range(self.nfree, self.nvar)), dtype=torch.long, device=self.device)
         mat_a = self.mat_a[..., idx, :][..., :, idx]
         vec_b = self.vec_b[..., idx]
-        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c, self.aux_sizes)
+        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c, self.aux_sizes, self.log_scale)
+
+    def _term_scales(self) -> torch.Tensor:
+        """Return a real log scale for every term, including unscaled kernels."""
+        return self.log_scale if self.log_scale is not None else self.mat_a.real.new_zeros(self.batch_size, self.nlin)
 
     def tensor_product(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
         """Tensor product ``F(x) G(y)``.
@@ -301,8 +319,11 @@ class BargmannPolyExp:
             idx = torch.tensor(order, dtype=torch.long, device=f.device)
             mat_a = mat_a[..., idx[:, None], idx]
             vec_b = vec_b[..., idx]
+        scale = None
+        if f.log_scale is not None or g.log_scale is not None:
+            scale = _pair_sums(f._term_scales(), g._term_scales())
         return BargmannPolyExp._from_tensors(
-            mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes
+            mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes, scale
         )
 
     def _unit_terms(self) -> tuple['BargmannPolyExp', torch.Tensor]:
@@ -323,13 +344,25 @@ class BargmannPolyExp:
         """
         n = self.nfree
         mat_a, vec_b = self.mat_a[..., :n, :n].detach(), self.vec_b[..., :n].detach()
-        eye = torch.eye(n, dtype=self.dtype, device=self.device).expand_as(mat_a)
-        matrix = torch.cat([torch.cat([-mat_a, eye], -1), torch.cat([eye, -mat_a.conj()], -1)], -2)
-        x = torch.cat([vec_b, vec_b.conj()], -1).unsqueeze(-1)
-        size = (x * torch.linalg.solve_ex(matrix, x)[0]).sum((-1, -2)).real / 4
+        if self.device.type == 'mps':
+            # The two halves of the solution are conjugates. Solve for real and imaginary
+            # parts of the first half, since older MPS backends lack complex LU.
+            eye = torch.eye(n, dtype=mat_a.real.dtype, device=self.device)
+            top = torch.cat([eye - mat_a.real, mat_a.imag], -1)
+            bottom = torch.cat([mat_a.imag, eye + mat_a.real], -1)
+            matrix = torch.cat([top, bottom], -2)
+            x = torch.cat([vec_b.real, -vec_b.imag], -1).unsqueeze(-1)
+            solution = torch.linalg.solve_ex(matrix.flatten(0, 1), x.flatten(0, 1))[0].reshape_as(x)
+            size = (x * solution).sum((-1, -2)) / 2
+        else:
+            eye = torch.eye(n, dtype=self.dtype, device=self.device).expand_as(mat_a)
+            matrix = torch.cat([torch.cat([-mat_a, eye], -1), torch.cat([eye, -mat_a.conj()], -1)], -2)
+            x = torch.cat([vec_b, vec_b.conj()], -1).unsqueeze(-1)
+            size = (x * torch.linalg.solve_ex(matrix, x)[0]).sum((-1, -2)).real / 4
         # The contraction itself reports a singular integral.
         size = torch.where(torch.isfinite(size), size, 0)
-        coeff_c = self.coeff_c * torch.exp(size).reshape(*size.shape, *([1] * len(self.aux_sizes)))
+        shift = size if self.log_scale is None else size + self.log_scale
+        coeff_c = self.coeff_c * torch.exp(shift).reshape(*size.shape, *([1] * len(self.aux_sizes)))
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes), -size
 
     def _projector(self, other: 'BargmannPolyExp | None' = None) -> tuple['BargmannPolyExp', torch.Tensor]:
@@ -345,7 +378,7 @@ class BargmannPolyExp:
     def _joint_ket(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
         """Tensor product of two kets without the negligible terms whose coefficients underflow."""
         product = self.tensor_product(other)
-        if product.nlin == 1:
+        if product.nlin == 1 or product.log_scale is not None:
             return product
         (left, left_scale), (right, right_scale) = self._unit_terms(), other._unit_terms()
         lost = _pair_sums(left_scale, right_scale) < _min_exponent(left_scale.dtype)
@@ -372,6 +405,8 @@ class BargmannPolyExp:
         product = ket.tensor_product(ket.conj())
         kernel, exponent, prefactor = product._integrate([(w, w + n) for w in traced])
         exponent = exponent + _pair_sums(scale, scale)
+        if self.log_scale is not None:
+            return kernel._scaled_exponential(exponent, prefactor)
         lost = exponent.real.detach() < _min_exponent(scale.dtype)
         if not safe and _any(lost):
             bound = ket._detached(fill=True)
@@ -441,6 +476,13 @@ class BargmannPolyExp:
         coeff_c = self.coeff_c * factor.reshape(*factor.shape, *([1] * len(self.aux_sizes)))
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes)
 
+    def _scaled_exponential(self, exponent: torch.Tensor, prefactor: torch.Tensor) -> 'BargmannPolyExp':
+        """Keep the real exponential separate until the remaining variables are contracted."""
+        shift = exponent.real.detach()
+        kernel = self._scale_terms(torch.exp(exponent - shift) * prefactor)
+        kernel.log_scale = shift
+        return kernel
+
     def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
 
@@ -453,6 +495,8 @@ class BargmannPolyExp:
         kernel, exponent, prefactor = self._integrate(pairs)
         if log_scale is not None:
             exponent = exponent + log_scale
+        if self.log_scale is not None and kernel.nfree:
+            return kernel._scaled_exponential(exponent, prefactor)
         return kernel._scale_terms(torch.exp(exponent) * prefactor)
 
     def _integrate(self, pairs: list[tuple[int, int]]) -> tuple['BargmannPolyExp', torch.Tensor, torch.Tensor]:
@@ -467,13 +511,17 @@ class BargmannPolyExp:
         kernel = BargmannPolyExp._from_tensors(
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), self.coeff_c, self.aux_sizes
         )
-        return kernel, exponent.reshape(batch, nlin), prefactor.reshape(batch, nlin)
+        exponent = exponent.reshape(batch, nlin)
+        if self.log_scale is not None:
+            exponent = exponent + self.log_scale
+        return kernel, exponent, prefactor.reshape(batch, nlin)
 
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
         for j in range(0, self.nlin, width):
             idx = (rows, slice(j, j + width))
-            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes)
+            scale = None if self.log_scale is None else self.log_scale[idx]
+            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes, scale)
 
     def _sum_chunks(
         self, capacity: int, evaluate: Callable[..., torch.Tensor], *, projector: bool = False
@@ -513,8 +561,17 @@ class BargmannPolyExp:
             raise ValueError('One positive cutoff is required for each free variable')
         return self._coefficients(cutoffs, (1,) * self.nfree)
 
+    def _materialize_scales(self) -> 'BargmannPolyExp':
+        """Restore scaled coefficients in double precision for recurrences starting at vacuum."""
+        kernel = self.to(device='cpu') if self.device.type == 'mps' else self
+        kernel = kernel.to(dtype=torch.cdouble)
+        return kernel._scale_terms(kernel.log_scale.exp())
+
     def _coefficients(self, cutoffs: tuple[int, ...], free_sizes: tuple[int, ...]) -> torch.Tensor:
         """Read ordinary Fock axes or the total count of a port and contract the auxiliary axes."""
+        if self.log_scale is not None:
+            values = self._materialize_scales()._coefficients(cutoffs, free_sizes)
+            return values.to(self.dtype).to(self.device)
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         bounds = cutoffs + self.aux_shape
         sizes = free_sizes + self.aux_sizes
@@ -878,7 +935,7 @@ def _select_pnr_orders(
     coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
     idx = torch.tensor(perm, device=source.device, dtype=torch.long)
     return BargmannPolyExp._from_tensors(
-        source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c, source.aux_sizes + sizes
+        source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c, source.aux_sizes + sizes, source.log_scale
     )
 
 
@@ -898,6 +955,9 @@ def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.T
     with :math:`p_0=c` and :math:`n p_n=\sum_{k=1}^n g_k p_{n-k}`, where
     :math:`2g_k=\operatorname{tr}(M^k)+k b^T M^{k-1}Jb`. Sum the terms after solving.
     """
+    if polyexp.log_scale is not None:
+        values = _total_photon_probabilities(polyexp._materialize_scales(), width)
+        return values.to(polyexp.mat_a.real.dtype).to(polyexp.device)
     if width == 1:
         # Vacuum substitutes zero in each measured variable. Prior outcomes still act on the auxiliaries.
         aux = slice(polyexp.nfree, None)
@@ -1120,6 +1180,9 @@ def _project_threshold(
             torch.cat([traced.vec_b, projected.vec_b], dim=1),
             torch.cat([traced.coeff_c, -projected.coeff_c], dim=1),
             traced.aux_sizes,
+            None
+            if traced.log_scale is None and projected.log_scale is None
+            else torch.cat([traced._term_scales(), projected._term_scales()], dim=1),
         )
         remaining = [wire for wire in remaining if wire not in group]
     return polyexp
@@ -1611,16 +1674,30 @@ def _contract_exponent(
         vec_b_i = vec_b[:, idx]
         vec_b_o = vec_b[:, keep_idx]
         rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
-        try:
-            sol = torch.linalg.solve(omega - mat_a_ii, rhs)
-        except RuntimeError as exc:
-            if 'singular' not in str(exc).lower():
-                raise
-            raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables') from exc
+        if mat_a.device.type == 'mps':
+            # Every contraction eliminates a pair. Compute the 2x2 solve and
+            # det(I - omega A) = -det(omega - A) together without complex LU.
+            a, b, c, d = (omega - mat_a_ii).flatten(-2).unbind(-1)
+            det = b * c - a * d
+            with _validation_values(det) as (values, _):
+                if bool((values == 0).any()):
+                    raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables')
+            u, v = rhs.unbind(-2)
+            sol = torch.stack([b[:, None] * v - d[:, None] * u, c[:, None] * u - a[:, None] * v], -2)
+            sol = sol / det[:, None, None]
+        else:
+            try:
+                sol = torch.linalg.solve(omega - mat_a_ii, rhs)
+            except RuntimeError as exc:
+                if 'singular' not in str(exc).lower():
+                    raise
+                raise ValueError(
+                    'Singular Gaussian integral; the kernel is not integrable over these variables'
+                ) from exc
+            det = torch.linalg.det(eye - omega @ mat_a_ii)
         mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
-        det = torch.linalg.det(eye - omega @ mat_a_ii)
         exponent = exponent + (vec_b_i * sol[..., -1]).sum(-1) / 2
         prefactor = prefactor / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]

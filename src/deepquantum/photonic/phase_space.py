@@ -75,6 +75,10 @@ def phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.
 def quadrature_density(kernel: BargmannPolyExp, den_mat: bool, wire: int, phi: Any, grid: torch.Tensor) -> torch.Tensor:
     r"""Evaluate the density of :math:`x\cos\phi+p\sin\phi` in one mode, with shape ``(batch, len(grid))``."""
     phi = torch.as_tensor(phi, dtype=grid.dtype, device=grid.device).reshape(())
+    # Older Metal kernels give incorrect complex gradients even when the density is accurate.
+    if kernel.device.type == 'mps' and _needs_complex_grad(kernel, phi):
+        cpu = kernel.to(device='cpu').to(dtype=torch.cdouble)
+        return quadrature_density(cpu, den_mat, wire, phi.cpu().double(), grid.cpu().double()).float().to(grid.device)
     phase = torch.exp(1j * phi)
     if not den_mat and kernel.nfree == 1:
         return _pure_density(kernel, phase, grid)
@@ -89,6 +93,10 @@ def wigner_function(
     kernel: BargmannPolyExp, den_mat: bool, wire: int, xvec: torch.Tensor, pvec: torch.Tensor
 ) -> torch.Tensor:
     """Evaluate the Wigner function of one mode, with shape ``(batch, len(xvec), len(pvec))``."""
+    # Interference exponents can cancel by hundreds of units. Prepare the Gaussian
+    # factors in double precision, retaining the separable grid product on Metal.
+    if kernel.device.type == 'mps' and (kernel.log_scale is not None or _needs_complex_grad(kernel)):
+        kernel = kernel.to(device='cpu').to(dtype=torch.cdouble)
     sources = torch.tensor([[1, 1j], [1, -1j]], dtype=kernel.dtype, device=kernel.device)
     return _phase_space_sum(kernel, den_mat, wire, sources, (xvec, pvec))
 
@@ -139,6 +147,8 @@ def _phase_space_sum(
         zero = size == 0
         size = size.clamp_min(torch.finfo(size.dtype).tiny).masked_fill(zero, 1)
         unit, scale = kernel._scale_terms(1 / size), size.log()
+        if kernel.log_scale is not None:
+            scale = scale + kernel.log_scale
         index = torch.arange(terms, device=kernel.device)
 
         def take(index: torch.Tensor, source: BargmannPolyExp) -> tuple[BargmannPolyExp, torch.Tensor]:
@@ -193,6 +203,10 @@ def _check_rounding(rounding: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
                 'The interference of many photons in several modes cancels to less than about six digits in '
                 'double precision, so the phase-space values would be unreliable'
             )
+
+
+def _needs_complex_grad(kernel: BargmannPolyExp, *extra: torch.Tensor) -> bool:
+    return any(_tracks_derivatives(t) for t in (kernel.mat_a, kernel.vec_b, kernel.coeff_c, *extra))
 
 
 def _tracks_derivatives(tensor: torch.Tensor) -> bool:
@@ -289,8 +303,27 @@ def _regroup_terms(kernel: BargmannPolyExp, shape: tuple[int, int]) -> BargmannP
     return BargmannPolyExp._from_tensors(*tensors, kernel.aux_sizes)
 
 
-def _hermite_functions(argument: torch.Tensor, factor: torch.Tensor, size: int) -> torch.Tensor:
+def _hermite_functions(argument: torch.Tensor, exponent: torch.Tensor, size: int) -> torch.Tensor:
     r"""Multiply :math:`\mathrm{He}_a(z)/\sqrt{a!}` by a Gaussian factor and stack the orders after two leading axes."""
+    if argument.device.type == 'mps' and size > _ORDER_BLOCK:
+        # Metal flushes exp(-90) to zero even where higher Hermite orders contribute.
+        # Apply a fraction of the Gaussian decay per block to balance polynomial growth.
+        # Restore the rest on output, keeping both seeds at the same scale.
+        decay = (-exponent.real.detach()).clamp_min(0) / size
+        shift = decay * (size - _ORDER_BLOCK)
+        prev, curr = torch.zeros_like(argument), torch.exp(exponent + shift)
+        blocks = []
+        for start in range(0, size, _ORDER_BLOCK):
+            block = []
+            for a in range(start, min(start + _ORDER_BLOCK, size)):
+                block.append(curr)
+                prev, curr = curr, (argument * curr - math.sqrt(a) * prev) / math.sqrt(a + 1)
+            blocks.append(torch.stack(block, dim=2) * torch.exp(-shift).unsqueeze(2))
+            next_shift = decay * max(size - start - 2 * _ORDER_BLOCK, 0)
+            step = torch.exp(next_shift - shift)
+            prev, curr, shift = prev * step, curr * step, next_shift
+        return torch.cat(blocks, dim=2)
+    factor = torch.exp(exponent)
     values = [factor]
     if size > 1:
         values.append(argument * factor)
@@ -469,9 +502,12 @@ class _GaussianTerms:
         """Sum all terms on the product grid. A Hermitian kernel only needs the real part."""
         if len(grids) < self.dim:
             return self._evaluate_projection(grids[0])
+        target = grids[0]
+        if self.mean.device != target.device:
+            grids = tuple(grid.cpu().double() for grid in grids)
         offsets = [grid - self.mean[..., j, None] for j, grid in enumerate(grids)]
         if self.cross is not None and not self._is_separable():
-            return self._evaluate_joint(offsets)
+            return self._evaluate_joint(offsets).to(target.dtype).to(target.device)
         # A quadratic phase makes the precision complex, while the Hermite functions follow the envelope.
         root = torch.sqrt(self.precision.real)
         coeff = self._hermite_coefficients(torch.diag_embed(root + 0j))
@@ -479,7 +515,7 @@ class _GaussianTerms:
         factors = [
             _hermite_functions(
                 math.sqrt(2) * offset * root[..., j, None],
-                torch.exp(-self.precision[..., j, None] * offset**2 / 2 - peaks[..., j, None]),
+                -self.precision[..., j, None] * offset**2 / 2 - peaks[..., j, None],
                 coeff.shape[-1],
             )
             for j, offset in enumerate(offsets)
@@ -497,6 +533,8 @@ class _GaussianTerms:
         right = torch.cat([right, right * p, right * p**2], dim=2).flatten(1, 2)
         # The real part of a complex matrix product takes two real products.
         left, right = torch.cat([left.real, -left.imag], dim=1), torch.cat([right.real, right.imag], dim=1)
+        if left.device != target.device:
+            left, right = left.float().to(target.device), right.float().to(target.device)
         return left.mT @ right
 
     def _is_separable(self) -> bool:
@@ -532,7 +570,7 @@ class _GaussianTerms:
         root = root[..., 0, 0]
         peak = self._real_peak(root**2, self.mean[..., 0])
         z = root.unsqueeze(-1) * (grid - self.mean[..., 0, None])
-        values = _hermite_functions(math.sqrt(2) * z, torch.exp(-(z**2) / 2 - peak.unsqueeze(-1)), size)
+        values = _hermite_functions(math.sqrt(2) * z, -(z**2) / 2 - peak.unsqueeze(-1), size)
         # The Gaussian normalization of the integrated quadrature.
         weight = self.prefactor * torch.exp(self.exponent + peak) * math.sqrt(2 * math.pi)
         weight = weight / torch.sqrt(self.precision[..., 1])
@@ -550,12 +588,12 @@ class _GaussianTerms:
             dx, dp = x[:, index, :, None], p[:, index, None, :]
             r00, r10, r11 = (root[:, index, i, j, None, None] for i, j in ((0, 0), (1, 0), (1, 1)))
             u, v = r00 * dx, r10 * dx + r11 * dp
-            gauss = torch.exp(self.exponent[:, index, None, None] - (u**2 + v**2) / 2)
+            exponent = self.exponent[:, index, None, None] - (u**2 + v**2) / 2
             weight = coeff[:, index] * self.prefactor[:, index, None, None]
             if orders == 1:
-                return (gauss * weight).sum(1).real
-            left = _hermite_functions(math.sqrt(2) * u, torch.ones_like(u), orders)[..., 0]
-            right = _hermite_functions(math.sqrt(2) * v, gauss, orders)
+                return (torch.exp(exponent) * weight).sum(1).real
+            left = _hermite_functions(math.sqrt(2) * u, torch.zeros_like(u), orders)[..., 0]
+            right = _hermite_functions(math.sqrt(2) * v, exponent, orders)
             return torch.einsum('blax,blac,blcxp->bxp', left, weight, right).real
 
         index = torch.arange(x.shape[1], device=x.device)
@@ -579,7 +617,16 @@ class _GaussianTerms:
             swap = precision.new_tensor([[0, 1], [1, 0]])
             precision = precision + self.cross[..., None, None] * swap
         slope = precision @ coupling
-        scaled = torch.linalg.solve_triangular(root.mT, slope, upper=True) / math.sqrt(2)
+        if root.device.type == 'mps':
+            # The root has just one or two rows. Avoid complex triangular solves on MPS.
+            last = slope[..., -1, :] / root[..., -1, -1, None]
+            scaled = last.unsqueeze(-2)
+            if m == 2:
+                first = (slope[..., 0, :] - root[..., 1, 0, None] * last) / root[..., 0, 0, None]
+                scaled = torch.stack([first, last], -2)
+            scaled = scaled / math.sqrt(2)
+        else:
+            scaled = torch.linalg.solve_triangular(root.mT, slope, upper=True) / math.sqrt(2)
         aux = generating.mat_a[..., m:, m:] - coupling.mT @ slope + scaled.mT @ scaled
         linear = generating.vec_b[..., m:]
         size = _polynomial_degree(generating) + 1
