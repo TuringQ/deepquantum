@@ -11,6 +11,14 @@ from ...state import BosonicState, combine_bosonic_states
 _PRODUCT_RTOL = 1e-5
 
 
+@torch.no_grad()
+def _needs_double(*weights: torch.Tensor) -> bool:
+    """Estimate single-precision cancellation before expanding a tensor product."""
+    # The ratio of absolute to signed weight sums multiplies across independent sources.
+    condition = math.prod(w.abs().sum(dtype=torch.float32) / w.sum(dtype=torch.cfloat).abs() for w in weights)
+    return bool(condition * torch.finfo(torch.float32).eps > _PRODUCT_RTOL)
+
+
 def _validate_budget(max_bytes: int | None) -> None:
     if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
         raise ValueError('max_bytes must be a positive integer or None')
@@ -60,6 +68,12 @@ def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> list[torch.Tensor
     return [cov, mean, weight]
 
 
+def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
+    return getattr(state, '_normalized_source', False) and bool(
+        (total - 1).abs() <= 16 * torch.finfo(state.weight.dtype).eps
+    )
+
+
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
     """Take the ordered tensor product of independent, single-batch Bosonic states.
 
@@ -69,6 +83,7 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
 
     Returns:
         A combined ``BosonicState`` in ``xxpp`` order with the first input's cutoff.
+        Products prone to weight cancellation use double precision before multiplication.
     """
     if not states:
         raise ValueError('Expected at least one Bosonic state')
@@ -77,8 +92,23 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
         dtype = torch.promote_types(dtype, _state_dtype(state))
         if state.cov.device != states[0].cov.device:
             raise ValueError('All sources must be on the same device')
-    _check_size(sum(s.nmode for s in states), math.prod(s.weight.shape[1] for s in states), dtype, max_bytes)
+    nmode = sum(s.nmode for s in states)
+    nterms = math.prod(s.weight.shape[1] for s in states)
+    _check_size(nmode, nterms, dtype, max_bytes)
     shared = all(s.cov.shape[1] == 1 for s in states)
+    if dtype == torch.cfloat and nterms > 1 and _needs_double(*(s.weight for s in states)):
+        # Unit factors preserve a single source's weights. Native moments can still
+        # handle their cancellation if the product retains its prepared status.
+        nontrivial = sum(s.weight.numel() > 1 or s.weight.item() != 1 for s in states)
+        if (
+            nontrivial > 1
+            or not shared
+            or not all(_normalized_source(s, s.weight.detach().sum(dtype=dtype)) for s in states)
+        ):
+            if states[0].cov.device.type == 'mps':
+                raise ValueError('This Bosonic product requires a device with float64 support')
+            dtype = torch.cdouble
+            _check_size(nmode, nterms, dtype, max_bytes)
     factors = []
     expected = states[0].weight.new_ones((), dtype=dtype)
     for state in states:
@@ -87,8 +117,7 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
         factor = BosonicState([terms[0] if shared else cov, mean, weight], cutoff=state.cutoff)
         total = weight.detach().sum()
         expected = expected * total.real
-        unit_norm = bool((total - 1).abs() <= 16 * torch.finfo(state.weight.dtype).eps)
-        factor._normalized_source = getattr(state, '_normalized_source', False) and unit_norm
+        factor._normalized_source = _normalized_source(state, total)
         factors.append(factor)
     out = combine_bosonic_states(factors)
     if len(states) == 1:

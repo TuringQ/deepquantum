@@ -15,7 +15,7 @@ from ..moments import gaussian_marginal
 from ..qmath import align_shape
 from ..state import BosonicState
 from .gkp import _check_calibration, _nearest_grid, gkp_decode
-from .resources.product import _check_size, _prepare_terms, _state_dtype, _validate_budget
+from .resources.product import _check_size, _needs_double, _prepare_terms, _state_dtype, _validate_budget
 from .resources.resource import _check_moments
 
 
@@ -23,8 +23,8 @@ from .resources.resource import _check_moments
 class KnillRecord:
     """Snapshot of a Bell measurement and the single recovery decision.
 
-    All two-axis tensors have shape ``(2,)`` in ``(q, p)`` order and use the
-    circuit's quadrature units.
+    Two-axis tensors have shape ``(2,)`` in ``(q, p)`` order. Readings and
+    displacements use the circuit's quadrature units.
 
     Attributes:
         raw_samples: Measured ``(q_D - q_A1, p_D + p_A1) / sqrt(2)`` outcomes.
@@ -116,7 +116,9 @@ class KnillGKP(nn.Module):
     The data mode and first Bell arm interfere on a balanced beam splitter and
     are measured in ``q`` and ``p`` to determine one joint Pauli correction for
     the second Bell arm. Unmeasured modes retain their relative wire order and
-    correlations. Gradients hold the sampled readings fixed.
+    correlations. Gradients hold the sampled readings fixed. Random readout
+    supports up to ``2**24`` Gaussian terms. Large common offsets, cancellation
+    or complex interference can require double precision.
 
     Args:
         data_wire: Input data mode measured in ``q`` after interference.
@@ -124,7 +126,8 @@ class KnillGKP(nn.Module):
         output_wire: Second Bell arm in the input joint state.
         spacing: Logical grid spacing. Defaults to :math:`\sqrt{\pi\hbar/2}/\kappa`.
         recovery: ``'frame'`` returns pending Pauli bits; ``'active'`` shifts the output arm.
-        max_bytes: Optional bound on one expanded measurement input triple.
+        max_bytes: Optional bound on one expanded measurement input triple,
+            excluding temporaries and autograd storage.
     """
 
     def __init__(
@@ -138,20 +141,26 @@ class KnillGKP(nn.Module):
         max_bytes: int | None = None,
     ) -> None:
         super().__init__()
-        wires = (data_wire, bell_wire, output_wire)
-        if any(type(w) is not int or w < 0 for w in wires) or len(set(wires)) != 3:
-            raise ValueError('Knill wires must be three distinct nonnegative integers')
-        if recovery not in ('frame', 'active'):
-            raise ValueError("recovery must be 'frame' or 'active'")
+        self.data_wire, self.bell_wire, self.output_wire = data_wire, bell_wire, output_wire
+        self.recovery = recovery
+        self._configuration()
         if spacing is not None and (isinstance(spacing, bool) or not isinstance(spacing, (int, float))):
             raise ValueError('spacing must be a real number')
         _validate_budget(max_bytes)
-        self.data_wire, self.bell_wire, self.output_wire = wires
-        self.recovery = recovery
         self.max_bytes = max_bytes
         self._spacing = float(spacing) if spacing is not None else None
         _check_calibration(self.spacing, 1.0)
         self._covariance_units = WeakTensorKeyDictionary()
+
+    def _configuration(self) -> tuple[int, int, int, str]:
+        # Public settings can change between calls. Validate before consuming a sample.
+        wires = self.data_wire, self.bell_wire, self.output_wire
+        if any(type(w) is not int or w < 0 for w in wires) or len(set(wires)) != 3:
+            raise ValueError('Knill wires must be three distinct nonnegative integers')
+        recovery = self.recovery
+        if not isinstance(recovery, str) or recovery not in ('frame', 'active'):
+            raise ValueError("recovery must be 'frame' or 'active'")
+        return (*wires, recovery)
 
     @property
     def spacing(self) -> float:
@@ -187,27 +196,31 @@ class KnillGKP(nn.Module):
     def _run(
         self, state: BosonicState | list[torch.Tensor], *, samples: torch.Tensor | None = None
     ) -> tuple[BosonicState, KnillRecord]:
+        data, a1, a2, recovery = self._configuration()
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
         if isinstance(state, BosonicState):
             input_cov = state.cov
         elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
             input_cov, mean, weight = state
+            if input_cov.ndim not in (2, 3, 4) or weight.ndim not in (1, 2):
+                raise ValueError('Invalid Bosonic covariance or weight rank')
             dim = input_cov.shape[-1]
-            valid_cov = input_cov.ndim in (2, 3, 4) and input_cov.shape[-2] == dim and dim % 2 == 0
-            valid_w = weight.ndim in (1, 2) and weight.shape[-1] > 0
+            valid_cov = input_cov.shape[-2] == dim and dim > 0 and dim % 2 == 0
             valid_m = (mean.ndim in (2, 3, 4) and mean.shape[-2:] == (dim, 1)) or (
                 mean.ndim in (2, 3) and mean.shape[-2:] == (weight.shape[-1], dim)
             )
-            if not (valid_cov and valid_w and valid_m):
+            if not (valid_cov and weight.shape[-1] > 0 and valid_m):
                 raise ValueError('Invalid Bosonic [cov, mean, weight] shape')
-            state = BosonicState(state)
+            try:
+                state = BosonicState(state)
+            except (AssertionError, RuntimeError) as exc:
+                raise ValueError('Invalid Bosonic input shape') from exc
         else:
             raise TypeError('Expected a BosonicState or [cov, mean, weight]')
         previous = self._covariance_units.get(input_cov, units)
         if not all(math.isclose(a, b, rel_tol=1e-14) for a, b in zip(previous, units, strict=True)):
             raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
-        data, a1, a2 = self.data_wire, self.bell_wire, self.output_wire
         n = state.nmode
         if max(data, a1, a2) >= n:
             raise ValueError('Knill wire outside the input state')
@@ -215,9 +228,21 @@ class KnillGKP(nn.Module):
         nterms = state.weight.shape[1]
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')
-        if dtype == torch.cfloat and any(t.is_complex() and t.imag.any() for t in (state.mean, state.weight)):
-            dtype = torch.cdouble
         _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
+        # A finite-precision pi/2 rotation leaks the common q offset into the p readout.
+        mean = state.mean.detach().real
+        common_q = (mean[..., data, 0] + mean[..., a1, 0]).abs().amax().item()
+        if common_q * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
+            raise ValueError('Common q displacement exceeds the precision of the Bell readout')
+        if dtype == torch.cfloat and (
+            common_q * math.sqrt(torch.finfo(torch.float32).eps) > spacing
+            or _needs_double(state.weight)
+            or any(t.is_complex() and t.imag.any() for t in (state.mean, state.weight))
+        ):
+            if state.cov.device.type == 'mps':
+                raise ValueError('This Knill measurement requires a device with float64 support')
+            dtype = torch.cdouble
+            _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
         joint = _prepare_terms(state, dtype)
         if joint[2].detach().sum().real <= _weight_roundoff(joint[2]):
             raise ValueError('Bosonic weight cancellation exceeds the available precision for Bell measurement')
@@ -236,12 +261,18 @@ class KnillGKP(nn.Module):
         for wire in range(out.nmode):
             _check_moments(out, wire)
         new_wire = keep.index(a2)
-        active = self.recovery == 'active'
+        active = recovery == 'active'
         if active:
             displacement = parity.to(out.cov) * spacing
             shift = out.mean.new_zeros(2 * out.nmode, 1)
-            shift[new_wire, 0], shift[out.nmode + new_wire, 0] = displacement.unbind()
-            out = BosonicState([out.cov, out.mean + shift, out.weight], cutoff=out.cutoff)
+            axes = slice(new_wire, None, out.nmode)
+            shift[axes, 0] = displacement
+            mean = out.mean + shift
+            # Check the realized q and p shifts on every component of the output arm.
+            applied = mean[..., axes, 0].real - out.mean[..., axes, 0].real
+            if not torch.allclose(applied, displacement, rtol=math.sqrt(torch.finfo(out.cov.dtype).eps), atol=0):
+                raise ValueError('Active displacement cannot be represented at this precision')
+            out = BosonicState([out.cov, mean, out.weight], cutoff=out.cutoff)
             delta = torch.zeros_like(parity)
         else:
             displacement = out.cov.new_zeros(2)
@@ -254,7 +285,7 @@ class KnillGKP(nn.Module):
             syndrome=residual,
             peak_index=peak,
             parity=parity,
-            recovery=self.recovery,
+            recovery=recovery,
             feedback_applied=active,
             displacement=displacement,
             frame_delta=delta,

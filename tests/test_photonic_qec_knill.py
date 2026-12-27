@@ -244,23 +244,24 @@ def test_output_wire_spectators_and_continuation(data, a1, a2, keep):
     assert tail()[0].shape[-2:] == (6, 6)
 
 
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_knill_midpoints(dtype):
+    ec = qec.KnillGKP(0, 1, 2, spacing=math.sqrt(2))
+    cov = torch.eye(6, dtype=dtype) / 2
+    state = [cov, cov.new_zeros(6, 1), cov.new_ones(1)]
+    ties = cov.new_tensor([-0.5, 0.5])
+    eps = torch.finfo(dtype).eps
+    for offset, expected in [(-eps, [-1, 0]), (0, [0, 1]), (eps, [0, 1])]:
+        _, rec = ec._run(state, samples=ties + offset)
+        assert rec.peak_index.tolist() == expected
+    with pytest.raises(ValueError, match='parity'):
+        qec.KnillGKP(0, 1, 2, spacing=eps / 4)._run(state, samples=ties)
+
+
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('hbar,kappa', [(1.0, 2**-0.5), (2.0, 2**-0.5), (2.0, 0.5)])
 @pytest.mark.parametrize('double_cov', [True, False])
-def test_knill_midpoints_units_and_mixed_precision(device, hbar, kappa, double_cov):
-    if device == 'cpu' and (hbar, kappa) == (1.0, 2**-0.5):
-        dtype = torch.double if double_cov else torch.float32
-        ec_tie = qec.KnillGKP(0, 1, 2, spacing=math.sqrt(2))
-        cov_tie = torch.eye(6, dtype=dtype) / 2
-        st_tie = [cov_tie, cov_tie.new_zeros(6, 1), cov_tie.new_ones(1)]
-        ties = cov_tie.new_tensor([-0.5, 0.5])
-        eps = torch.finfo(dtype).eps
-        for offset, expected in [(-eps, [-1, 0]), (0, [0, 1]), (eps, [0, 1])]:
-            _, rec = ec_tie._run(st_tie, samples=ties + offset)
-            assert rec.peak_index.tolist() == expected
-        with pytest.raises(ValueError, match='parity'):
-            qec.KnillGKP(0, 1, 2, spacing=eps / 4)._run(st_tie, samples=ties)
-
+def test_knill_units_and_mixed_precision(device, hbar, kappa, double_cov):
     dqp.set_hbar(hbar)
     dqp.set_kappa(kappa)
     spacing = math.sqrt(math.pi * hbar / 2) / kappa
@@ -276,12 +277,45 @@ def test_knill_midpoints_units_and_mixed_precision(device, hbar, kappa, double_c
     torch.testing.assert_close(state, before)
 
     if not double_cov:
-        out32, rec32 = qec.KnillGKP(0, 1, 2, recovery='active')([cov, cov.new_zeros(6, 1), cov.new_ones(1)])
+        with torch.random.fork_rng(devices=[cov.device] if cov.is_cuda else []):
+            out32, rec32 = qec.KnillGKP(0, 1, 2, recovery='active')([cov, cov.new_zeros(6, 1), cov.new_ones(1)])
         assert rec32.raw_samples.dtype == out32.cov.dtype == torch.float32
 
 
+def test_common_displacement_preserves_bell_readings():
+    # A common q offset cancels in q_D - q_A1 and cannot affect the p sum.
+    vacuum = dqp.BosonicState('vac', nmode=3)
+    shifted = dqp.BosonicState('vac', nmode=3).float()
+    shifted.mean[0, 0, :2, 0] = 2e7
+    ec = qec.KnillGKP(0, 1, 2)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(14)
+        _, reference = ec(vacuum)
+        torch.default_generator.manual_seed(14)
+        _, record = ec(shifted)
+    torch.testing.assert_close(record.raw_samples, reference.raw_samples, atol=1e-8, rtol=0, check_dtype=False)
+    torch.testing.assert_close(record.parity, reference.parity)
+    with pytest.raises(MemoryError, match='measurement'):
+        qec.KnillGKP(0, 1, 2, max_bytes=399)(shifted)
+    shifted.mean[0, 0, :2, 0] = 2e8
+    with pytest.raises(ValueError, match='precision'):
+        ec(shifted)
+
+
+def test_active_displacement_matches_output():
+    state = dqp.BosonicState('vac', nmode=3).float()
+    state.mean[0, 0, 2, 0] = 1e8
+    ec = qec.KnillGKP(0, 1, 2, recovery='active')
+    raw = torch.tensor([1.3, 0.0])
+    with pytest.raises(ValueError, match='displacement'):
+        ec._run(state, samples=raw)
+    out, rec = ec._run(state.double(), samples=raw)
+    assert rec.parity.tolist() == [1, 0]
+    torch.testing.assert_close(out.mean.flatten().real - state.mean[0, 0, [2, 5], 0].real, rec.displacement)
+
+
 @pytest.mark.parametrize('rank', [2, 3, 4])
-def test_knill_snapshot_units_and_pickle(rank):
+def test_knill_snapshot_units(rank):
     ec = qec.KnillGKP(0, 1, 2, spacing=2.0)
     cov = torch.eye(6, dtype=torch.double).reshape((1,) * (rank - 2) + (6, 6)) / 2
     tensors = [cov, torch.zeros(6, 1), torch.ones(1)]
@@ -298,22 +332,22 @@ def test_knill_snapshot_units_and_pickle(rank):
         with pytest.raises(ValueError, match='units changed'):
             ec(prior)
 
-    if rank == 2:
-        dqp.set_hbar(1.0)
-        active = qec.KnillGKP(0, 1, 2, recovery='active')
-        state = dqp.BosonicState('vac', nmode=3, cutoff=13)
-        with torch.random.fork_rng(devices=[]):
-            torch.default_generator.manual_seed(73)
-            first, first_rec = active(state)
-            restored = pickle.loads(pickle.dumps(active))
-            torch.default_generator.manual_seed(73)
-            second, second_rec = restored([state.cov, state.mean, state.weight])
-            assert first.cutoff == 13 and second.cutoff == 5
-            torch.testing.assert_close(second.mean, first.mean)
-            torch.testing.assert_close(second_rec.samples, first_rec.samples)
+
+def test_knill_pickle():
+    active = qec.KnillGKP(0, 1, 2, recovery='active')
+    state = dqp.BosonicState('vac', nmode=3, cutoff=13)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(73)
+        first, first_rec = active(state)
+        restored = pickle.loads(pickle.dumps(active))
+        torch.default_generator.manual_seed(73)
+        second, second_rec = restored([state.cov, state.mean, state.weight])
+        assert first.cutoff == 13 and second.cutoff == 5
+        torch.testing.assert_close(second.mean, first.mean)
+        torch.testing.assert_close(second_rec.samples, first_rec.samples)
 
 
-def test_knill_density_covariance_and_input_guards():
+def test_knill_output_uncertainty():
     def out_cov(st):
         cir = dqp.QumodeCircuit(st.nmode, st)
         cir()
@@ -333,6 +367,18 @@ def test_knill_density_covariance_and_input_guards():
     with pytest.raises(ValueError, match='amp_cutoff'):
         ec._run(spectator_bad, samples=torch.zeros(2))
 
+
+@pytest.mark.parametrize('variance,cross', [(1000.0, 1000.0), (128.0, 127.9996)])
+def test_knill_rejects_correlated_output_below_uncertainty(variance, cross):
+    cov = torch.eye(6, dtype=torch.float32) / 2
+    cov[2::3, 2::3] = cov.new_tensor([[variance, cross], [cross, variance]])
+    assert torch.linalg.det(cov[2::3, 2::3].double()) < 0.25
+    with pytest.raises(ValueError, match='covariance'):
+        qec.KnillGKP(0, 1, 2)._run([cov, cov.new_zeros(6, 1), cov.new_ones(1)], samples=cov.new_zeros(2))
+
+
+def test_knill_conditional_density():
+    ec = qec.KnillGKP(0, 1, 2)
     with pytest.raises(ValueError, match='density'):
         ec._run(_input('0', 'qunaught_bs', amp_cutoff=0.005), samples=torch.tensor([2.5, -2.0]))
     neg_q = torch.zeros(2, 6)
@@ -360,12 +406,20 @@ def test_knill_density_covariance_and_input_guards():
     tail_out, _ = ec._run(vac3, samples=torch.tensor([12.0, 0.0]))
     torch.testing.assert_close(tail_out.weight, torch.ones(1, 1, dtype=torch.cdouble))
 
+
+def test_knill_invalid_inputs_before_sampling():
+    ec = qec.KnillGKP(0, 1, 2)
     oversized = dqp.BosonicState('vac', nmode=3)
     oversized.weight = oversized.weight.expand(1, 2**24 + 1)
     with pytest.raises(ValueError, match='16777216'):
         qec.KnillGKP(0, 1, 2, max_bytes=1)(oversized)
 
     rng = torch.random.get_rng_state()
+    for field, value in [('recovery', 'frmae'), ('output_wire', 0), ('bell_wire', -1)]:
+        changed = qec.KnillGKP(0, 1, 2)
+        setattr(changed, field, value)
+        with pytest.raises(ValueError, match='recovery|wire'):
+            changed(dqp.BosonicState('vac', nmode=3))
     for wires in [(0, 1, 1), (-1, 1, 2), (0, True, 2), (0, 1.5, 2)]:
         with pytest.raises(ValueError, match='wire'):
             qec.KnillGKP(*wires)
@@ -379,6 +433,8 @@ def test_knill_density_covariance_and_input_guards():
     with pytest.raises(ValueError, match='wire'):
         ec(dqp.BosonicState('vac', nmode=2))
     for bad in (
+        [torch.tensor(0.0), torch.zeros(6, 1), torch.ones(1)],
+        [torch.eye(6), torch.zeros(1, 6), torch.tensor(1.0)],
         [torch.eye(7), torch.zeros(7, 1), torch.ones(1)],
         [torch.eye(6).view(2, 3, 6), torch.zeros(1, 1, 6), torch.ones(1)],
         [torch.eye(6), torch.zeros(1, 2, 3), torch.ones(1)],

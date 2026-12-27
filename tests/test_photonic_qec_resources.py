@@ -162,7 +162,7 @@ def test_trainable_damping_and_resource_gradients(device):
     )
 
 
-def test_resource_validation_and_truncation(monkeypatch):
+def test_resource_validation():
     invalid = [
         ('foo', {'epsilon': 0.2}, 'label'),
         ((0.2,), {'epsilon': 0.2}, 'label|theta'),
@@ -184,6 +184,9 @@ def test_resource_validation_and_truncation(monkeypatch):
     if torch.cuda.is_available():
         with pytest.raises(ValueError, match='device'):
             prepare_gkp((torch.tensor(0.2, device='cuda'), torch.tensor(0.1)), epsilon=0.3)
+
+
+def test_resource_truncation():
     for diff in (False, True):
         with pytest.raises(ValueError, match='normalization'):
             prepare_gkp('1', epsilon=torch.tensor(0.32, requires_grad=diff), amp_cutoff=0.5)
@@ -192,7 +195,12 @@ def test_resource_validation_and_truncation(monkeypatch):
             prepare_gkp(label, epsilon=epsilon, amp_cutoff=cutoff)
         assert _moments(prepare_gkp(label, epsilon=epsilon, amp_cutoff=1e-10))[0].det() >= 0.25
 
+
+def test_resource_damping_and_unit_limits(monkeypatch):
     torch.set_default_dtype(torch.float)
+    for label, damping in [('0', 1e-8), ('qunaught', torch.finfo(torch.float32).tiny)]:
+        with pytest.raises(MemoryError, match='grid'):
+            prepare_gkp(label, epsilon=damping, max_bytes=1024)
     eps = torch.tensor(100.0, requires_grad=True)
     assert torch.isfinite(torch.autograd.grad(prepare_gkp('qunaught', epsilon=eps).mean.real.sum(), eps)[0])
     monkeypatch.setattr(dqp, 'kappa', 1e25)
@@ -276,7 +284,7 @@ def _check_product(left, right):
         torch.testing.assert_close(joint.mean[0, k], mean[order].cdouble(), atol=0, rtol=0)
 
 
-def test_join_modes_and_memory_limits():
+def test_join_mode_order_and_correlations():
     circuit = dqp.QumodeCircuit(2, 'vac', backend='bosonic', cutoff=9)
     circuit.s2([0, 1], r=0.4, theta=0.3)
     correlated = dqp.BosonicState(circuit(), cutoff=9)
@@ -293,6 +301,21 @@ def test_join_modes_and_memory_limits():
     )
     _check_product(distinct, prepare_gkp('0', epsilon=0.32, amp_cutoff=0.1).float())
 
+
+def test_join_signed_weight_normalization():
+    torch.set_default_dtype(torch.float32)
+    cat = dqp.CatState(0.0025, math.pi / 4, p=1)
+    bell = gkp_bell(epsilon=0.32, amp_cutoff=0.1)
+    joint = join_modes(cat, bell)
+    # Sum in double precision so cancellation cannot mask a loss of normalization.
+    expected = cat.weight.cdouble().sum() * bell.weight.cdouble().sum()
+    torch.testing.assert_close(joint.weight.cdouble().sum(), expected, rtol=1e-5, atol=0)
+    # The expanded three-mode tensors fit in single precision only.
+    with pytest.raises(MemoryError, match='joint'):
+        join_modes(cat, bell, max_bytes=200 * joint.weight.numel())
+
+
+def test_join_input_validation_and_independence():
     state = prepare_gkp('qunaught', epsilon=0.32, amp_cutoff=0.1)
     single = join_modes(state)
     original = single.weight.clone()
@@ -314,6 +337,8 @@ def test_join_modes_and_memory_limits():
     with pytest.raises(ValueError, match='after tensor product'):
         join_modes(huge, huge)
 
+
+def test_qec_memory_limits():
     one, three = dqp.BosonicState('vac', nmode=1), dqp.BosonicState('vac', nmode=3)
     assert join_modes(one, one, max_bytes=208).nmode == 2
     for label in ('0', 'qunaught'):

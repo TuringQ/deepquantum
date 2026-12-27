@@ -21,12 +21,17 @@ def _check_moments(state: BosonicState, wire: int) -> None:
     weights = state.weight[0] / state.weight[0].sum()
     delta = mean - (weights[:, None] * mean).sum(0)
     moment = (weights[:, None, None] * (cov + delta[:, :, None] * delta[:, None, :])).sum(0).real
+    eps = torch.finfo(moment.dtype).eps
+    # Only the 2x2 moment needs higher precision for the determinant.
+    if moment.device.type != 'mps':
+        moment = moment.double()
     vacuum = dqp.hbar / (4 * dqp.kappa**2)
     qq, pp = moment.diagonal() / vacuum
     qp = moment[0, 1] / vacuum
     det = qq * pp - qp.square()
-    tol = 64 * torch.finfo(moment.dtype).eps * (1 + (qq * pp).abs() + qp.square())
-    if not (torch.isfinite(det) & (qq > 0) & (pp > 0) & (det >= 1 - tol)):
+    # Strong correlations must not make the uncertainty bound vacuous.
+    tol = (64 * eps * (1 + (qq * pp).abs() + qp.square())).clamp_max(math.sqrt(eps))
+    if not (torch.isfinite(det) & (qq > 0) & (pp > 0) & (det > 0) & (det >= 1 - tol)):
         raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
 
 
@@ -36,6 +41,8 @@ def _check_grid_size(epsilon: torch.Tensor, threshold: torch.Tensor, qunaught: b
     else:
         decay = (-2 * epsilon.detach()).exp()
         extent = (-4 / math.pi * threshold.log() * (1 + decay) / (1 - decay)).sqrt().ceil()
+    if not torch.isfinite(extent):
+        raise MemoryError('GKP grid exceeds the addressable range for this epsilon and amp_cutoff')
     radius = int(extent.item())
     _check_size(1, (2 * radius + 1) ** 2, epsilon.dtype, max_bytes, stage='GKP grid')
     return radius
