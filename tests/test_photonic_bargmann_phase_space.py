@@ -10,7 +10,7 @@ from scipy.special import eval_genlaguerre, eval_hermite, gammaln
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic import phase_space
+from deepquantum.photonic import bargmann, phase_space
 
 PI = math.pi
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
@@ -159,7 +159,7 @@ def test_thermal_state():
 
 
 @all_units
-@pytest.mark.parametrize(('n', 'atol'), [(1, 1e-14), (2, 1e-14), (3, 1e-14), (10, 1e-13), (20, 1e-10)])
+@pytest.mark.parametrize(('n', 'atol'), [(1, 1e-14), (2, 1e-14), (3, 1e-14), (10, 1e-13), (20, 1e-13)])
 def test_fock_states(n, atol):
     s = vacuum_std()
     state = dqp.BargmannState([n]).to(torch.double)
@@ -174,6 +174,117 @@ def test_fock_states(n, atol):
         norm = math.exp(-n * math.log(2) - gammaln(n + 1)) / (math.sqrt(2 * PI) * s)
         expected = torch.as_tensor(eval_hermite(n, y) ** 2 * np.exp(-(y**2)) * norm)
         torch.testing.assert_close(values, expected, atol=1e-13 / s, rtol=0)
+
+
+def hermite_wavefunction(n, grid):
+    """Evaluate a number-state wavefunction by the stable recurrence of normalized Hermite functions."""
+    s = vacuum_std()
+    y = grid / (math.sqrt(2) * s)
+    values = [torch.exp(-(y**2) / 2) * (2 * PI * s**2) ** -0.25]
+    values.append(math.sqrt(2) * y * values[0])
+    for k in range(1, n):
+        values.append(math.sqrt(2 / (k + 1)) * y * values[k] - math.sqrt(k / (k + 1)) * values[k - 1])
+    return values[n]
+
+
+def number_wigner(m, n, x, p):
+    """Evaluate the Wigner function of |m><n| for m <= n with normalized Laguerre functions."""
+    s = vacuum_std()
+    r2 = (x**2 + p**2) / s**2
+    order = n - m
+    # Include the power, the Gaussian and the factorials in the recurrence to keep every value of order one.
+    values = [torch.exp(-r2 / 2 + order / 2 * torch.log(r2 + 1e-300) - math.lgamma(order + 1) / 2)]
+    for k in range(m):
+        previous = values[k - 1] * math.sqrt(k * (k + order)) if k else 0
+        step = (2 * k + 1 + order - r2) * values[k] - previous
+        values.append(step / math.sqrt((k + 1) * (k + 1 + order)))
+    phase = torch.exp(1j * order * torch.atan2(p + 0 * x, x + 0 * p))
+    return (-1) ** m * values[m] * phase / (2 * PI * s**2)
+
+
+@pytest.mark.parametrize('photonic_units', [UNITS[1], UNITS[3]], indirect=True, ids=str)
+@pytest.mark.parametrize('n', [40, 59, 60, 100])
+def test_high_photon_numbers(n):
+    s = vacuum_std()
+    width = 24 * s
+    x = torch.linspace(-width, width, 81, dtype=torch.double)
+    expected = number_wigner(n, n, x[:, None], x).real
+    # The reference reproduces the parity at the origin.
+    assert expected[40, 40].item() == pytest.approx((-1) ** n / (2 * PI * s**2), rel=1e-12)
+    probability = hermite_wavefunction(n, x) ** 2
+    ket = dqp.BargmannState([n]).to(torch.double)
+    for state in (ket, ket.to_dm()):
+        wigner = state.wigner(0, width, width, 81, plot=False, normalize=False)[0]
+        torch.testing.assert_close(wigner, expected, atol=1e-13 / s**2, rtol=0)
+        for phi in (0.0, 1.1):
+            values = state.marginal(0, phi, width, 81, plot=False)[0]
+            torch.testing.assert_close(values, probability, atol=1e-13 / s, rtol=0)
+            assert values.min() > -1e-15 / s
+
+
+def test_superposition_of_even_and_odd_photon_numbers():
+    amplitudes = {0: 0.3, 7: 0.4j, 20: 0.2 + 0.1j, 41: -0.5, 60: 0.6 - 0.2j}
+    tensor = torch.zeros(1, 61, dtype=torch.cdouble)
+    for n, amplitude in amplitudes.items():
+        tensor[0, n] = amplitude
+    ket = dqp.BargmannState(tensor, nmode=1)
+    x = torch.linspace(-13, 13, 53, dtype=torch.double)
+    expected = 0
+    for m, left in amplitudes.items():
+        for n, right in amplitudes.items():
+            if m <= n:
+                term = left * np.conj(right) * number_wigner(m, n, x[:, None], x)
+                expected = expected + (1 if m == n else 2) * term.real
+    for state in (ket, ket.to_dm()):
+        wigner = state.wigner(0, 13, 13, 53, plot=False, normalize=False)[0]
+        torch.testing.assert_close(wigner, expected, atol=1e-13, rtol=0)
+        for phi in (0.0, 0.7, PI / 2):
+            waves = [a * np.exp(-1j * n * phi) * hermite_wavefunction(n, x) for n, a in amplitudes.items()]
+            values = state.marginal(0, phi, 13, 53, plot=False)[0]
+            torch.testing.assert_close(values, sum(waves).abs() ** 2, atol=1e-13, rtol=0)
+
+
+def test_high_photon_numbers_after_loss_and_squeezing():
+    x = torch.linspace(-12, 12, 49, dtype=torch.double)
+    cir = dq.QumodeCircuit(1, dqp.BargmannState([40]).to(torch.double).to_dm(), backend='bargmann', den_mat=True)
+    cir.loss_t(0, double(0.7))
+    lossy = cir()
+    weights = [math.comb(40, k) * 0.7**k * 0.3 ** (40 - k) for k in range(41)]
+    expected = sum(w * number_wigner(k, k, x[:, None], x).real for k, w in enumerate(weights))
+    torch.testing.assert_close(lossy.wigner(0, 12, 12, 49, False, normalize=False)[0], expected, atol=1e-13, rtol=0)
+    expected = sum(w * hermite_wavefunction(k, x) ** 2 for k, w in enumerate(weights))
+    torch.testing.assert_close(lossy.marginal(0, 0.4, 12, 49, False)[0], expected, atol=1e-13, rtol=0)
+    # A rotated squeezed state has correlated quadratures and uses the two-dimensional path.
+    cir = dq.QumodeCircuit(1, dqp.BargmannState([50]).to(torch.double), backend='bargmann')
+    cir.s(0, double(0.5), double(0.9))
+    state = cir()
+    gate = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    gate.s(0, double(0.5), double(0.9))
+    symplectic = gate.get_symplectic().double().reshape(2, 2)
+    points = torch.linalg.solve(symplectic, torch.stack(torch.meshgrid(x, x, indexing='ij')).reshape(2, -1))
+    expected = number_wigner(50, 50, points[0], points[1]).real.reshape(49, 49)
+    torch.testing.assert_close(state.wigner(0, 12, 12, 49, False, normalize=False)[0], expected, atol=1e-13, rtol=0)
+    scale = torch.linalg.vector_norm(symplectic[0])
+    expected = hermite_wavefunction(50, x / scale) ** 2 / scale
+    for source in (state, state.to_dm()):
+        torch.testing.assert_close(source.marginal(0, 0.0, 12, 49, False)[0], expected, atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize('photons', [(8, 8), (12, 12), (20, 3)])
+def test_interference_of_many_photons(photons):
+    m, n = photons
+    cir = dq.QumodeCircuit(2, dqp.BargmannState([m, n]).to(torch.double), backend='bargmann')
+    cir.bs([0, 1], double([PI / 4, 0.3]))
+    # The reduced state is diagonal with the squared elements of an orthogonal rotation.
+    order = torch.arange(m + n, dtype=torch.double)
+    step = torch.sqrt((order + 1) * (m + n - order)) * PI / 4
+    weights = torch.linalg.matrix_exp(torch.diag(step, -1) - torch.diag(step, 1))[:, m] ** 2
+    x = torch.linspace(-9, 9, 37, dtype=torch.double)
+    state = cir()
+    expected = sum(w * number_wigner(k, k, x[:, None], x).real for k, w in enumerate(weights))
+    torch.testing.assert_close(state.wigner(0, 9, 9, 37, False, normalize=False)[0], expected, atol=1e-10, rtol=0)
+    expected = sum(w * hermite_wavefunction(k, x) ** 2 for k, w in enumerate(weights))
+    torch.testing.assert_close(state.marginal(0, 0.4, 9, 37, False)[0], expected, atol=1e-10, rtol=0)
 
 
 def test_fock_superposition_matches_fock_backend():
@@ -418,6 +529,22 @@ def test_lost_branch_raises():
             getattr(state.to_dm(), method)(0, plot=False)
 
 
+def test_unreliable_polynomials_raise(monkeypatch):
+    # The two derivative variables act on the same mode. This antisymmetric combination cancels completely.
+    n = 10
+    coeff = torch.zeros(1, 1, n + 1, n + 1, dtype=torch.cdouble)
+    for k in range(n + 1):
+        coeff[0, 0, k, n - k] = (-1) ** k * math.sqrt(math.comb(n, k) / 2**n)
+    mat_a = torch.tensor([[0, 1, 1 + 1e-9], [1, 0, 0], [1 + 1e-9, 0, 0]], dtype=torch.cdouble).reshape(1, 1, 3, 3)
+    state = dqp.BargmannState(dqp.BargmannPolyExp(mat_a, torch.zeros(1, 1, 3, dtype=torch.cdouble), coeff))
+    for method in ('wigner', 'marginal'):
+        with pytest.raises(ValueError, match='six digits'):
+            getattr(state, method)(0, npoints=3, plot=False)
+    monkeypatch.setitem(bargmann._memory_limits, torch.device('cpu'), 10**6)
+    with pytest.raises(MemoryError, match='set_bargmann_memory_limit'):
+        dqp.BargmannState([30]).wigner(0, npoints=3, plot=False)
+
+
 def test_small_event_probability_keeps_relative_precision():
     cir = dq.QumodeCircuit(2, 'vac', backend='gaussian', cutoff=4)
     cir.s2([0, 1], 1e-3)
@@ -428,6 +555,9 @@ def test_small_event_probability_keeps_relative_precision():
     x, p, wigner = readout(state)
     expected = readout(dqp.BargmannState([3]).to(torch.double))[2]
     torch.testing.assert_close(wigner / probability, expected, atol=1e-10, rtol=0)
+    # Grid normalization has no absolute threshold for the event probability.
+    normalized = state.wigner(0, 9, 9, 121, plot=False)
+    torch.testing.assert_close(normalized[0, 60, 60], double(-1 / (2 * PI * vacuum_std() ** 2)), rtol=1e-9, atol=0)
 
 
 # Derivatives
@@ -468,6 +598,19 @@ def test_gate_gradients(photons):
         return state.wigner(1, **small), marginal_values(state)
 
     assert torch.autograd.gradcheck(values, tuple(double(x, True) for x in (0.5, 0.7, 0.6, 0.3, 0.8, 0.2)))
+
+
+def test_high_photon_number_gradients():
+    def values(r, theta, d):
+        cir = dq.QumodeCircuit(1, dqp.BargmannState([12]), backend='bargmann')
+        cir.s(0, r, theta)
+        cir.d(0, d, double(0.3))
+        state = cir()
+        return state.wigner(0, **small), marginal_values(state), marginal_values(state.to_dm())
+
+    # Zero squeezing also has zero couplings between some variables.
+    for r in (0.0, 0.3):
+        assert torch.autograd.gradcheck(values, tuple(double(x, True) for x in (r, 0.4, 0.5)))
 
 
 def test_gradients_where_correlations_vanish():
@@ -546,6 +689,27 @@ def test_batch_dtype_and_device(device, dtype):
             single = cir(data=data[i])
             torch.testing.assert_close(single.wigner(0, 4, 5, [11, 13], plot=False, normalize=False)[0], wigner[i])
             torch.testing.assert_close(single.marginal(0, 0.3, 4, 17, plot=False)[0], marginal[i])
+
+
+def test_grid_normalization_requires_a_positive_sum():
+    vacuum, one = dqp.BargmannState('vac'), dqp.BargmannState([1])
+    zero = dqp.BargmannState(dqp.BargmannPolyExp(vacuum.mat_a, vacuum.vec_b, 0 * vacuum.coeff_c))
+    far = {'xrange': [40, 42], 'prange': [40, 42], 'npoints': 11, 'plot': False}
+    window = {'xrange': 0.4, 'prange': 0.4, 'npoints': 11, 'plot': False}
+    for state, grid in ((vacuum, far), (zero, window), (one, window)):
+        with pytest.raises(ValueError, match='normalize=False'):
+            state.wigner(0, **grid)
+        assert torch.isfinite(state.wigner(0, normalize=False, **grid)).all()
+    origin = -1 / (2 * PI * vacuum_std() ** 2)
+    assert one.wigner(0, normalize=False, **window)[0, 5, 5].item() == pytest.approx(origin, rel=1e-6)
+    assert one.wigner(0, 8, 8, 81, plot=False)[0, 40, 40].item() == pytest.approx(origin, rel=1e-6)
+    # One invalid entry is enough to reject a batch.
+    tensor = torch.zeros(2, 2, dtype=torch.cdouble)
+    tensor[0, 0] = tensor[1, 1] = 1
+    batch = dqp.BargmannState(tensor, nmode=1)
+    with pytest.raises(ValueError, match='every batch entry'):
+        batch.wigner(0, **window)
+    torch.testing.assert_close(batch.wigner(0, 8, 8, 81, plot=False).sum((1, 2)) * 0.04, double([1.0, 1.0]))
 
 
 def test_ranges_and_cutoff_do_not_affect_the_state():

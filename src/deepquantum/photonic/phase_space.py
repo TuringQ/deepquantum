@@ -24,8 +24,14 @@ and the probability density for one quadrature :math:`r=x\cos\phi+p\sin\phi`. Ea
         \frac{(\nu_jd_j)^a}{\sqrt{a!}},
 
 so the :math:`y` derivatives reduce to one set of coefficients per term, independent of the grid.
-The scale :math:`\nu_j^2=1/(2P_{jj})` turns the polynomials times the Gaussian into orthonormal Hermite functions,
-which avoids the cancellation of a monomial expansion.
+The scale :math:`\nu_j^2=1/(2\operatorname{Re}P_{jj})` turns the polynomials times the Gaussian into orthonormal
+Hermite functions, whose coefficients are bounded by the norm of the Wigner function.
+
+**Stable coefficients.** Applying the derivatives along :math:`x` and :math:`p` in turn passes through values of order
+:math:`2^n` for a Fock state :math:`\ket n`, because each direction mixes the ket and bra variables. The combinations
+:math:`x\pm ip` separate them, as for the Laguerre functions of the matrix elements :math:`\ket m\bra n`. Coefficients
+are therefore formed for :math:`x\pm ip` and mapped to :math:`(x,p)` by one orthogonal matrix for each total order.
+The density of one quadrature uses the same coefficients and integrates the conjugate quadrature analytically.
 
 **Exponents.** The coefficient, the overlap of ket and bra and the interference of distant peaks contribute large
 exponents of both signs. Their sum is bounded, so it is formed before taking the exponential.
@@ -33,22 +39,24 @@ exponents of both signs. Their sum is bounded, so it is formed before taking the
 
 import math
 from collections.abc import Callable
+from functools import lru_cache
 from operator import index
 from typing import Any
 
 import torch
 from torch.autograd import forward_ad
-from torch.nn import functional
 from torch.utils.checkpoint import checkpoint
 
 import deepquantum.photonic as dqp
 
 from ..utils import _validation_values
-from .bargmann import BargmannPolyExp, _fock_coefficients, _moment_kernel
+from .bargmann import BargmannPolyExp, _fock_coefficients, _kernel_capacity, _moment_kernel
 from .utils import _chunk_capacity
 
 # A block of pairs below this size is evaluated without looking for negligible terms.
 _MIN_SCREENED_TERMS = 1024
+# Orders contracted together. A block balances the working memory and the size of the matrix products.
+_ORDER_BLOCK = 32
 
 
 def phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
@@ -70,7 +78,11 @@ def quadrature_density(kernel: BargmannPolyExp, den_mat: bool, wire: int, phi: A
     phase = torch.exp(1j * phi)
     if not den_mat and kernel.nfree == 1:
         return _pure_density(kernel, phase, grid)
-    return _phase_space_sum(kernel, den_mat, wire, torch.stack([phase, phase.conj()]).unsqueeze(-1), (grid,))
+    sources = torch.stack([phase, phase.conj()]).unsqueeze(-1)
+    if kernel.naux:
+        # Stable polynomial coefficients also need the conjugate quadrature, which is integrated out.
+        sources = torch.cat([sources, sources * torch.tensor([[1j], [-1j]], device=grid.device)], dim=-1)
+    return _phase_space_sum(kernel, den_mat, wire, sources, (grid,))
 
 
 def wigner_function(
@@ -93,7 +105,7 @@ def _pure_density(kernel: BargmannPolyExp, phase: torch.Tensor, grid: torch.Tens
 
     Contracting :math:`w` with the ket gives the same form of generating function as for a density.
     """
-    s0 = _vacuum_std()
+    s0, rounding = _vacuum_std(), []
     ket, scale = kernel._unit_terms()
     turn = phase.conj()
     rows = torch.stack([turn**2, 2 * s0 * turn, 2 * s0 * turn, 2 * s0**2 + 0 * turn])
@@ -106,11 +118,13 @@ def _pure_density(kernel: BargmannPolyExp, phase: torch.Tensor, grid: torch.Tens
     def amplitude(index: torch.Tensor) -> torch.Tensor:
         # Free variables are the ket variable, w and the source, followed by the auxiliaries.
         joint = _select_terms(ket, index).tensor_product(projection)
-        terms = _GaussianTerms(*joint._integrate([(0, 1)]), scale[:, index])
+        terms = _GaussianTerms(*joint._integrate([(0, 1)]), scale[:, index], rounding)
         return torch.view_as_real(terms.evaluate((grid,), real=False))
 
     index, inputs = torch.arange(ket.nlin, device=grid.device), (ket.mat_a, ket.vec_b, ket.coeff_c, phase)
-    return _sum_blocks(amplitude, index, _block_size(ket, True, (grid,)), inputs).square().sum(-1)
+    values = _sum_blocks(amplitude, index, _block_size(ket, True, (grid,)), inputs)
+    _check_rounding(rounding)
+    return values.square().sum(-1)
 
 
 def _phase_space_sum(
@@ -145,13 +159,13 @@ def _phase_space_sum(
             pairs = _regroup_terms(pairs, shape)._scale_terms(torch.where(left == right, 1, 2).expand(shape))
             return pairs, scale[:, left] + scale[:, right]
 
-    s0 = _vacuum_std()
+    s0, rounding = _vacuum_std(), []
 
     def gaussians(index: torch.Tensor, source: BargmannPolyExp) -> '_GaussianTerms':
         density, log_scale = take(index, source)
         moment = _moment_kernel(density, [wire])
         generating, exponent, prefactor = moment._integrate([(2 + j, 2 + j + nmode) for j in range(nmode)])
-        return _GaussianTerms(_quadrature_sources(generating, sources, s0), exponent, prefactor, log_scale)
+        return _GaussianTerms(_quadrature_sources(generating, sources, s0), exponent, prefactor, log_scale, rounding)
 
     def density(index: torch.Tensor) -> torch.Tensor:
         return gaussians(index, unit).evaluate(grids)
@@ -164,7 +178,21 @@ def _phase_space_sum(
     if silent is not None and len(silent) and _tracks_derivatives(kernel.coeff_c):
         # Terms with zero coefficients add exact zeros to the values, but not to the derivatives.
         values = values + _sum_blocks(density, silent, block, inputs)
+    _check_rounding(rounding)
     return values
+
+
+def _check_rounding(rounding: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    """Reject polynomial coefficients whose cancellation leaves fewer than about six digits."""
+    if not rounding:
+        return
+    error, size = (torch.stack(x) for x in zip(*rounding, strict=True))
+    with _validation_values(error.sum(0) - 1e-6 * size.amax(0)) as (excess, _):
+        if bool((excess > 0).any()):
+            raise ValueError(
+                'The interference of many photons in several modes cancels to less than about six digits in '
+                'double precision, so the phase-space values would be unreliable'
+            )
 
 
 def _tracks_derivatives(tensor: torch.Tensor) -> bool:
@@ -261,16 +289,99 @@ def _regroup_terms(kernel: BargmannPolyExp, shape: tuple[int, int]) -> BargmannP
     return BargmannPolyExp._from_tensors(*tensors, kernel.aux_sizes)
 
 
-def _lower_axes(coeff_c: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-    r"""Apply :math:`c_k\mapsto\sum_j w_j\sqrt{k_j+1}\,c_{k+e_j}` to the auxiliary axes after two leading axes."""
-    total = torch.zeros_like(coeff_c)
+def _hermite_functions(argument: torch.Tensor, factor: torch.Tensor, size: int) -> torch.Tensor:
+    r"""Multiply :math:`\mathrm{He}_a(z)/\sqrt{a!}` by a Gaussian factor and stack the orders after two leading axes."""
+    values = [factor]
+    if size > 1:
+        values.append(argument * factor)
+    for a in range(1, size - 1):
+        values.append((argument * values[a] - math.sqrt(a) * values[a - 1]) / math.sqrt(a + 1))
+    return torch.stack(values, dim=2)
+
+
+def _contract_orders(
+    source: torch.Tensor, scaled: torch.Tensor, values: torch.Tensor, size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contract the auxiliaries with a Gaussian times all orders of one or two linear forms.
+
+    Multiplying the Gaussian by a linear form raises its coefficient tensor, which equals lowering the
+    coefficients of the state. With two forms, raise one side and lower the other before one contraction.
+
+    Returns:
+        The coefficients and an estimate of the norm of their rounding errors for each term. Several
+        auxiliaries that couple to the same quadrature can give large contributions with opposite signs, so
+        the estimate follows the same steps with the magnitudes of all contributions.
+    """
+    batch, m = scaled.shape[:2]
+    # Stacking the raised tensors briefly needs two copies. Magnitudes take half the space of complex values.
+    _kernel_capacity(source, 0, (3 * size + 3 * _ORDER_BLOCK) * source[0].numel() * source.element_size())
+    absolute = scaled.detach().abs()
+    raised, raised_size = [values], [values.detach().abs()]
+    for a in range(1, size if m == 2 else 1):
+        raised.append(_shift_axes(raised[-1], scaled[:, 0], 1) / math.sqrt(a))
+        raised_size.append(_shift_axes(raised_size[-1], absolute[:, 0], 1) / math.sqrt(a))
+    raised = torch.stack(raised, dim=1).reshape(batch, len(raised), -1)
+    raised_size = torch.stack(raised_size, dim=1).reshape(raised.shape)
+    level, level_size, blocks, error = source, source.detach().abs(), [], 0
+    for start in range(0, size, _ORDER_BLOCK):
+        lowered, lowered_size = [], []
+        for b in range(start, min(start + _ORDER_BLOCK, size)):
+            if b:
+                level = _shift_axes(level, scaled[:, m - 1], -1) / math.sqrt(b)
+                level_size = _shift_axes(level_size, absolute[:, m - 1], -1) / math.sqrt(b)
+            lowered.append(level)
+            lowered_size.append(level_size)
+        lowered = torch.stack(lowered, dim=1).reshape(batch, len(lowered), -1)
+        lowered_size = torch.stack(lowered_size, dim=1).reshape(lowered.shape)
+        blocks.append(raised @ lowered.mT)
+        error = error + (raised_size @ lowered_size.mT).square().sum((-1, -2))
+    result = torch.cat(blocks, dim=-1)
+    error = torch.finfo(error.dtype).eps * error.sqrt()
+    return result if m == 2 else result.squeeze(1), error
+
+
+@lru_cache(maxsize=256)
+@torch.inference_mode(False)
+def _order_rotation(total: int) -> torch.Tensor:
+    r"""Map orders :math:`(m,n)` of :math:`(x+y)/\sqrt2` and :math:`(x-y)/\sqrt2` to orders of :math:`x` and :math:`y`.
+
+    Normalized monomials of one total order transform like the states of a balanced beam splitter,
+    so the matrix is orthogonal.
+    """
+    order = torch.arange(total, dtype=torch.double)
+    step = torch.sqrt((order + 1) * (total - order)) * math.pi / 4
+    generator = torch.diag(step, -1) - torch.diag(step, 1)
+    sign = 1 - 2 * (torch.arange(total, -1, -1, dtype=torch.double) % 2)
+    return torch.linalg.matrix_exp(-generator) * sign
+
+
+def _rotate_orders(coeff: torch.Tensor) -> torch.Tensor:
+    """Transform coefficients for x + ip and x - ip to the orders of x and p at each total order."""
+    size = coeff.shape[-1]
+    source, targets, blocks = coeff.flatten(1), [], []
+    for total in range(size):
+        first = torch.arange(total + 1, device=coeff.device)
+        targets.append(first * size + total - first)
+        phase = torch.tensor([(1, -1j, -1, 1j)[b % 4] for b in range(total, -1, -1)], device=coeff.device)
+        matrix = _order_rotation(total).to(coeff.real).mT * phase
+        blocks.append(source[:, targets[-1]] @ matrix.to(coeff.dtype))
+    return torch.zeros_like(source).index_copy(1, torch.cat(targets), torch.cat(blocks, dim=1)).reshape(coeff.shape)
+
+
+def _shift_axes(tensor: torch.Tensor, weights: torch.Tensor, step: int) -> torch.Tensor:
+    r"""Apply a linear form of ladder operators to normalized coefficients on the auxiliary axes.
+
+    Lowering maps :math:`c_k` to :math:`\sum_jw_j\sqrt{k_j+1}\,c_{k+e_j}` for ``step=-1``. Raising maps it to
+    :math:`\sum_jw_j\sqrt{k_j}\,c_{k-e_j}` for ``step=1`` and drops orders outside the tensor.
+    """
+    total = 0
     for j in range(weights.shape[-1]):
-        size = coeff_c.shape[j + 2]
-        root = torch.arange(1, size, dtype=weights.real.dtype, device=weights.device).sqrt()
-        upper = coeff_c.narrow(j + 2, 1, size - 1).movedim(j + 2, -1) * root
-        term = functional.pad(torch.view_as_real(upper), (0, 0, 0, 1))
-        weight = weights[:, j].reshape(-1, *([1] * (coeff_c.ndim - 1)))
-        total = total + weight * torch.view_as_complex(term.contiguous()).movedim(-1, j + 2)
+        axis, size = j + 1, tensor.shape[j + 1]
+        weight = weights[:, j, None] * torch.arange(1, size, dtype=weights.real.dtype, device=weights.device).sqrt()
+        weight = weight.reshape(len(weights), *([1] * j), size - 1, *([1] * (tensor.ndim - axis - 1)))
+        term = tensor.narrow(axis, 1 if step < 0 else 0, size - 1) * weight
+        edge = torch.zeros_like(tensor.narrow(axis, 0, 1))
+        total = total + torch.cat([term, edge] if step < 0 else [edge, term], dim=axis)
     return total
 
 
@@ -293,7 +404,12 @@ class _GaussianTerms:
     """Phase-space Gaussians times polynomials, obtained from generating functions with one or two sources."""
 
     def __init__(
-        self, generating: BargmannPolyExp, exponent: torch.Tensor, prefactor: torch.Tensor, log_scale: torch.Tensor
+        self,
+        generating: BargmannPolyExp,
+        exponent: torch.Tensor,
+        prefactor: torch.Tensor,
+        log_scale: torch.Tensor,
+        rounding: list[tuple[torch.Tensor, torch.Tensor]],
     ) -> None:
         self.generating = generating
         m = self.dim = generating.nfree
@@ -313,10 +429,23 @@ class _GaussianTerms:
             self.cross = -slope / schur
         self.prefactor = prefactor / ((2 * math.pi) ** (m / 2) * root)
         self.exponent = exponent + log_scale
+        self.rounding = rounding
+
+    def _record_rounding(self, coeff: torch.Tensor, error: torch.Tensor) -> None:
+        """Store the summed error estimate of a block of terms and the size of its largest term."""
+        weight = (self.prefactor.detach().abs() * torch.exp(self.exponent.detach().real + self._joint_peak())).flatten()
+        size = weight * coeff.detach().abs().square().flatten(1).sum(-1).sqrt()
+        shape = self.exponent.shape
+        self.rounding.append(((weight * error).reshape(shape).sum(-1), size.reshape(shape).amax(-1)))
 
     def _peak_exponents(self) -> torch.Tensor:
         """Largest real exponent of each one-dimensional Gaussian, which is nonzero for a complex mean."""
-        precision, mean = self.precision.detach(), self.mean.detach()
+        return self._real_peak(self.precision, self.mean)
+
+    @staticmethod
+    def _real_peak(precision: torch.Tensor, mean: torch.Tensor) -> torch.Tensor:
+        """Maximize the real part of a one-dimensional exponent over real arguments."""
+        precision, mean = precision.detach(), mean.detach()
         linear = (precision * mean).real
         return linear**2 / (2 * precision.real) - (precision * mean**2).real / 2
 
@@ -338,13 +467,21 @@ class _GaussianTerms:
 
     def evaluate(self, grids: tuple[torch.Tensor, ...], real: bool = True) -> torch.Tensor:
         """Sum all terms on the product grid. A Hermitian kernel only needs the real part."""
+        if len(grids) < self.dim:
+            return self._evaluate_projection(grids[0])
         offsets = [grid - self.mean[..., j, None] for j, grid in enumerate(grids)]
-        coeff = self._hermite_coefficients()
         if self.cross is not None and not self._is_separable():
-            return self._evaluate_joint(offsets, coeff)
+            return self._evaluate_joint(offsets)
+        # A quadratic phase makes the precision complex, while the Hermite functions follow the envelope.
+        root = torch.sqrt(self.precision.real)
+        coeff = self._hermite_coefficients(torch.diag_embed(root + 0j))
         peaks = self._peak_exponents()
         factors = [
-            self._hermite_functions(offset, -self.precision[..., j, None] * offset**2 / 2 - peaks[..., j, None], j)
+            _hermite_functions(
+                math.sqrt(2) * offset * root[..., j, None],
+                torch.exp(-self.precision[..., j, None] * offset**2 / 2 - peaks[..., j, None]),
+                coeff.shape[-1],
+            )
             for j, offset in enumerate(offsets)
         ]
         weight = self.prefactor * torch.exp(self.exponent + peaks.sum(-1))
@@ -368,30 +505,70 @@ class _GaussianTerms:
         with _validation_values(self.cross.detach().abs() * reach.prod(-1)) as (values, _):
             return bool((values < 1e-5).all())
 
-    def _evaluate_joint(self, offsets: list[torch.Tensor], coeff: torch.Tensor) -> torch.Tensor:
+    def _whitening(self) -> torch.Tensor:
+        """Triangular root of the precision, whose first coordinate is independent of the second quadrature."""
+        px, pp = self.precision.unbind(-1)
+        root = torch.sqrt(pp)
+        first = torch.stack([torch.sqrt(px - self.cross**2 / pp), torch.zeros_like(root)], -1)
+        return torch.stack([first, torch.stack([self.cross / root, root], -1)], -2)
+
+    def _evaluate_projection(self, grid: torch.Tensor) -> torch.Tensor:
+        r"""Integrate the second quadrature of all terms analytically.
+
+        In whitened coordinates only the factor of the second Hermite function remains,
+
+        .. math::
+
+            \int\frac{d\xi}{\sqrt{2\pi}}\frac{\mathrm{He}_b(\sqrt2\xi)}{\sqrt{b!}}e^{-\xi^2/2}
+                = \sqrt{\binom{b}{b/2}2^{-b}}
+
+        for even :math:`b`, and zero for odd :math:`b`.
+        """
+        root = self._whitening()
+        coeff = self._hermite_coefficients(root)
+        size = coeff.shape[-1]
+        integrals = [0.0 if b % 2 else math.sqrt(math.comb(b, b // 2) / 2**b) for b in range(size)]
+        coeff = coeff @ torch.tensor(integrals, dtype=coeff.dtype, device=coeff.device)
+        root = root[..., 0, 0]
+        peak = self._real_peak(root**2, self.mean[..., 0])
+        z = root.unsqueeze(-1) * (grid - self.mean[..., 0, None])
+        values = _hermite_functions(math.sqrt(2) * z, torch.exp(-(z**2) / 2 - peak.unsqueeze(-1)), size)
+        # The Gaussian normalization of the integrated quadrature.
+        weight = self.prefactor * torch.exp(self.exponent + peak) * math.sqrt(2 * math.pi)
+        weight = weight / torch.sqrt(self.precision[..., 1])
+        return torch.einsum('bl,bla,blax->bx', weight, coeff, values).real
+
+    def _evaluate_joint(self, offsets: list[torch.Tensor]) -> torch.Tensor:
         """Evaluate correlated Gaussians on the two-dimensional grid in small groups of terms."""
         x, p = offsets
-        size = 6 * x.shape[-1] * p.shape[-1] * len(x) * x.dtype.itemsize
+        root = self._whitening()
+        coeff = self._hermite_coefficients(root)
+        orders = coeff.shape[-1]
+        size = (4 + 2 * orders) * x.shape[-1] * p.shape[-1] * len(x) * x.dtype.itemsize
 
         def block(index: torch.Tensor) -> torch.Tensor:
             dx, dp = x[:, index, :, None], p[:, index, None, :]
-            px, pp = (self.precision[:, index, j, None, None] for j in range(2))
-            quadratic = (px * dx**2 + pp * dp**2) / 2 + self.cross[:, index, None, None] * dx * dp
-            gauss = torch.exp(self.exponent[:, index, None, None] - quadratic)
+            r00, r10, r11 = (root[:, index, i, j, None, None] for i, j in ((0, 0), (1, 0), (1, 1)))
+            u, v = r00 * dx, r10 * dx + r11 * dp
+            gauss = torch.exp(self.exponent[:, index, None, None] - (u**2 + v**2) / 2)
             weight = coeff[:, index] * self.prefactor[:, index, None, None]
-            if weight.shape[-1] == 1:
+            if orders == 1:
                 return (gauss * weight).sum(1).real
-            zero = torch.zeros_like
-            left = self._hermite_functions(x[:, index], zero(x[:, index]), 0, index)
-            right = self._hermite_functions(p[:, index], zero(p[:, index]), 1, index)
-            return (gauss * torch.einsum('blax,blac,blcp->blxp', left, weight, right)).sum(1).real
+            left = _hermite_functions(math.sqrt(2) * u, torch.ones_like(u), orders)[..., 0]
+            right = _hermite_functions(math.sqrt(2) * v, gauss, orders)
+            return torch.einsum('blax,blac,blcxp->bxp', left, weight, right).real
 
         index = torch.arange(x.shape[1], device=x.device)
         inputs = (self.precision, self.mean, self.exponent, coeff)
         return _sum_blocks(block, index, _chunk_capacity(x.device, size), inputs)
 
-    def _hermite_coefficients(self) -> torch.Tensor:
-        """Coefficients of the normalized Hermite polynomials of each term, with one axis per quadrature."""
+    def _hermite_coefficients(self, root: torch.Tensor) -> torch.Tensor:
+        r"""Coefficients of the normalized Hermite polynomials of each term, with one axis per quadrature.
+
+        The polynomials have the arguments :math:`\sqrt2\,\mathrm{root}\,\delta`. The expansion is exact for any lower
+        triangular root and free of large cancellations when :math:`\mathrm{root}^T\mathrm{root}` is close to the real
+        part of :math:`P`.
+        """
         generating, m = self.generating, self.dim
         batch, nlin = generating.batch_size, generating.nlin
         if not generating.naux:
@@ -402,45 +579,32 @@ class _GaussianTerms:
             swap = precision.new_tensor([[0, 1], [1, 0]])
             precision = precision + self.cross[..., None, None] * swap
         slope = precision @ coupling
-        # Scale each polynomial to the Hermite function of its Gaussian.
-        scaled = slope / torch.sqrt(2 * self.precision).unsqueeze(-1)
+        scaled = torch.linalg.solve_triangular(root.mT, slope, upper=True) / math.sqrt(2)
         aux = generating.mat_a[..., m:, m:] - coupling.mT @ slope + scaled.mT @ scaled
         linear = generating.vec_b[..., m:]
         size = _polynomial_degree(generating) + 1
+        if m == 2:
+            # Derivatives along x + ip and x - ip keep the ket and bra variables apart.
+            x, p = scaled.unbind(-2)
+            scaled = torch.stack([x + 1j * p, x - 1j * p], dim=-2) / math.sqrt(2)
         if generating.naux > len(generating.aux_shape):
             # A total count couples a block of variables, so expand it together with the polynomial orders.
             zero = scaled.new_zeros(batch, nlin, m, m)
             mat_a = torch.cat([torch.cat([zero, scaled], -1), torch.cat([scaled.mT, aux], -1)], -2)
             vec_b = torch.cat([torch.zeros_like(self.mean), linear], -1)
             terms = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c, generating.aux_sizes)
-            cutoffs = (size,) * m
-            return _regroup_terms(terms, (-1, 1))._coefficients(cutoffs, (1,) * m).reshape(batch, nlin, *cutoffs)
-        shape = generating.aux_shape
-        values = _fock_coefficients(
-            aux.reshape(-1, *aux.shape[2:]), linear.reshape(-1, linear.shape[-1]), linear.new_ones(batch * nlin), shape
-        )
-        # Multiplying the Gaussian by a linear form of the auxiliaries equals lowering the coefficient tensor.
-        # Repeated lowering gives every polynomial order without expanding the orders and auxiliaries jointly.
-        scaled = scaled.reshape(batch * nlin, m, -1)
-        orders = generating.coeff_c.reshape(batch * nlin, 1, *shape)
-        for axis in reversed(range(m)):
-            levels = [orders]
-            for a in range(1, size):
-                levels.append(_lower_axes(levels[-1], scaled[:, axis]) / math.sqrt(a))
-            if axis:
-                orders = torch.cat(levels, dim=1)
-        rows = [(level * values.unsqueeze(1)).flatten(2).sum(-1) for level in levels]
-        return torch.stack(rows, dim=1).reshape(batch, nlin, *((size,) * m))
-
-    def _hermite_functions(
-        self, offset: torch.Tensor, exponent: torch.Tensor, axis: int, index: torch.Tensor | slice = slice(None)
-    ) -> torch.Tensor:
-        r"""Multiply :math:`\mathrm{He}_a(\delta/\nu)/\sqrt{a!}` by a Gaussian factor, with shape ``(B, L, a, x)``."""
-        values = [torch.exp(exponent)]
-        degree = _polynomial_degree(self.generating)
-        if degree:
-            z = offset * torch.sqrt(2 * self.precision[:, index, axis, None])
-            values.append(z * values[0])
-            for a in range(1, degree):
-                values.append((z * values[a] - math.sqrt(a) * values[a - 1]) / math.sqrt(a + 1))
-        return torch.stack(values, dim=2)
+            coeff = _regroup_terms(terms, (-1, 1))._coefficients((size,) * m, (1,) * m)
+        else:
+            shape = generating.aux_shape
+            values = _fock_coefficients(
+                aux.reshape(-1, *aux.shape[2:]),
+                linear.reshape(-1, linear.shape[-1]),
+                linear.new_ones(batch * nlin),
+                shape,
+            )
+            source = generating.coeff_c.reshape(batch * nlin, *shape)
+            coeff, error = _contract_orders(source, scaled.reshape(batch * nlin, m, -1), values, size)
+            self._record_rounding(coeff, error)
+        if m == 2:
+            coeff = _rotate_orders(coeff)
+        return coeff.reshape(batch, nlin, *((size,) * m))

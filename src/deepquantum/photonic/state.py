@@ -971,7 +971,8 @@ class BargmannState(nn.Module):
             k: The index of the Wigner function within the batch to plot. Default: 0
             normalize: Whether to divide by the sum over the grid times the cell area. With ``False``, return the
                 analytic values including the state weight, such as the event probability of a conditional
-                state from ``post_select(..., normalize=False)``. Default: ``True``
+                state from ``post_select(..., normalize=False)``. A grid whose sum is not positive, for example
+                far from the state or inside a negative region, raises ``ValueError``. Default: ``True``
 
         Returns:
             Real tensor of shape ``(batch, nx, np)``.
@@ -979,6 +980,8 @@ class BargmannState(nn.Module):
         Note:
             The cost grows with the number of terms times ``nx * np``. A ket with :math:`L` terms has
             :math:`L(L+1)/2` ket-bra pairs. Pairs whose combined effect is below the rounding error are skipped.
+            Interference of many photons between modes can cancel the terms of a reduced state. An estimated
+            relative error above 1e-6 raises ``ValueError``.
         """
         wire = self._check_wire(wire)
         if not isinstance(npoints, (list, tuple)):
@@ -994,7 +997,7 @@ class BargmannState(nn.Module):
         values = self._wigner_values(kernel, wire, xvec, pvec)
         if normalize:
             cell = (xvec[1] - xvec[0]) * (pvec[1] - pvec[0])
-            values = values / (values.sum(dim=(1, 2), keepdim=True) * cell)
+            values = values / self._grid_integral(values * cell)
         values = values.to(self.mat_a.real.dtype)
         if plot:
             plot_wigner(values.detach().cpu(), xvec.cpu(), pvec.cpu(), k)
@@ -1023,6 +1026,7 @@ class BargmannState(nn.Module):
         Note:
             A one-mode ket uses the squared wavefunction, so its density is nonnegative. In other cases the terms
             can cancel, which leaves errors of the order of the machine precision times the largest density.
+            As in :meth:`wigner`, an estimated relative error above 1e-6 raises ``ValueError``.
         """
         wire = self._check_wire(wire)
         kernel = self._readout_kernel()
@@ -1042,6 +1046,21 @@ class BargmannState(nn.Module):
     def _readout_kernel(self) -> BargmannPolyExp:
         """Use double precision for phase-space sums where the device supports it."""
         return self.polyexp if self.mat_a.device.type == 'mps' else self.polyexp.to(dtype=torch.complex128)
+
+    @staticmethod
+    def _grid_integral(values: torch.Tensor) -> torch.Tensor:
+        """Sum the cells of each Wigner function and require a positive result above its rounding error."""
+        total = values.sum(dim=(1, 2), keepdim=True)
+        # Compare with the sum of magnitudes, since a conditional state can have a very small weight.
+        size = values.detach().abs().sum(dim=(1, 2), keepdim=True)
+        limit = values.shape[1] * values.shape[2] * torch.finfo(values.dtype).eps * size
+        with _validation_values(torch.isfinite(total) & (total.detach() > limit)) as (valid, _):
+            if not bool(valid.all()):
+                raise ValueError(
+                    'Grid normalization requires a finite positive sum of the Wigner function in every batch entry. '
+                    'Enlarge xrange and prange, increase npoints, or use normalize=False'
+                )
+        return total
 
     @_loss_readout
     def _wigner_values(
