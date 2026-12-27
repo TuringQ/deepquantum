@@ -75,9 +75,18 @@ def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
     )
 
 
-def _covariance_dtypes(state: BosonicState) -> tuple[torch.dtype, ...]:
-    """Keep each input wire's covariance precision across product promotions."""
-    return getattr(state, '_qec_covariance_dtypes', (state.cov.dtype,) * state.nmode)
+def _covariance_dtypes(state: BosonicState, weight: torch.Tensor | None = None) -> tuple[torch.dtype, ...]:
+    """Read per-wire input precision before wrapping a circuit's weight in a new view."""
+    source = state if weight is None else weight
+    dtypes = getattr(source, '_qec_covariance_dtypes', ())
+    return dtypes if len(dtypes) == state.nmode else (state.cov.dtype,) * state.nmode
+
+
+def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...]) -> None:
+    state._qec_covariance_dtypes = dtypes
+    # Native Gaussian gates and loss pass the weight through unchanged. Tag only fresh QEC outputs.
+    if any(dtype != state.cov.dtype for dtype in dtypes):
+        state.weight._qec_covariance_dtypes = dtypes
 
 
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
@@ -130,9 +139,9 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
         factor._normalized_source = _normalized_source(state, total)
         factors.append(factor)
     out = combine_bosonic_states(factors)
-    out._qec_covariance_dtypes = tuple(dt for state in states for dt in _covariance_dtypes(state))
     if len(states) == 1:
         out.weight = out.weight.clone()
+    _set_covariance_dtypes(out, tuple(dt for state in states for dt in _covariance_dtypes(state)))
     actual = out.weight.detach().sum()
     if not (torch.isfinite(actual) & (actual.real > 0) & torch.isclose(actual, expected, rtol=_PRODUCT_RTOL, atol=0)):
         raise ValueError('Unreliable total Bosonic weight after tensor product. Check precision and cancellation')

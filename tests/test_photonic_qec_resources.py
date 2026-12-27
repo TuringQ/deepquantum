@@ -203,6 +203,10 @@ def test_resource_damping_and_unit_limits(monkeypatch):
             prepare_gkp(label, epsilon=damping, max_bytes=1024)
     eps = torch.tensor(100.0, requires_grad=True)
     assert torch.isfinite(torch.autograd.grad(prepare_gkp('qunaught', epsilon=eps).mean.real.sum(), eps)[0])
+    for scalar in (float, np.float32, torch.tensor):
+        monkeypatch.setattr(dqp, 'kappa', scalar(0.7))
+        state = prepare_gkp('0', epsilon=0.32)
+        torch.testing.assert_close(state.cov[0, 0], torch.eye(2) * (math.tanh(0.32) / (4 * 0.7**2)))
     monkeypatch.setattr(dqp, 'kappa', 1e25)
     with pytest.raises(ValueError, match='variance'):
         prepare_gkp('qunaught', epsilon=0.32)

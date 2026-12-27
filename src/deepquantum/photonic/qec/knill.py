@@ -20,6 +20,7 @@ from .resources.product import (
     _covariance_dtypes,
     _insufficient_precision,
     _prepare_terms,
+    _set_covariance_dtypes,
     _state_dtype,
     _validate_budget,
 )
@@ -35,7 +36,8 @@ class KnillRecord:
 
     Attributes:
         raw_samples: Measured ``(q_D - q_A1, p_D + p_A1) / sqrt(2)`` outcomes.
-        samples: Lattice-scaled readings ``sqrt(2) * raw_samples``.
+        samples: Lattice-scaled readings ``sqrt(2) * raw_samples``. Large readings
+            relative to the spacing use double precision for decoding.
         spacing: Logical grid spacing used for this decision.
         syndrome: Centered residuals in ``[-spacing / 2, spacing / 2)``.
         peak_index: Signed nearest lattice indices, with half ties to the right.
@@ -108,6 +110,13 @@ def _condition_bell(
 
 
 def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # A broad distribution can produce a distant reading even at zero input mean.
+    scale = raw.detach().abs().amax().item() * math.sqrt(2)
+    eps = torch.finfo(raw.dtype).eps
+    if scale * math.sqrt(eps) > spacing:
+        if raw.dtype == torch.double or raw.device.type == 'mps' or scale * eps >= spacing / 2:
+            raise ValueError('Bell peak parity cannot be resolved at this precision')
+        raw = raw.double()
     decoded = gkp_decode(raw * math.sqrt(2), spacing)
     peak, _, resolved = _nearest_grid(decoded.samples, decoded.samples.new_tensor(spacing))
     if not resolved.all():
@@ -207,7 +216,7 @@ class KnillGKP(nn.Module):
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
         if isinstance(state, BosonicState):
-            input_cov = state.cov
+            input_cov, weight = state.cov, None
         elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
             input_cov, mean, weight = state
             if input_cov.ndim not in (2, 3, 4) or weight.ndim not in (1, 2):
@@ -232,6 +241,7 @@ class KnillGKP(nn.Module):
         if max(data, a1, a2) >= n:
             raise ValueError('Knill wire outside the input state')
         dtype = _state_dtype(state)
+        source_dtypes = _covariance_dtypes(state, weight)
         nterms = state.weight.shape[1]
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')
@@ -265,9 +275,10 @@ class KnillGKP(nn.Module):
             cov = cov[:, :1]
         cov, mean = gaussian_marginal([cov, mean], keep)
         out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-        source_dtypes = _covariance_dtypes(state)
+        variances = state.cov.detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n))
+        input_scales = variances.amax((0, 1, 2)).tolist()
         for wire, original in enumerate(keep):
-            _check_moments(out, wire, source_dtypes[original])
+            _check_moments(out, wire, source_dtypes[original], input_scales[original])
         new_wire = keep.index(a2)
         active = recovery == 'active'
         if active:
@@ -285,6 +296,7 @@ class KnillGKP(nn.Module):
         else:
             displacement = out.cov.new_zeros(2)
             delta = parity.clone()
+        _set_covariance_dtypes(out, tuple(source_dtypes[i] for i in keep))
         self._covariance_units[input_cov] = self._covariance_units[out.cov] = units
         return out, KnillRecord(
             raw_samples=raw,

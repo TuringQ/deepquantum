@@ -16,9 +16,12 @@ _DEFAULT_AMP_CUTOFF = 1e-5
 
 
 @torch.no_grad()
-def _check_moments(state: BosonicState, wire: int, source_dtype: torch.dtype | None = None) -> None:
+def _check_moments(
+    state: BosonicState, wire: int, source_dtype: torch.dtype | None = None, input_scale: float = 0.0
+) -> None:
     cov, mean = gaussian_marginal([state.cov[0], state.mean[0]], [wire])
-    mean = mean.squeeze(-1)
+    # A common real displacement cancels from centered moments and the imaginary mean.
+    mean = mean[..., 0] - mean[0, :, 0].real
     weights = state.weight[0] / state.weight[0].sum()
     center = (weights[:, None] * mean).sum(0)
     delta = mean - center
@@ -27,20 +30,23 @@ def _check_moments(state: BosonicState, wire: int, source_dtype: torch.dtype | N
     moment = base + (weights[:, None, None] * (delta[:, :, None] * delta[:, None, :])).sum(0)
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
-    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
     roundoff = 64 * torch.finfo(moment.dtype).eps * weights.abs().sum()
     real_mean = center.imag.abs().amax() <= roundoff * math.sqrt(vacuum)
     real_cov = moment.imag.abs().amax() <= roundoff * vacuum
     if not (real_mean & real_cov):
         raise ValueError('Expected real single-mode moments')
     (qq, qp), (pq, pp) = moment.real.tolist()
-    if not all(map(math.isfinite, (qq, pp, qp, pq))) or not math.isclose(
-        qp, pq, rel_tol=64 * eps, abs_tol=64 * eps * vacuum
-    ):
+    # Conditional updates can cancel large off-diagonal terms.
+    cross_scale = max(vacuum, math.sqrt(abs(qq)) * math.sqrt(abs(pp)))
+    symmetry_tol = min(math.sqrt(eps) * cross_scale, 64 * eps * max(input_scale, cross_scale))
+    if not all(map(math.isfinite, (qq, pp, qp, pq))) or abs(qp - pq) > symmetry_tol:
         raise ValueError('Expected a finite symmetric single-mode covariance')
-    # Even float64 products can round to the same value. Compare only these three scalars exactly.
-    det = Fraction(qq) * Fraction(pp) - Fraction(qp) ** 2
-    scale = (qq / vacuum) * (pp / vacuum) + (qp / vacuum) * (qp / vacuum)
+    # Symmetrize and compare exactly, since even float64 products can round to the same value.
+    cross = (Fraction(qp) + Fraction(pq)) / 2
+    det = Fraction(qq) * Fraction(pp) - cross**2
+    normalized_cross = float(cross) / vacuum
+    scale = (qq / vacuum) * (pp / vacuum) + normalized_cross * normalized_cross
     tol = min(math.sqrt(eps), 64 * eps * (1 + scale))
     if qq <= 0 or pp <= 0 or det / Fraction(vacuum) ** 2 < 1 - tol:
         raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
