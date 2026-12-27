@@ -10,7 +10,7 @@ from scipy.special import eval_genlaguerre, eval_hermite, gammaln
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic import bargmann, phase_space
+from deepquantum.photonic import bargmann
 
 PI = math.pi
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
@@ -495,7 +495,7 @@ def test_correlated_gaussians_match_bosonic_backend():
 def test_screening_keeps_every_relevant_term(monkeypatch):
     bell = bell_pair(dqp.QunaughtState(epsilon=damping(8), amp_cutoff=1e-3, backend='bargmann'))
     values = [(readout(state)[2], density(state, 0.3)[1]) for state in (bell, bell.partial_trace(1))]
-    monkeypatch.setattr(phase_space, '_MIN_SCREENED_TERMS', math.inf)
+    monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', math.inf)
     for state, (wigner, marginal) in zip((bell, bell.partial_trace(1)), values, strict=True):
         torch.testing.assert_close(readout(state)[2], wigner, atol=1e-15, rtol=0)
         torch.testing.assert_close(density(state, 0.3)[1], marginal, atol=1e-15, rtol=0)
@@ -505,7 +505,7 @@ def test_blocks_do_not_change_values(monkeypatch):
     state = conditional_circuit(True).post_select([1, 2], [1, 1], detector='threshold')[0]
     grid = grid_state('T', damping(10))
     expected = [(readout(x)[2], density(x, 0.3)[1]) for x in (state, grid, grid.to_dm())]
-    monkeypatch.setattr(phase_space, '_chunk_capacity', lambda *_: 3)
+    monkeypatch.setattr(bargmann, '_block_size', lambda *_: 3)
     for x, (wigner, marginal) in zip((state, grid, grid.to_dm()), expected, strict=True):
         torch.testing.assert_close(readout(x)[2], wigner, atol=1e-14, rtol=0)
         torch.testing.assert_close(density(x, 0.3)[1], marginal, atol=1e-14, rtol=0)
@@ -640,7 +640,7 @@ def test_bell_pair_gradient():
 
 def test_zero_density_coefficients_keep_derivatives(monkeypatch):
     def slope(threshold):
-        monkeypatch.setattr(phase_space, '_MIN_SCREENED_TERMS', threshold)
+        monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', threshold)
         theta = double(0.0, True)
         density = dqp.GKPState(theta, 0.3, 1e-3, 0.1, backend='bargmann').to_dm()
         value = density.wigner(0, **small)
@@ -763,3 +763,85 @@ def test_plotting(monkeypatch):
     plt.close('all')
     (wigner.square().sum() + marginal.sum()).backward()
     assert torch.isfinite(epsilon.grad)
+
+
+mps = pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable'))
+
+
+@pytest.mark.parametrize('device', ['cpu', mps])
+@pytest.mark.parametrize('name', ['T', 'qunaught'])
+@pytest.mark.parametrize('db', [10, 16])
+@pytest.mark.parametrize('photonic_units', [UNITS[1]], indirect=True, ids=['hbar2'])
+def test_single_precision_grid_readout(device, name, db):
+    """Moving the ket to single precision must preserve interference from distant peaks."""
+    ref = grid_state(name, damping(db))
+    state = dq.BargmannState(ref).float().to(device)
+    expected_w = ref.wigner(0, npoints=41, plot=False, normalize=False)
+    expected_p = ref.marginal(0, phi=0.41, npoints=41, plot=False)
+    for sample in (state, state.to_dm()):
+        torch.testing.assert_close(sample.norm().cpu(), torch.ones(1), rtol=2e-5, atol=2e-5)
+        w = sample.wigner(0, npoints=41, plot=False, normalize=False)
+        p = sample.marginal(0, phi=0.41, npoints=41, plot=False)
+        for actual, expected in [(w, expected_w), (p, expected_p)]:
+            assert actual.device.type == device and actual.dtype == torch.float32
+            torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize('device', [mps])
+@pytest.mark.parametrize('n', [0, 1, 10, 60])
+def test_mps_fock_readout(device, n):
+    """Cover complex pair contractions and the triangular solve for auxiliary variables."""
+    ref = dq.BargmannState([n]).double()
+    state = dq.BargmannState(ref).to(device)
+    for sample in (state, state.to_dm()):
+        actual = sample.wigner(0, xrange=30, prange=30, npoints=121, plot=False, normalize=False)
+        expected = ref.wigner(0, xrange=30, prange=30, npoints=121, plot=False, normalize=False)
+        torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)
+        actual = sample.marginal(0, phi=0.41, npoints=41, plot=False)
+        expected = ref.marginal(0, phi=0.41, npoints=41, plot=False)
+        torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize('device', ['cpu', mps])
+def test_scaled_grid_gradient(device):
+    """The scale is detached, but the original amplitude and damping must remain differentiable."""
+
+    def evaluate(target):
+        theta, eps = double(0.7, True), damping(16).requires_grad_()
+        state = dqp.GKPState(theta, 0.3, epsilon=eps, backend='bargmann')
+        if target is not None:
+            state = state.to(device=target, dtype=torch.float)
+        w = state.wigner(0, npoints=17, normalize=False, plot=False)
+        p = state.marginal(0, phi=0.41, npoints=17, plot=False)
+        return torch.autograd.grad(w.square().mean() + p.square().mean(), (theta, eps))
+
+    torch.testing.assert_close(evaluate(device), evaluate(None), rtol=2e-3, atol=2e-5)
+
+
+def test_scaled_grid_algebra():
+    """The scale must follow terms through batch operations, tensor products and readout."""
+    ref = grid_state('T', damping(16))
+    state = dq.BargmannState(ref).float()
+    vac = dq.BargmannState([0]).float()
+    batch = dq.BargmannState._cat_batch([vac, state])
+    torch.testing.assert_close(batch.norm(), torch.ones(2), rtol=2e-5, atol=2e-5)
+    reduced = batch._select_batch(1).tensor_product(vac).partial_trace(1)
+    for dm in [reduced, ref.to_dm().float(), state.to_dm()]:
+        torch.testing.assert_close(dm.norm(), torch.ones(1), rtol=2e-5, atol=2e-5)
+        torch.testing.assert_close(
+            dm.polyexp.to_fock((10, 10)).cdouble(), ref.to_dm().polyexp.to_fock((10, 10)), rtol=2e-5, atol=2e-6
+        )
+
+
+@pytest.mark.parametrize('device', ['cpu', mps])
+def test_scaled_grid_checkpoint(device):
+    """Load checkpoints in both directions across the complex64/complex128 boundary."""
+    ref = grid_state('T', damping(16))
+    single = grid_state('0', damping(16)).float().to(device)
+    single.load_state_dict(ref.state_dict())
+    restored = grid_state('0', damping(16))
+    restored.load_state_dict(single.state_dict())
+    expected = ref.wigner(0, npoints=17, normalize=False, plot=False)
+    for state in (single, restored):
+        actual = state.wigner(0, npoints=17, normalize=False, plot=False)
+        torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)

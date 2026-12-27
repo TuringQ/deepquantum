@@ -1605,8 +1605,11 @@ class QumodeCircuit(Operation):
             if len(data) == 1:
                 return evolve(data[0], state)
             # User operations can branch on scalar controls or change the kernel representation.
-            if (model is not None and (type(model) is not HardwareModel or model._has_custom_plugins)) or any(
-                type(op) not in _PASSIVE + _ACTIVE + (Barrier,) for _, op, _, _ in self._tdm_gate_map
+            # A scaled kernel has an extra per-term buffer that also evolves with each row.
+            if (
+                state._log_scale is not None
+                or (model is not None and (type(model) is not HardwareModel or model._has_custom_plugins))
+                or any(type(op) not in _PASSIVE + _ACTIVE + (Barrier,) for _, op, _, _ in self._tdm_gate_map)
             ):
                 return BargmannState._cat_batch(
                     [evolve(row, state if batch == 1 else state._select_batch(i)) for i, row in enumerate(data)]
