@@ -82,6 +82,7 @@ from .state import (
     FockStateBosonic,
     GKPState,
     GaussianState,
+    QunaughtState,
 )
 from .submode import SubmodeResult
 from .tdm import QumodeCircuitTDM

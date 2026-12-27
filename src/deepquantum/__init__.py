@@ -101,6 +101,7 @@ from .photonic import (
     GaussianState,
     QumodeCircuit,
     QumodeCircuitTDM,
+    QunaughtState,
     UnitaryDecomposer,
     UnitaryMapper,
     hafnian,
