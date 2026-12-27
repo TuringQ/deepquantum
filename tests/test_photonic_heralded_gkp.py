@@ -92,6 +92,69 @@ def damped_comb(epsilon, odd):
 # Circuit
 
 
+@pytest.mark.parametrize('n', [0, 1])
+def test_set_init_state_coherent_counts(n):
+    # With zero controls the MZI swaps the modes, so the detector sees a unit coherent amplitude.
+    source = dq.QumodeCircuit(2, 'vac', backend='gaussian').double()
+    source.d(1, double(1), double(0))
+    cir = dq.HeraldedGKP(2, [n]).double()
+    data = torch.zeros(cir.ndata, dtype=torch.double)
+    cir(data=data)
+    cir.set_init_state(source())
+    with pytest.raises(RuntimeError, match='forward'):
+        cir.herald()
+    cir(data=data)
+    state, prob = cir.herald()
+    assert not state.den_mat
+    torch.testing.assert_close(prob, double([math.exp(-1)]), rtol=0, atol=1e-12)
+    torch.testing.assert_close(prob, cir.post_select(0, n)[1])
+    torch.testing.assert_close(state.to_fock(2).abs(), double([[1, 0]]))
+
+
+@one_unit
+@pytest.mark.parametrize('lossy', [False, True])
+def test_set_init_state_batch_and_override(lossy):
+    source = dq.QumodeCircuit(2, 'vac', backend='gaussian').double()
+    source.d(1, encode=True)
+    controls = double([[0.7, 0.0], [1.2, 0.3]]).requires_grad_()
+    initial = dq.GaussianState(source(data=controls))
+    cir = dq.HeraldedGKP(2, [1]).double()
+    if lossy:
+        cir.loss_t(1, double(0.9))
+    data = torch.stack([random_data(2, seed) for seed in (1, 2)])
+    cir.set_init_state(initial)
+    cir(data=data, state='vac')
+    vacuum_prob = cir.herald()[1]
+    cir(data=data)
+    state, prob = cir.herald()
+    assert state.den_mat == lossy
+    assert not torch.allclose(prob, vacuum_prob)
+    expected, weight = cir.post_select(0, 1)
+    torch.testing.assert_close(prob, weight)
+    torch.testing.assert_close(state.to_dm().to_fock(8), expected.to_dm().to_fock(8))
+    (grad,) = torch.autograd.grad(prob.sum(), controls, retain_graph=True)
+    (reference,) = torch.autograd.grad(weight.sum(), controls)
+    torch.testing.assert_close(grad, reference)
+    cir.set_init_state('vac')
+    cir(data=data)
+    torch.testing.assert_close(cir.herald()[1], vacuum_prob)
+
+
+@one_unit
+@pytest.mark.parametrize('nbar', [0.2, 1e-10])
+def test_set_init_state_thermal_counts(nbar):
+    # A mixed input requires a density kernel even without a channel in the heralding circuit.
+    source = dq.QumodeCircuit(2, 'vac', backend='gaussian').double()
+    source.thermal(1, double(nbar))
+    cir = dq.HeraldedGKP(2, [1]).double()
+    cir.set_init_state(source())
+    cir(data=torch.zeros(cir.ndata, dtype=torch.double))
+    state, prob = cir.herald()
+    assert state.den_mat
+    torch.testing.assert_close(prob, double([nbar / (1 + nbar) ** 2]), rtol=1e-5, atol=0)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
+
+
 def test_output_shapes_and_order_of_parameters():
     cir = dq.HeraldedGKP(4, [3, 3, 3], epsilon=0.1, cutoff=30)
     assert [tuple(op.wires) for op in cir.operators] == [
@@ -447,6 +510,24 @@ def test_invalid_states():
 
 
 @one_unit
+@pytest.mark.parametrize('unit', ['hbar', 'kappa'])
+@pytest.mark.parametrize('hardware', [False, True])
+def test_herald_requires_forward_units(monkeypatch, unit, hardware):
+    cir = dq.HeraldedGKP(2, [1])
+    if hardware:
+        cir.set_hardware_model(dqp.HardwareModel())
+    cir(data=two_mode_squeezed(0.7))
+    expected = cir.herald()[1]
+    with monkeypatch.context() as changed:
+        changed.setattr(dqp, unit, getattr(dqp, unit) / 2)
+        with pytest.raises(RuntimeError, match='Quadrature units changed after forward'):
+            cir.herald()
+        with pytest.raises(RuntimeError, match='Quadrature units changed after forward'):
+            cir.post_select(0, 1)
+    torch.testing.assert_close(cir.herald()[1], expected)
+
+
+@one_unit
 @pytest.mark.parametrize('lossy', [False, True])
 def test_forbidden_pattern_is_rejected(lossy):
     # Mode 0 does not couple to the others, so its squeezed vacuum has no odd photon number.
@@ -534,6 +615,36 @@ def test_batch_reports_exact_zeros_and_unresolved_counts(hardware):
     forbidden = interfering_squeezers(1.5, 1.95, torch.double)
     cir(data=torch.stack([vacuum, allowed, forbidden, allowed]))
     with pytest.raises(ValueError, match=r'zero probability .* batch entries \[0, 2\]'):
+        cir.herald()
+
+
+@one_unit
+@pytest.mark.parametrize('lossy', [False, True])
+def test_single_precision_nearly_equal_squeezers(lossy):
+    # A small phase mismatch leaves a real one-photon event. Neither output phases
+    # nor loss on the unmeasured port can change its probability.
+    cir = dq.HeraldedGKP(2, [1])
+    if lossy:
+        cir.loss_t(1, torch.tensor(0.98, dtype=torch.float32))
+    data = interfering_squeezers(1.0, math.pi / 2, torch.float32).repeat(3, 1)
+    data[:, 3] = 1e-4
+    data[:, 6] = torch.tensor([0.0, math.pi / 2, math.pi])
+    data.requires_grad_()
+    cir(data=data)
+    state, prob = cir.herald()
+    # The projected ket is proportional to A01 * z * exp(A11 * z**2 / 2).
+    coupling = (math.tanh(1.0) * math.sin(1e-4 / 2)) ** 2
+    expected = coupling / math.cosh(1.0) ** 2 / (1 / math.cosh(1.0) ** 2 + coupling) ** 1.5
+    torch.testing.assert_close(prob, torch.full_like(prob, expected), rtol=1e-2, atol=0)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob), rtol=1e-5, atol=0)
+    (grad,) = torch.autograd.grad(prob.sum(), data)
+    assert torch.isfinite(grad).all()
+    assert (grad[:, 3] > 0).all()
+
+    mixed = data.detach().clone()
+    mixed[1, 3] = 0
+    cir(data=mixed)
+    with pytest.raises(ValueError, match=r'zero probability .* batch entries \[1\]'):
         cir.herald()
 
 

@@ -192,10 +192,10 @@ class GraphGBS(GaussianBosonSampling):
 class HeraldedGKP(QumodeCircuit):
     r"""Prepare approximate square-lattice GKP states by photon counting on a Gaussian Boson Sampling circuit.
 
-    Each mode starts in vacuum and passes a squeezer, a Clements mesh and a final phase shifter.
+    By default each mode starts in vacuum and passes a squeezer, a Clements mesh and a final phase shifter.
     Detecting ``photons`` on all modes but the last heralds a non-Gaussian state on the last mode.
 
-    The circuit conserves photon-number parity, so the detected total fixes the parity of the output and
+    With vacuum input and no loss, the detected total fixes the parity of the output and
     the state it can approximate. An even total gives :math:`\ket{0}_{gkp}`. An odd total gives
     :math:`\ket{1}_{gkp}` on a lattice shifted by half a spacing along p, a known offset that
     a later correction has to include.
@@ -217,6 +217,8 @@ class HeraldedGKP(QumodeCircuit):
         its current parameters, which are random at first.
 
         Optical loss can be added after construction, for example with ``cir.loss_t(wire, 0.98)``.
+        Use ``set_init_state()`` to change the Gaussian input or pass ``state`` to override it for one run.
+        The target still follows the parity of the detected total.
 
     Examples:
         Evaluate a stored set of parameters:
@@ -325,9 +327,9 @@ class HeraldedGKP(QumodeCircuit):
         Converting the covariance matrix amplifies its rounding errors by the antisqueezed variance. With loss,
         they enter the event probability in first order. The entries of the kernel itself are bounded by one.
         """
-        vacuum, den_mat = self.init_state.cov, any(isinstance(op, Channel) for op in self.operators.modules())
-        state = BargmannState('vac', nmode=self.nmode, cutoff=self.cutoff, den_mat=den_mat)
-        state = state.to(device=vacuum.device, dtype=vacuum.dtype)
+        # Use the same preparation and purity decision as the Gaussian PNR readout.
+        den_mat = not self._known_pure_gaussian_output()
+        state = BargmannState(self.init_state, cutoff=self.cutoff, den_mat=den_mat)
         cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=den_mat)
         cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
         return cir(data=data)
@@ -349,7 +351,7 @@ class HeraldedGKP(QumodeCircuit):
 
         Returns:
             The normalized state of the last mode and the probability of the photon pattern, with shape
-            ``(batch,)``. The state is a ket for a lossless circuit and a density operator with loss.
+            ``(batch,)``. Pure inputs can retain a ket without loss. Mixed inputs and loss use a density operator.
 
         Raises:
             ValueError: If the pattern cannot occur or its probability is lost in rounding errors, for any batch entry.
@@ -359,6 +361,8 @@ class HeraldedGKP(QumodeCircuit):
         if self._kernel is None:
             state, probability = self.post_select(wires, self.photons, detector='pnrd', normalize=False)
         else:
+            if self._state_units != (dqp.hbar, dqp.kappa):
+                raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
             state = self._kernel._condition_on_counts([[wire] for wire in wires], self.photons, 'pnrd')
             probability = self._event_weight(state.norm())
         # Report all affected rows before dividing by the event weight.
@@ -375,16 +379,19 @@ class HeraldedGKP(QumodeCircuit):
         Repeat the readout after changes of the size of the rounding errors. A rare but possible event keeps
         its probability, while that of a forbidden one changes by orders of magnitude.
         """
-        if self._kernel is not None:
-            limit, perturbed = 1, self._perturbed_kernel
-        else:
-            limit, perturbed = self._largest_variance(), self._perturbed_moments
         eps = self._rounding_error(probability)
+        if self._kernel is not None:
+            # Direct kernel entries are bounded by one. Probe at unit roundoff so the perturbation
+            # itself does not overwhelm the small amplitude left by nearly destructive interference.
+            limit, perturbed, scale = 1, self._perturbed_kernel, eps / 2
+        else:
+            # Inverting the covariance matrix can amplify errors in the moments.
+            limit, perturbed, scale = self._largest_variance(), self._perturbed_moments, 64 * eps
         lost = probability == 0
         rows = (~lost & (probability < eps**0.5 * limit)).nonzero().flatten()
         generator = torch.Generator().manual_seed(0)
         for _ in range(2 if len(rows) else 0):
-            state, group = perturbed(rows, 64 * eps, generator)
+            state, group = perturbed(rows, scale, generator)
             groups = [list(range(wire * group, (wire + 1) * group)) for wire in range(self.nmode - 1)]
             value = state._condition_on_counts(groups, self.photons, 'pnrd').norm()
             lost[rows] |= ~((value - probability[rows]).abs() <= 0.1 * probability[rows])
@@ -412,14 +419,16 @@ class HeraldedGKP(QumodeCircuit):
         """Change the entries of the evolved kernel."""
         state, n = self._kernel._select_batch(rows), self.nmode
         noise = scale * self._symmetric_noise(n, state.mat_a, generator)
+        # Probe magnitudes along each entry's phase. Output phase shifts cannot change PNR probabilities.
+        noise = noise * torch.exp(1j * state.mat_a[..., :n, :n].angle())
         if state.den_mat:
             cross = state.mat_a[..., :n, n:]
-            # The block added by loss is positive, so its small entries are accurate until modes interfere again.
+            # A mixed input can have a nonzero cross block even before the first gate.
             ops = [isinstance(op, Channel) for op in self.operators if not isinstance(op, Barrier)]
-            size = cross.abs().amax((-2, -1), keepdim=True) if False in ops[ops.index(True) :] else cross
+            mixed = True not in ops or False in ops[ops.index(True) :]
+            size = cross.abs().amax((-2, -1), keepdim=True) if mixed else cross
             cross = scale * size * self._symmetric_noise(n, state.mat_a, generator)
-            noise = noise.expand_as(cross)
-            noise = torch.cat([torch.cat([noise, cross], -1), torch.cat([cross.mT, noise], -1)], -2)
+            noise = torch.cat([torch.cat([noise, cross], -1), torch.cat([cross.mT, noise.conj()], -1)], -2)
         return state._with_tensors(state.mat_a + noise, state.vec_b, state.coeff_c), 1
 
     def _moments(self) -> tuple[torch.Tensor, torch.Tensor]:
