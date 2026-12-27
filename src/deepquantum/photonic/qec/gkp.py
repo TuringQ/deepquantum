@@ -37,6 +37,18 @@ def _check_calibration(spacing: float, gain: float) -> None:
         raise ValueError('gain must be finite')
 
 
+def _nearest_grid(values: torch.Tensor, step: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return candidate peak indices, physical midpoints and a mask of resolvable intervals."""
+    # Dividing a half-grid reading by an irrational spacing can move it one
+    # ulp across a tie. Compare in physical units in both protocols.
+    left = (values / step).floor()
+    midpoint = (left + 0.5) * step
+    lower = left * step
+    upper = (left + 1) * step
+    resolved = (lower < midpoint) & (midpoint < upper) & torch.isfinite(lower) & torch.isfinite(upper)
+    return torch.where(values >= midpoint, left + 1, left), midpoint, resolved
+
+
 def gkp_decode(
     samples: torch.Tensor | float | list[float] | tuple[float, ...],
     spacing: float,
@@ -72,17 +84,10 @@ def gkp_decode(
         raise ValueError('spacing and half-spacing must be positive and finite in the sample dtype')
     # The caller may overwrite a measurement buffer as soon as this call returns.
     values = values.clone()
-    # Compare in quadrature units. Dividing a half-grid reading by an
-    # irrational spacing can put it one ulp on the wrong side of a tie.
-    left = (values / step).floor()
-    midpoint = (left + 0.5) * step
-    lower = left * step
-    upper = (left + 1) * step
-    nearest = torch.where(values >= midpoint, upper, lower)
-    syndrome = torch.where(values == midpoint, -half, values - nearest)
+    peak, midpoint, resolved = _nearest_grid(values, step)
+    syndrome = torch.where(values == midpoint, -half, values - peak * step)
     # A distant midpoint can round onto a grid site. Use the remainder only
     # where the three locations are no longer distinct and finite.
-    resolved = (lower < midpoint) & (midpoint < upper) & torch.isfinite(lower) & torch.isfinite(upper)
     if not resolved.all():
         remainder = torch.remainder(values, step)
         # Some CPU vector kernels overflow the quotient even for finite inputs.
