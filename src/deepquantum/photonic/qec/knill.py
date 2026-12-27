@@ -15,7 +15,14 @@ from ..moments import gaussian_marginal
 from ..qmath import align_shape
 from ..state import BosonicState
 from .gkp import _check_calibration, _nearest_grid, gkp_decode
-from .resources.product import _check_size, _needs_double, _prepare_terms, _state_dtype, _validate_budget
+from .resources.product import (
+    _check_size,
+    _covariance_dtypes,
+    _insufficient_precision,
+    _prepare_terms,
+    _state_dtype,
+    _validate_budget,
+)
 from .resources.resource import _check_moments
 
 
@@ -117,7 +124,7 @@ class KnillGKP(nn.Module):
     are measured in ``q`` and ``p`` to determine one joint Pauli correction for
     the second Bell arm. Unmeasured modes retain their relative wire order and
     correlations. Gradients hold the sampled readings fixed. Random readout
-    supports up to ``2**24`` Gaussian terms. Large common offsets, cancellation
+    supports up to ``2**24`` Gaussian terms. Large displacements, cancellation
     or complex interference can require double precision.
 
     Args:
@@ -229,14 +236,14 @@ class KnillGKP(nn.Module):
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')
         _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
-        # A finite-precision pi/2 rotation leaks the common q offset into the p readout.
-        mean = state.mean.detach().real
-        common_q = (mean[..., data, 0] + mean[..., a1, 0]).abs().amax().item()
-        if common_q * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
-            raise ValueError('Common q displacement exceeds the precision of the Bell readout')
+        # Bound both sums and differences before the beam splitter can lose low bits.
+        mean = state.mean.detach().real[..., 0].unflatten(-1, (2, n))
+        scale = 2 * torch.maximum(mean[..., data].abs().amax(), mean[..., a1].abs().amax()).item()
+        if scale * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
+            raise ValueError('Common q displacement or other input shift exceeds the precision of the Bell readout')
         if dtype == torch.cfloat and (
-            common_q * math.sqrt(torch.finfo(torch.float32).eps) > spacing
-            or _needs_double(state.weight)
+            scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
+            or _insufficient_precision(state.weight)
             or any(t.is_complex() and t.imag.any() for t in (state.mean, state.weight))
         ):
             if state.cov.device.type == 'mps':
@@ -258,8 +265,9 @@ class KnillGKP(nn.Module):
             cov = cov[:, :1]
         cov, mean = gaussian_marginal([cov, mean], keep)
         out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-        for wire in range(out.nmode):
-            _check_moments(out, wire)
+        source_dtypes = _covariance_dtypes(state)
+        for wire, original in enumerate(keep):
+            _check_moments(out, wire, source_dtypes[original])
         new_wire = keep.index(a2)
         active = recovery == 'active'
         if active:

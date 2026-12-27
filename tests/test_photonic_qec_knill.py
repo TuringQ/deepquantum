@@ -85,20 +85,21 @@ def _port_density(terms, wire, reading):
     return (weight * (-0.5 * delta.square() / var).exp() / (2 * math.pi * var).sqrt()).sum()
 
 
-def _check_bell_branch(state, ports, raw, dtype, *, check_joint):
+def _check_bell_branch(state, ports, raw, dtype):
+    before, pending = qec.KnillGKP(0, 1, 2)._run(state, samples=raw)
+    out, rec = qec.KnillGKP(0, 1, 2, recovery='active')._run(state, samples=raw)
+    if ports is None:
+        return before, out
     expected, density = _conditional_reference(state, 0, 1, [2], raw)
     tol = TOL if dtype == torch.double else TOL32
     after_q = dqp.Homodyne(0.0, nmode=3, wires=0)(ports, samples=raw[0])
     chain = _port_density(ports, 0, raw[0]) * _port_density(after_q, 1, raw[1])
     torch.testing.assert_close(chain, density, atol=0, rtol=tol['rtol'], check_dtype=False)
-    if check_joint:
-        cov, mean, weight = dqp.Generaldyne(nmode=3, wires=[0, 1])(ports, samples=raw)
-        idx = [2, 5]
-        actual = (cov[..., idx, :][..., idx], mean[..., idx, :], weight)
-        torch.testing.assert_close(actual, (expected[0].expand_as(actual[0]), *expected[1:]), check_dtype=False, **tol)
+    cov, mean, weight = dqp.Generaldyne(nmode=3, wires=[0, 1])(ports, samples=raw)
+    idx = [2, 5]
+    actual = (cov[..., idx, :][..., idx], mean[..., idx, :], weight)
+    torch.testing.assert_close(actual, (expected[0].expand_as(actual[0]), *expected[1:]), check_dtype=False, **tol)
 
-    before, pending = qec.KnillGKP(0, 1, 2)._run(state, samples=raw)
-    out, rec = qec.KnillGKP(0, 1, 2, recovery='active')._run(state, samples=raw)
     assert isinstance(rec, KnillRecord) and state.cov.dtype == raw.dtype == rec.raw_samples.dtype == dtype
     y = raw.double() * math.sqrt(2)
     peaks = torch.floor(y / SPACING + 0.5).long()
@@ -140,9 +141,9 @@ def test_joint_and_sequential_conditioning(method, bell_dtype):
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(27)
         sampled, record = ec(state)
-    before, _ = _check_bell_branch(state, ports, record.raw_samples, bell_dtype, check_joint=True)
+    before, _ = _check_bell_branch(state, ports, record.raw_samples, bell_dtype)
     _check_state(sampled, (before.cov, before.mean, before.weight), bell_dtype)
-    _check_bell_branch(state, ports, torch.tensor([0.2, -0.4]), bell_dtype, check_joint=True)
+    _check_bell_branch(state, ports, torch.tensor([0.2, -0.4]), bell_dtype)
     with pytest.raises(ValueError, match='conditional'):
         ec._run(state, samples=torch.tensor([0.0, 1e4]))
     with pytest.raises(ValueError, match='Bell samples'):
@@ -150,7 +151,8 @@ def test_joint_and_sequential_conditioning(method, bell_dtype):
 
 
 def test_complex_and_correlated_mixtures(bell_dtype):
-    cat_joint = join_modes(dqp.CatState(0.7, 0.4), gkp_bell(epsilon=0.32, amp_cutoff=0.005))
+    bell = gkp_bell(epsilon=0.32, amp_cutoff=0.005)
+    cat_joint = join_modes(dqp.CatState(0.7, 0.4), bell)
     assert cat_joint.mean.imag.any()
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(0)
@@ -158,6 +160,14 @@ def test_complex_and_correlated_mixtures(bell_dtype):
     expected, _ = _conditional_reference(cat_joint, 0, 1, [2], record.raw_samples.double())
     tol = TOL if bell_dtype == torch.double else TOL32
     torch.testing.assert_close((out.cov, out.mean, out.weight), expected, check_dtype=False, **tol)
+
+    # Strong interference must not change an independent squeezed spectator.
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir.s(0, r=0.3, theta=0.2)
+    spectator = dqp.BosonicState(cir())
+    joint = join_modes(dqp.CatState(0.03, 0.4), bell, spectator)
+    out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([0.83, -1.71]))
+    torch.testing.assert_close(out.cov[..., 1::2, 1::2], spectator.cov, check_dtype=False, **tol)
 
     if bell_dtype == torch.double:
         cov = 1.5 * torch.eye(6)
@@ -167,7 +177,7 @@ def test_complex_and_correlated_mixtures(bell_dtype):
         correlated = dqp.BosonicState([cov, mean + 0j, torch.tensor([0.2, 0.9, -0.1]) + 0j])
         ports = _bell_ports(correlated)
         for raw in ([0.0, 0.0], [0.3, -0.5]):
-            _check_bell_branch(correlated, ports, torch.tensor(raw), torch.double, check_joint=True)
+            _check_bell_branch(correlated, ports, torch.tensor(raw), torch.double)
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -184,11 +194,12 @@ def test_complex_and_correlated_mixtures(bell_dtype):
 )
 def test_knill_four_branches_preserve_logical_axes(method, label, axis, sign, bell_dtype):
     state = _input(label, method, amp_cutoff=0.005)
-    ports = _bell_ports(state)
+    # Cross-check the full posterior once per branch, method and dtype.
+    ports = _bell_ports(state) if label == '0' else None
     vector = torch.tensor(axis) * (math.pi / SPACING)
     for bits in BRANCHES:
         raw = torch.tensor(bits) * math.sqrt(math.pi / 2)
-        before, out = _check_bell_branch(state, ports, raw, bell_dtype, check_joint=label == '0')
+        before, out = _check_bell_branch(state, ports, raw, bell_dtype)
         envelope = (-0.5 * (vector @ before.cov @ vector)).exp()
         phase = (-1) ** (axis[0] * bits[0] + axis[1] * bits[1])
         for branch, direction in [(before, sign * phase), (out, sign)]:
@@ -282,24 +293,41 @@ def test_knill_units_and_mixed_precision(device, hbar, kappa, double_cov):
         assert rec32.raw_samples.dtype == out32.cov.dtype == torch.float32
 
 
-def test_common_displacement_preserves_bell_readings():
-    # A common q offset cancels in q_D - q_A1 and cannot affect the p sum.
+@pytest.mark.parametrize(
+    'q,p,kappa',
+    [
+        ((2e7, 2e7), (0, 0), 2**-0.5),
+        ((0, 0), (3e7, 2 - 3e7), 2**-0.5),
+        ((3e6, -3e6), (0, 0), 2**-0.5),
+        ((5000, 5000), (0, 0), 0.7),  # Vacuum variance rounds down in float32.
+    ],
+)
+def test_large_bell_displacements(q, p, kappa):
+    dqp.set_kappa(kappa)
     vacuum = dqp.BosonicState('vac', nmode=3)
     shifted = dqp.BosonicState('vac', nmode=3).float()
-    shifted.mean[0, 0, :2, 0] = 2e7
-    ec = qec.KnillGKP(0, 1, 2)
+    shifted.mean[0, 0, [0, 1, 3, 4], 0] = shifted.mean.new_tensor([*q, *p])
+    ec = qec.KnillGKP(0, 1, 2, recovery='active')
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(14)
         _, reference = ec(vacuum)
         torch.default_generator.manual_seed(14)
-        _, record = ec(shifted)
-    torch.testing.assert_close(record.raw_samples, reference.raw_samples, atol=1e-8, rtol=0, check_dtype=False)
-    torch.testing.assert_close(record.parity, reference.parity)
+        out, record = ec(shifted)
+    expected = reference.raw_samples + torch.tensor([q[0] - q[1], sum(p)], dtype=torch.double) / math.sqrt(2)
+    bits = (expected * math.sqrt(2) / ec.spacing + 0.5).floor().long().remainder(2)
+    torch.testing.assert_close(record.raw_samples, expected, atol=5e-8, rtol=0, check_dtype=False)
+    torch.testing.assert_close(record.parity, bits)
+    torch.testing.assert_close(out.mean.real.flatten(), bits * ec.spacing, check_dtype=False)
+
+
+def test_bell_readout_precision_limits():
+    shifted = dqp.BosonicState('vac', nmode=3).float()
+    shifted.mean[0, 0, :2, 0] = 2e7
     with pytest.raises(MemoryError, match='measurement'):
         qec.KnillGKP(0, 1, 2, max_bytes=399)(shifted)
     shifted.mean[0, 0, :2, 0] = 2e8
     with pytest.raises(ValueError, match='precision'):
-        ec(shifted)
+        qec.KnillGKP(0, 1, 2)(shifted)
 
 
 def test_active_displacement_matches_output():
@@ -367,14 +395,37 @@ def test_knill_output_uncertainty():
     with pytest.raises(ValueError, match='amp_cutoff'):
         ec._run(spectator_bad, samples=torch.zeros(2))
 
-
-@pytest.mark.parametrize('variance,cross', [(1000.0, 1000.0), (128.0, 127.9996)])
-def test_knill_rejects_correlated_output_below_uncertainty(variance, cross):
-    cov = torch.eye(6, dtype=torch.float32) / 2
-    cov[2::3, 2::3] = cov.new_tensor([[variance, cross], [cross, variance]])
-    assert torch.linalg.det(cov[2::3, 2::3].double()) < 0.25
+    invalid = dqp.BosonicState('vac', nmode=3)
+    invalid.mean[..., 2, 0] = 1j
+    with pytest.raises(ValueError, match='moment'):
+        ec._run(invalid, samples=torch.zeros(2))
+    invalid.mean.zero_()
+    invalid.cov[..., 5, 2] = 1.0
     with pytest.raises(ValueError, match='covariance'):
-        qec.KnillGKP(0, 1, 2)._run([cov, cov.new_zeros(6, 1), cov.new_ones(1)], samples=cov.new_zeros(2))
+        ec._run(invalid, samples=torch.zeros(2))
+
+
+@pytest.mark.parametrize(
+    'dtype,qq,pp,qp',
+    [
+        (torch.float32, 1000.0, 1000.0, 1000.0),
+        (torch.float32, 1457.0, 1802.0, 1620.34375),
+        (torch.float64, 2**25 + 0.59375, 2**25 - 0.59375, 2**25 - 2**-27),
+    ],
+)
+def test_knill_correlated_output_uncertainty(dtype, qq, pp, qp):
+    cov = torch.eye(6, dtype=dtype) / 2
+    cov[2::3, 2::3] = cov.new_tensor([[qq, qp], [qp, pp]])
+    # Factor the difference of squares to avoid subtracting large rounded products.
+    mid = (qq + pp) / 2
+    assert (mid - qp) * (mid + qp) - ((qq - pp) / 2) ** 2 < 0.25
+    state = [cov, cov.new_zeros(6, 1), cov.new_ones(1)]
+    ec = qec.KnillGKP(0, 1, 2)
+    with pytest.raises(ValueError, match='covariance'):
+        ec._run(state, samples=cov.new_zeros(2))
+    cov[2, 2] += 1 / pp  # Raise the determinant by one without removing the strong correlation.
+    out, _ = ec._run(state, samples=cov.new_zeros(2))
+    torch.testing.assert_close(out.cov[0, 0], cov[2::3, 2::3])
 
 
 def test_knill_conditional_density():

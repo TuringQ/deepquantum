@@ -114,7 +114,7 @@ def test_qunaught_symmetry_and_units(db, hbar, kappa, monkeypatch):
     'label,damping,threshold',
     [('+i', 0.32, 1e-5), ('qunaught', 0.32, 1e-5), ('0', 0.11781174591383958, 0.1)],
 )
-def test_resource_precision_and_equivalent_parameters(label, damping, threshold):
+def test_resource_precision(label, damping, threshold):
     epsilon = torch.tensor(damping, dtype=torch.double)
     reference = prepare_gkp(label, epsilon=epsilon, amp_cutoff=threshold)
     torch.set_default_dtype(torch.float)
@@ -126,9 +126,9 @@ def test_resource_precision_and_equivalent_parameters(label, damping, threshold)
     torch.testing.assert_close(_moments(promoted), _moments(reference), atol=1e-10, rtol=0)
     torch.testing.assert_close(_moments(single), _moments(reference), atol=2e-5, rtol=2e-5, check_dtype=False)
 
-    torch.set_default_dtype(torch.double)
-    eps10 = math.atanh(0.1)
-    both = prepare_gkp('+i', epsilon=eps10, squeezing_db=10, amp_cutoff=1e-9)
+
+def test_equivalent_damping_parameters():
+    both = prepare_gkp('+i', epsilon=math.atanh(0.1), squeezing_db=10, amp_cutoff=1e-9)
     db_only = prepare_gkp('+i', squeezing_db=10, amp_cutoff=1e-9)
     torch.testing.assert_close(_moments(both), _moments(db_only))
 
@@ -303,16 +303,22 @@ def test_join_mode_order_and_correlations():
 
 
 def test_join_signed_weight_normalization():
+    def total(state):
+        return math.fsum(state.weight[0].real.tolist())
+
     torch.set_default_dtype(torch.float32)
     cat = dqp.CatState(0.0025, math.pi / 4, p=1)
     bell = gkp_bell(epsilon=0.32, amp_cutoff=0.1)
     joint = join_modes(cat, bell)
-    # Sum in double precision so cancellation cannot mask a loss of normalization.
-    expected = cat.weight.cdouble().sum() * bell.weight.cdouble().sum()
-    torch.testing.assert_close(joint.weight.cdouble().sum(), expected, rtol=1e-5, atol=0)
+    assert total(joint) == pytest.approx(total(cat) * total(bell), rel=1e-5, abs=0)
     # The expanded three-mode tensors fit in single precision only.
     with pytest.raises(MemoryError, match='joint'):
         join_modes(cat, bell, max_bytes=200 * joint.weight.numel())
+
+    # Two nearly cancelling sources can exceed even double precision.
+    odd = dqp.CatState(0.000243, math.pi / 4, p=1)
+    with pytest.raises(ValueError, match='cancellation'):
+        join_modes(odd, odd, prepare_gkp('0', epsilon=0.32, amp_cutoff=0.1))
 
 
 def test_join_input_validation_and_independence():

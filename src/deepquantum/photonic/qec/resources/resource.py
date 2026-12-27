@@ -1,6 +1,7 @@
 """Prepare finite-energy square GKP sources."""
 
 import math
+from fractions import Fraction
 
 import torch
 
@@ -15,23 +16,33 @@ _DEFAULT_AMP_CUTOFF = 1e-5
 
 
 @torch.no_grad()
-def _check_moments(state: BosonicState, wire: int) -> None:
+def _check_moments(state: BosonicState, wire: int, source_dtype: torch.dtype | None = None) -> None:
     cov, mean = gaussian_marginal([state.cov[0], state.mean[0]], [wire])
     mean = mean.squeeze(-1)
     weights = state.weight[0] / state.weight[0].sum()
-    delta = mean - (weights[:, None] * mean).sum(0)
-    moment = (weights[:, None, None] * (cov + delta[:, :, None] * delta[:, None, :])).sum(0).real
-    eps = torch.finfo(moment.dtype).eps
-    # Only the 2x2 moment needs higher precision for the determinant.
-    if moment.device.type != 'mps':
-        moment = moment.double()
+    center = (weights[:, None] * mean).sum(0)
+    delta = mean - center
+    # Keep a shared covariance out of the cancelling signed sum.
+    base = cov[0] if len(cov) == 1 else (weights[:, None, None] * cov).sum(0)
+    moment = base + (weights[:, None, None] * (delta[:, :, None] * delta[:, None, :])).sum(0)
+    # Promoting the measurement cannot undo rounding in the input covariance.
+    eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = dqp.hbar / (4 * dqp.kappa**2)
-    qq, pp = moment.diagonal() / vacuum
-    qp = moment[0, 1] / vacuum
-    det = qq * pp - qp.square()
-    # Strong correlations must not make the uncertainty bound vacuous.
-    tol = (64 * eps * (1 + (qq * pp).abs() + qp.square())).clamp_max(math.sqrt(eps))
-    if not (torch.isfinite(det) & (qq > 0) & (pp > 0) & (det > 0) & (det >= 1 - tol)):
+    roundoff = 64 * torch.finfo(moment.dtype).eps * weights.abs().sum()
+    real_mean = center.imag.abs().amax() <= roundoff * math.sqrt(vacuum)
+    real_cov = moment.imag.abs().amax() <= roundoff * vacuum
+    if not (real_mean & real_cov):
+        raise ValueError('Expected real single-mode moments')
+    (qq, qp), (pq, pp) = moment.real.tolist()
+    if not all(map(math.isfinite, (qq, pp, qp, pq))) or not math.isclose(
+        qp, pq, rel_tol=64 * eps, abs_tol=64 * eps * vacuum
+    ):
+        raise ValueError('Expected a finite symmetric single-mode covariance')
+    # Even float64 products can round to the same value. Compare only these three scalars exactly.
+    det = Fraction(qq) * Fraction(pp) - Fraction(qp) ** 2
+    scale = (qq / vacuum) * (pp / vacuum) + (qp / vacuum) * (qp / vacuum)
+    tol = min(math.sqrt(eps), 64 * eps * (1 + scale))
+    if qq <= 0 or pp <= 0 or det / Fraction(vacuum) ** 2 < 1 - tol:
         raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
 
 
