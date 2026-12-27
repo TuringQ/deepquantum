@@ -705,6 +705,40 @@ def test_mixed_gaussian_input_and_state_conversions():
     torch.testing.assert_close(vac.to_dm().to_fock(2)[0, 0, 0, 0, 0], torch.tensor(1, dtype=cdtype))
 
 
+@pytest.mark.parametrize('precision', [torch.float64, torch.float32], ids=['float64', 'float32'])
+@pytest.mark.parametrize('nmode', [2, 4])
+def test_purity_of_strongly_squeezed_moments(nmode, precision):
+    """Accept the rounding errors of pure moments, but not a small loss or errors that spoil the norm."""
+    generator = torch.Generator().manual_seed(nmode)
+    # The loss must exceed the rounding errors, which grow with the antisqueezed variance.
+    losses = [1e-9, 1e-6, 1e-2] if precision == torch.float64 else [1e-2]
+    for r in (0.5, 2.0, 3.2, 4.0):
+        angles = 2 * torch.pi * torch.rand(nmode, 3, generator=generator, dtype=precision)
+        outputs = []
+        for loss in (0.0, *losses):
+            cir = dqp.QumodeCircuit(nmode, 'vac', backend='gaussian')
+            for wire in range(nmode):
+                cir.s(wire, torch.tensor(r, dtype=precision), angles[wire, 0])
+            for _ in range(2):
+                for wire in range(nmode - 1):
+                    cir.bs([wire, wire + 1], angles[wire, 1:])
+            if loss:
+                cir.loss_t(0, torch.tensor(1 - loss, dtype=precision))
+            outputs.append(cir())
+        if precision == torch.float64 or r <= 2:
+            state = BargmannState(outputs.pop(0))
+            assert not state.den_mat
+            tolerance = 1e-8 if precision == torch.float64 else 1e-3
+            torch.testing.assert_close(state.norm(), torch.ones(1, dtype=precision), atol=tolerance, rtol=0)
+        elif r > 3.5:
+            # In single precision, the rounding errors are comparable with the distance to a divergent norm.
+            with pytest.raises(ValueError, match='double precision'):
+                BargmannState(outputs[0])
+        for moments in outputs[-len(losses) :]:
+            with pytest.raises(ValueError, match='pure Gaussian'):
+                BargmannState(moments)
+
+
 def test_gradcheck_through_gates_and_loss():
     def evaluate(r, theta, displacement):
         state = BargmannState([1, 0]).to(dtype)

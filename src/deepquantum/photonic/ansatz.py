@@ -1,6 +1,7 @@
 """Ansatze: various photonic quantum circuits"""
 
 import copy
+import itertools
 import json
 import math
 from operator import index
@@ -13,11 +14,15 @@ import torch
 from numpy.typing import ArrayLike
 from scipy.optimize import root
 
+import deepquantum.photonic as dqp
+
 from ..qmath import is_unitary
-from ..utils import _default_complex_dtype
-from .bargmann import BargmannPolyExp, _moment_kernel, _pair_sums
-from .circuit import QumodeCircuit
+from ..utils import _default_complex_dtype, _snapshot_tensor
+from .bargmann import _characteristic_function, _pair_sums
+from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
+from .gate import Barrier
 from .gradient import _loss_readout
+from .operation import Channel
 from .qmath import sort_dict_fock_basis, takagi
 from .state import BargmannState, FockState, GKPState, _check_grid_params, _grid_ket
 
@@ -297,7 +302,7 @@ class HeraldedGKP(QumodeCircuit):
         amplitudes = torch.tensor([0, 1, 0, -1], dtype=torch.cdouble)
         return _grid_ket(math.pi**0.5, amplitudes, self.epsilon, 1e-4, self.cutoff)
 
-    def forward(self, data: torch.Tensor | None = None, *args: Any, **kwargs: Any) -> Any:
+    def forward(self, data: torch.Tensor | None = None, state: Any = None, *args: Any, **kwargs: Any) -> Any:
         """Run the circuit and return the Gaussian state ``[cov, mean]`` of all modes before detection.
 
         See :meth:`~deepquantum.photonic.circuit.QumodeCircuit.forward` for the other arguments.
@@ -306,7 +311,38 @@ class HeraldedGKP(QumodeCircuit):
             raise ValueError(
                 f'data must have shape ({self.ndata},) or (batch, {self.ndata}), but got {tuple(data.shape)}'
             )
-        return super().forward(data, *args, **kwargs)
+        result = super().forward(data, state, *args, **kwargs)
+        ideal = state is None and not self.sources and self.hardware_model is None
+        # The Bargmann backend does not implement all Gaussian gates. The others use the converted moments.
+        if ideal and all(type(op) in (*_PASSIVE, *_ACTIVE, Barrier) for op in self.operators):
+            # A state is a module. Keep this execution result out of the registered module tree.
+            self.__dict__['_kernel'] = self._evolve_kernel(data)
+        return result
+
+    def _evolve_kernel(self, data: torch.Tensor | None) -> BargmannState:
+        """Evolve the Bargmann kernel through the operations of the circuit.
+
+        Converting the covariance matrix amplifies its rounding errors by the antisqueezed variance. With loss,
+        they enter the event probability in first order. The entries of the kernel itself are bounded by one.
+        """
+        vacuum, den_mat = self.init_state.cov, any(isinstance(op, Channel) for op in self.operators.modules())
+        state = BargmannState('vac', nmode=self.nmode, cutoff=self.cutoff, den_mat=den_mat)
+        state = state.to(device=vacuum.device, dtype=vacuum.dtype)
+        cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=den_mat)
+        cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
+        return cir(data=data)
+
+    def _invalidate_state(self) -> None:
+        super()._invalidate_state()
+        self.__dict__['_kernel'] = None
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> 'HeraldedGKP':
+        """Copy the circuit with its latest result as an independent snapshot."""
+        if self._kernel is not None:
+            for buffer in self._kernel.buffers():
+                _snapshot_tensor(buffer, memo)
+            memo.setdefault(id(getattr(self._kernel, '_loss_fields', None)), [])
+        return super().__deepcopy__(memo)
 
     def herald(self) -> tuple[BargmannState, torch.Tensor]:
         """Condition the latest forward pass on detecting ``photons``.
@@ -316,38 +352,96 @@ class HeraldedGKP(QumodeCircuit):
             ``(batch,)``. The state is a ket for a lossless circuit and a density operator with loss.
 
         Raises:
-            ValueError: If the pattern cannot occur or its probability is lost in rounding errors.
+            ValueError: If the pattern cannot occur or its probability is lost in rounding errors, for any batch entry.
         """
+        self._get_output_state()
         wires = list(range(self.nmode - 1))
-        state, probability = self.post_select(wires, self.photons, detector='pnrd')
-        if not self._is_resolved(probability):
-            raise ValueError('The photon pattern has zero probability within the numerical precision')
+        if self._kernel is None:
+            state, probability = self.post_select(wires, self.photons, detector='pnrd')
+        else:
+            state = self._kernel._condition_on_counts([[wire] for wire in wires], self.photons, 'pnrd')
+            state, probability = self._finish_post_select(
+                state, state.norm(), (self.nmode - 1,), normalize=True, return_info=False
+            )
+        if lost := self._unresolved_events(probability):
+            raise ValueError(
+                f'The photon pattern has zero probability within the numerical precision in batch entries {lost}'
+            )
         return state, probability
 
     @torch.no_grad()
-    def _is_resolved(self, probability: torch.Tensor) -> bool:
-        """Check that small event probabilities do not consist of rounding errors.
+    def _unresolved_events(self, probability: torch.Tensor) -> list[int]:
+        """Find small event probabilities that consist of rounding errors.
 
-        A forbidden pattern gets a tiny probability from kernel entries that should vanish or cancel.
-        Changing the kernel at the rounding level then changes the probability by orders of magnitude,
-        whereas a rare but possible event keeps its value.
+        Repeat the readout after changes of the size of the rounding errors. A rare but possible event keeps
+        its probability, while that of a forbidden one changes by orders of magnitude.
         """
-        eps = torch.finfo(probability.dtype).eps
-        if not bool((probability < eps**0.5).any()):
-            return True
-        source = self._state_for_photon_counting('pnrd')
-        if not isinstance(source, BargmannState):
-            return True
-        n = source.nmode
+        if self._kernel is not None:
+            limit, perturbed = 1, self._perturbed_kernel
+        else:
+            limit, perturbed = self._largest_variance(), self._perturbed_moments
+        eps = self._rounding_error(probability)
+        rows = (probability < eps**0.5 * limit).nonzero().flatten()
+        lost = torch.zeros_like(rows, dtype=torch.bool)
         generator = torch.Generator().manual_seed(0)
-        noise = torch.rand(2, n, n, generator=generator, dtype=torch.double)
-        same, cross = noise + noise.mT
-        if source.den_mat:
-            same = torch.cat([torch.cat([same, cross], -1), torch.cat([cross, same], -1)], -2)
-        mat_a = source.mat_a + 64 * eps * same.to(source.mat_a)
-        shifted = source._with_tensors(mat_a, source.vec_b, source.coeff_c)
-        shifted = shifted._condition_on_counts([[w] for w in range(n - 1)], self.photons, 'pnrd').norm()
-        return bool(((shifted - probability).abs() <= 0.5 * probability).all())
+        for _ in range(2 if len(rows) else 0):
+            state, group = perturbed(rows, 64 * eps, generator)
+            groups = [list(range(wire * group, (wire + 1) * group)) for wire in range(self.nmode - 1)]
+            value = state._condition_on_counts(groups, self.photons, 'pnrd').norm()
+            lost |= ~((value - probability[rows]).abs() <= 0.1 * probability[rows])
+        return rows[lost].tolist()
+
+    def _rounding_error(self, result: torch.Tensor) -> float:
+        """Get the lowest relative precision of the latest forward pass.
+
+        A double-precision loss promotes the result, but not the rounding errors of single-precision gates before it.
+        """
+        gates = (op for op in self.operators if not isinstance(op, Channel))
+        tensors = (x for op in gates for x in itertools.chain(op.parameters(), op.buffers()))
+        dtypes = {x.dtype for x in tensors if x.is_floating_point() or x.is_complex()}
+        return max(torch.finfo(dtype).eps for dtype in {result.dtype, *dtypes})
+
+    @staticmethod
+    def _symmetric_noise(size: int, like: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+        """Draw a real symmetric random matrix for the device and precision of a tensor."""
+        noise = torch.randn(size, size, generator=generator, dtype=torch.double).to(like.real)
+        return noise + noise.mT
+
+    def _perturbed_kernel(
+        self, rows: torch.Tensor, scale: float, generator: torch.Generator
+    ) -> tuple[BargmannState, int]:
+        """Change the entries of the evolved kernel."""
+        state, n = self._kernel._select_batch(rows), self.nmode
+        noise = scale * self._symmetric_noise(n, state.mat_a, generator)
+        if state.den_mat:
+            cross = state.mat_a[..., :n, n:]
+            # The block added by loss is positive, so its small entries are accurate until modes interfere again.
+            ops = [isinstance(op, Channel) for op in self.operators if not isinstance(op, Barrier)]
+            size = cross.abs().amax((-2, -1), keepdim=True) if False in ops[ops.index(True) :] else cross
+            cross = scale * size * self._symmetric_noise(n, state.mat_a, generator)
+            noise = noise.expand_as(cross)
+            noise = torch.cat([torch.cat([noise, cross], -1), torch.cat([cross.mT, noise], -1)], -2)
+        return state._with_tensors(state.mat_a + noise, state.vec_b, state.coeff_c), 1
+
+    def _moments(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Get the joint covariance matrix and mean of the latest forward pass."""
+        source = self._get_output_state()
+        return source if isinstance(source, (list, tuple)) else source.to_joint()
+
+    def _largest_variance(self) -> torch.Tensor:
+        """Get the largest quadrature variance in units of the vacuum variance, at least one."""
+        cov = self._moments()[0]
+        return (4 * dqp.kappa**2 / dqp.hbar * cov.abs().amax((-2, -1))).clamp_min(1)
+
+    def _perturbed_moments(
+        self, rows: torch.Tensor, scale: float, generator: torch.Generator
+    ) -> tuple[BargmannState, int]:
+        """Change the covariance matrix before its conversion."""
+        cov, mean = self._moments()
+        noise = self._symmetric_noise(cov.shape[-1], cov, generator)
+        noise = scale * cov.abs().amax((-2, -1), keepdim=True) * noise
+        cov, mean = ((x.expand(max(len(cov), len(mean)), -1, -1))[rows] for x in (cov + noise, mean))
+        return BargmannState([cov, mean], den_mat=True), cov.shape[-1] // (2 * self.nmode)
 
     def evaluate(self, state: BargmannState) -> dict[str, torch.Tensor]:
         r"""Compare a single-mode state with the finite-energy GKP target.
@@ -377,8 +471,11 @@ class HeraldedGKP(QumodeCircuit):
             raise TypeError(f'state must be a BargmannState, but got {type(state).__name__}')
         if state.nmode != 1:
             raise ValueError(f'state must have a single mode, but got {state.nmode}')
-        tensors = (tensor.to(torch.cdouble) for tensor in (state.mat_a, state.vec_b, state.coeff_c))
-        return _gkp_metrics(state._with_tensors(*tensors), self.target.to(state.mat_a.device))
+        device, kernel = state.mat_a.device, state.polyexp
+        if device.type == 'mps':
+            kernel = kernel.to(device='cpu')
+        info = _gkp_metrics(state._new(kernel.to(dtype=torch.cdouble)), self.target.to(kernel.device))
+        return {key: value.float().to(device) for key, value in info.items()} if device.type == 'mps' else info
 
 
 @_loss_readout
@@ -387,39 +484,19 @@ def _gkp_metrics(state: BargmannState, target: BargmannState) -> dict[str, torch
     weight = state.norm()
     if bool((weight <= 0).any()):
         raise ValueError('GKP metrics require a positive state weight')
-    period = 2 * math.pi**0.5
-    # S_q translates p by one period and S_p translates q by one period.
-    stabilizers = torch.stack([_displacement_mean(state, q, p) for q, p in ((0, period), (period, 0))], dim=-1)
-    stabilizers = stabilizers / weight[:, None]
-    offset = stabilizers.angle() / (2 * math.pi) * weight.new_tensor([1, -1])
+    # The stabilizers S_q = exp(2i sqrt(pi) q) and S_p = exp(-2i sqrt(pi) p).
+    points = 2 * math.pi**0.5 * torch.diag(weight.new_tensor([1, -1]))
+    log_scale, factor = _characteristic_function(state.polyexp, state.den_mat, points)
+    # A stabilizer along an antisqueezed quadrature can be too small to store, but its logarithm is not.
+    log_size = log_scale + factor.abs().log() - weight.log().unsqueeze(-1)
+    offset = factor.angle() / (2 * math.pi) * weight.new_tensor([1, -1])
     # Half a spacing in either direction is the same offset. Rounding would otherwise choose the sign.
     offset = torch.where(offset < -0.5 + 1e-6, 0.5, offset)
     return {
         'fidelity': _ket_overlap(state, target) / weight,
-        'squeezing_db': -10 * torch.log10(-stabilizers.abs().log() / math.pi),
+        'squeezing_db': -10 * torch.log10(-log_size / math.pi),
         'offset': offset,
     }
-
-
-def _displacement_mean(state: BargmannState, q: float, p: float) -> torch.Tensor:
-    r"""Evaluate :math:`\operatorname{Tr}(\rho D)` for a phase-space translation by ``(q, p)`` with :math:`\hbar=1`.
-
-    Substituting :math:`(\alpha,-\alpha^*)` for the sources of the normally ordered generating function
-    before the integration adds its exponent to that of each term. The separate factors overflow
-    for highly squeezed grid states.
-    """
-    alpha = complex(q, p) / 2**0.5
-    polyexp, log_scale = state._density_terms()
-    kernel = _moment_kernel(polyexp, [0])
-    sources = torch.tensor([alpha, -alpha.conjugate()], dtype=kernel.dtype, device=kernel.device)
-    coupling = (kernel.mat_a[..., :2] * sources).sum(-1)
-    exponent = ((kernel.vec_b[..., :2] + coupling[..., :2] / 2) * sources).sum(-1) - abs(alpha) ** 2 / 2
-    if log_scale is not None:
-        exponent = exponent + log_scale
-    shifted = BargmannPolyExp._from_tensors(
-        kernel.mat_a[..., 2:, 2:], kernel.vec_b[..., 2:] + coupling[..., 2:], kernel.coeff_c, kernel.aux_sizes
-    )
-    return shifted._contract([(0, 1)], exponent).evaluate()
 
 
 def _ket_overlap(state: BargmannState, target: BargmannState) -> torch.Tensor:

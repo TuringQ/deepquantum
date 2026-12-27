@@ -845,3 +845,65 @@ def test_scaled_grid_checkpoint(device):
     for state in (single, restored):
         actual = state.wigner(0, npoints=17, normalize=False, plot=False)
         torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)
+
+
+# Characteristic function
+
+
+def characteristic(state, points):
+    log_scale, factor = bargmann._characteristic_function(state.polyexp.to(dtype=torch.cdouble), state.den_mat, points)
+    assert not log_scale.requires_grad
+    return torch.exp(log_scale) * factor
+
+
+@pytest.mark.parametrize('source', ['ket', 'lossy', 'threshold', 'fock', 'grid'])
+def test_characteristic_function_matches_fock_matrices(source):
+    if source == 'fock':
+        state = dqp.BargmannState([(0.6, [0]), (0.3 + 0.2j, [3]), (-0.5j, [8])]).to(torch.double)
+    elif source == 'grid':
+        state = grid_state('T', damping(6))
+    else:
+        detector, photons = ('threshold', [1, 1]) if source == 'threshold' else ('pnrd', [2, 3])
+        state = conditional_circuit(source != 'ket').post_select([1, 2], photons, detector=detector)[0]
+    cutoff = 50
+    fock = state.to_dm().to_fock(cutoff)[0]
+    a = torch.diag(torch.arange(1, cutoff + 100, dtype=torch.double).sqrt(), 1) + 0j
+    q, p = (a + a.mH) / math.sqrt(2), (a - a.mH) / (1j * math.sqrt(2))
+    points = double([[0, 0], [1.3, 0], [0, -2.1], [0.7, 1.9], [3.5, 0.2]])
+    operators = [torch.matrix_exp(1j * (u * q + v * p))[:cutoff, :cutoff] for u, v in points]
+    expected = torch.stack([torch.trace(fock @ operator) for operator in operators])
+    # The density kernel does not use the factored coefficients of a single ket term.
+    for value in (state, state.to_dm()):
+        torch.testing.assert_close(characteristic(value, points)[0], expected, atol=1e-9, rtol=0)
+
+
+@pytest.mark.parametrize('n', [40, 100])
+def test_characteristic_function_at_high_photon_numbers(n):
+    points = double([[0.05, 0], [0, 2.0], [2.5, -2.5], [9.0, 4.0]])
+    square = points.square().sum(-1) / 2
+    laguerre = [torch.ones_like(square), 1 - square]
+    for k in range(1, n):
+        laguerre.append(((2 * k + 1 - square) * laguerre[k] - k * laguerre[k - 1]) / (k + 1))
+    expected = torch.exp(-square / 2) * laguerre[n]
+    ket = dqp.BargmannState([n]).to(torch.double)
+    for state in (ket, ket.to_dm()):
+        torch.testing.assert_close(characteristic(state, points)[0], expected + 0j, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize('lossy', [False, True])
+def test_characteristic_function_derivatives(lossy):
+    points = double([[1.3, 0.4], [0, -2.1]])
+
+    def evaluate(r, theta):
+        cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=lossy)
+        cir.s(0, r, theta)
+        cir.s(1, 0.4 * r, 0.3)
+        cir.d(1, double(0.5), theta)
+        cir.bs([0, 1], [theta, r])
+        if lossy:
+            cir.loss_t(1, double(0.8))
+        cir()
+        return torch.view_as_real(characteristic(cir.post_select([0], [3])[0], points))
+
+    inputs = tuple(double(x).requires_grad_() for x in (0.8, 0.6))
+    assert torch.autograd.gradcheck(evaluate, inputs, fast_mode=True)

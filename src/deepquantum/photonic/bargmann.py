@@ -766,9 +766,21 @@ def gaussian_to_bargmann(
     log_c = -(torch.linalg.slogdet(gamma)[1] + (beta.squeeze(-1).conj() * solved_mean).sum(-1).real) / 2
     coeff_c = log_c.exp()
     if not den_mat:
-        tolerance = 100 * torch.finfo(cov.dtype).eps
+        # The block vanishes for a pure state. Relative rounding errors of the moments change the inverse by at most
+        # |inverse| |gamma| |inverse| elementwise, which grows with the squeezing. A fixed tolerance would reject
+        # pure states with strong squeezing.
+        size = quadrature_to_ladder(torch.linalg.inv(gamma.detach())).abs()
+        size = size @ quadrature_to_ladder(gamma.detach()).abs() @ size / scale**3
+        eps = torch.finfo(cov.dtype).eps
+        tolerance = 4 * eps * size.amax((-2, -1), keepdim=True)
+        # The kernel is normalizable within a distance of about 1 / |gamma|. Larger errors would spoil the ket.
+        limit = 1e-2 / gamma.detach().abs().sum(-1, keepdim=True).amax(-2, keepdim=True)
+        tolerance = torch.minimum(tolerance, limit).clamp_min(100 * eps)
         if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
-            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
+            raise ValueError(
+                'A ket requires a pure Gaussian input; set den_mat=True for mixed inputs, '
+                'or use double precision for strong squeezing'
+            )
         # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
         mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
     return mat_a, solved_mean, coeff_c
@@ -1520,6 +1532,114 @@ def _wigner_function(
     return _phase_space_sum(kernel, den_mat, wire, sources, (xvec, pvec))
 
 
+def _characteristic_function(
+    kernel: BargmannPolyExp, den_mat: bool, points: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Evaluate :math:`\operatorname{Tr}(\rho\,e^{iw^T\hat r})` of one mode for :math:`[\hat q,\hat p]=i`.
+
+    The coefficients :math:`C_{mn}` for :math:`x\pm ip` in :func:`_wigner_function` are those of an operator with
+    finitely many photons. The Fourier transform of its Laguerre functions gives the elements of a displacement,
+
+    .. math::
+
+        \operatorname{Tr}(\rho\,e^{iw^T\hat r}) = c\,e^{E+iw^T\mu}\sum_{mn}C_{mn}\bra m D(\beta)\ket n,
+
+    where :math:`|\beta|^2=w^TVw`. These elements are bounded by one, unlike the monomials of the expanded
+    polynomial, which cancel at high photon numbers. Their common factor :math:`e^{-|\beta|^2/2}` underflows
+    along a strongly antisqueezed quadrature, so only its logarithm is formed.
+
+    Args:
+        kernel: The kernel of a one-mode ket or density operator.
+        den_mat: Whether the kernel represents a density operator.
+        points: The real arguments :math:`w` for :math:`\hat r=(\hat q,\hat p)`, with shape ``(npoints, 2)``.
+
+    Returns:
+        A real logarithm without derivatives and a complex factor, both with shape ``(batch, npoints)``.
+        The result is ``torch.exp(log_scale) * factor``.
+    """
+    # Only the coefficients of a single ket term are needed, not their products with the conjugate ones.
+    factored = not den_mat and kernel.nlin == 1 and 0 < kernel.naux == len(kernel.aux_shape)
+    if den_mat:
+        density, log_scale = kernel, kernel._term_scales()
+    elif factored:
+        # The exponents do not depend on the coefficients. Keep all auxiliaries with the smallest placeholder.
+        unit = kernel.coeff_c.new_ones(()).expand(kernel.batch_size, 1, *([2] * kernel.naux))
+        unit = BargmannPolyExp._from_tensors(kernel.mat_a, kernel.vec_b, unit, kernel.aux_sizes)
+        density, log_scale = unit.tensor_product(unit.conj()), 2 * kernel._term_scales()
+    else:
+        density, log_scale = kernel._projector()
+    points = points.to(kernel.mat_a.real).mT + 0j
+    sources = torch.tensor([[1, 1j], [1, -1j]], dtype=kernel.dtype, device=kernel.device)
+    rounding, exponents, factors = [], [], []
+    for part in torch.arange(density.nlin, device=kernel.device).split(_block_size(density, True, ())):
+        moment = _moment_kernel(_select_terms(density, part), [0])
+        generating, exponent, prefactor = moment._integrate([(2, 3)])
+        generating = _quadrature_sources(generating, sources, 0.5**0.5)
+        terms = _GaussianTerms(generating, exponent, prefactor, log_scale[:, part], rounding)
+        root = terms._whitening()
+        coeff = terms._projector_coefficients(root, kernel) if factored else terms._ladder_coefficients(root)
+        first, second = torch.linalg.solve_triangular(root.mT, points, upper=True).unbind(-2)
+        plus, minus = first + 1j * second, first - 1j * second
+        elements, scale = _displacement_elements(1j * minus, 1j * plus, plus * minus, coeff.shape[-1])
+        elements = coeff.unsqueeze(2) * elements
+        largest = _largest_exponent(scale, elements, (-2, -1))
+        factors.append(prefactor.unsqueeze(-1) * (elements * torch.exp(scale - largest)).sum((-2, -1)))
+        exponent = terms.exponent.unsqueeze(-1) + 1j * (terms.mean @ points) - plus * minus / 2
+        exponents.append(exponent + largest[..., 0, 0])
+    _check_rounding(rounding)
+    exponent, factor = torch.cat(exponents, dim=1), torch.cat(factors, dim=1)
+    largest = _largest_exponent(exponent.real, factor, (1,))
+    return largest.squeeze(1), (factor * torch.exp(exponent - largest)).sum(1)
+
+
+def _largest_exponent(exponent: torch.Tensor, factor: torch.Tensor, dim: tuple[int, ...]) -> torch.Tensor:
+    """Get the logarithm of the largest product ``exp(exponent) * factor``, or zero if all products vanish."""
+    largest = (exponent.detach() + factor.detach().abs().log()).amax(dim, keepdim=True)
+    return torch.where(largest == -torch.inf, 0, largest)
+
+
+def _displacement_elements(
+    raising: torch.Tensor, lowering: torch.Tensor, square: torch.Tensor, size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Evaluate :math:`e^{|\beta|^2/2}\bra m D(\beta)\ket n` for ``size`` levels as ``values * exp(log_scale)``.
+
+    For :math:`m\geq n` and :math:`d=m-n`, the elements are
+    :math:`\sqrt{n!/m!}\,\beta^dL_n^{(d)}(|\beta|^2)`. Those with :math:`m<n` have
+    :math:`-\beta^*` in place of :math:`\beta`. The recurrence in the lower level at fixed :math:`d` acts on these
+    normalized elements and moves their growth to the logarithm.
+
+    Args:
+        raising: The amplitude :math:`\beta`.
+        lowering: The amplitude :math:`-\beta^*`.
+        square: The square :math:`|\beta|^2`, which is complex for the interference of two kernels.
+        size: The number of levels.
+    """
+    square = square.unsqueeze(-1)
+    if size == 1:
+        return torch.ones_like(square).unsqueeze(-1), torch.zeros_like(square.real).unsqueeze(-1)
+    d = torch.arange(size, dtype=square.real.dtype, device=square.device)
+    unit = square.detach().abs().sqrt().clamp_min(1)
+    raising, lowering = (
+        torch.cat([torch.ones_like(square), (x.unsqueeze(-1) / unit).expand(*x.shape, size - 1)], -1).cumprod(-1)
+        for x in (raising, lowering)
+    )
+    current = torch.ones_like(raising)
+    previous, log_scale = torch.zeros_like(current), d * unit.log() - torch.lgamma(d + 1) / 2
+    values, scales = [current], [log_scale]
+    for k in range(size - 1):
+        following = (2 * k + 1 + d - square) * current - torch.sqrt(k * (k + d)) * previous
+        following = following / torch.sqrt((k + 1) * (k + 1 + d))
+        growth = torch.maximum(following.detach().abs(), current.detach().abs())
+        previous, current, log_scale = current / growth, following / growth, log_scale + growth.log()
+        values.append(current)
+        scales.append(log_scale)
+    row = torch.arange(size, device=square.device)[:, None]
+    lower, distance = torch.minimum(row, row.mT), (row - row.mT).abs()
+    power = torch.where(row >= row.mT, raising[..., distance], lowering[..., distance])
+    values, scales = (torch.stack(x, dim=-2)[..., lower, distance] for x in (values, scales))
+    return values * power, scales
+
+
 def _pure_density(kernel: BargmannPolyExp, phase: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
     r"""Square the wavefunction of a one-mode ket, using one term per peak instead of ket-bra pairs.
 
@@ -2011,10 +2131,17 @@ class _GaussianTerms:
         triangular root and free of large cancellations when :math:`\mathrm{root}^T\mathrm{root}` is close to the real
         part of :math:`P`.
         """
+        coeff = self._ladder_coefficients(root)
+        if self.dim == 2 and self.generating.naux:
+            coeff = _rotate_orders(coeff.flatten(0, 1)).reshape(coeff.shape)
+        return coeff
+
+    def _auxiliary_forms(self, root: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Get the linear forms of the auxiliaries in the expansion variables, and their remaining exponent.
+
+        With two quadratures the expansion variables are x + ip and x - ip in whitened coordinates.
+        """
         generating, m = self.generating, self.dim
-        batch, nlin = generating.batch_size, generating.nlin
-        if not generating.naux:
-            return generating.coeff_c.reshape(batch, nlin, *([1] * m))
         coupling = generating.mat_a[..., :m, m:]
         precision = torch.diag_embed(self.precision)
         if self.cross is not None:
@@ -2032,12 +2159,34 @@ class _GaussianTerms:
         else:
             scaled = torch.linalg.solve_triangular(root.mT, slope, upper=True) / math.sqrt(2)
         aux = generating.mat_a[..., m:, m:] - coupling.mT @ slope + scaled.mT @ scaled
-        linear = generating.vec_b[..., m:]
-        size = _polynomial_degree(generating) + 1
         if m == 2:
             # Derivatives along x + ip and x - ip keep the ket and bra variables apart.
             x, p = scaled.unbind(-2)
             scaled = torch.stack([x + 1j * p, x - 1j * p], dim=-2) / math.sqrt(2)
+        return scaled, aux, generating.vec_b[..., m:]
+
+    def _projector_coefficients(self, root: torch.Tensor, ket: BargmannPolyExp) -> torch.Tensor:
+        """Expand a single ket term and form the coefficients of its projector.
+
+        The form along x + ip contains only the ket auxiliaries, and the one along x - ip only their conjugates.
+        """
+        batch, n = ket.batch_size, ket.naux
+        scaled, aux, linear = self._auxiliary_forms(root)
+        values = _fock_coefficients(aux[:, 0, :n, :n], linear[:, 0, :n], linear.new_ones(batch), ket.aux_shape)
+        source = ket.coeff_c.reshape(batch, *ket.aux_shape)
+        coeff, error = _contract_orders(source, scaled[:, 0, :1, :n], values, _polynomial_degree(ket) + 1)
+        norm = torch.linalg.vector_norm(coeff.detach(), dim=-1)
+        self.rounding.append((2 * error * norm, norm**2))
+        return (coeff.unsqueeze(-1) * coeff.conj().unsqueeze(-2)).unsqueeze(1)
+
+    def _ladder_coefficients(self, root: torch.Tensor) -> torch.Tensor:
+        """Get the coefficients of each term in the expansion variables of :meth:`_auxiliary_forms`."""
+        generating, m = self.generating, self.dim
+        batch, nlin = generating.batch_size, generating.nlin
+        if not generating.naux:
+            return generating.coeff_c.reshape(batch, nlin, *([1] * m))
+        scaled, aux, linear = self._auxiliary_forms(root)
+        size = _polynomial_degree(generating) + 1
         if generating.naux > len(generating.aux_shape):
             # A total count couples a block of variables, so expand it together with the polynomial orders.
             zero = scaled.new_zeros(batch, nlin, m, m)
@@ -2056,8 +2205,6 @@ class _GaussianTerms:
             source = generating.coeff_c.reshape(batch * nlin, *shape)
             coeff, error = _contract_orders(source, scaled.reshape(batch * nlin, m, -1), values, size)
             self._record_rounding(coeff, error)
-        if m == 2:
-            coeff = _rotate_orders(coeff)
         return coeff.reshape(batch, nlin, *((size,) * m))
 
 

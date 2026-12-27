@@ -169,6 +169,87 @@ def test_two_mode_squeezed_vacuum_heralds_fock_states(n):
     torch.testing.assert_close(info['fidelity'][0], expected, rtol=0, atol=1e-6)
 
 
+@one_unit
+@pytest.mark.parametrize('transmittance', [None, 0.7])
+@pytest.mark.parametrize('n', [10, 60, 80, 100])
+def test_high_photon_numbers(n, transmittance):
+    r = 2.0
+    cir = dq.HeraldedGKP(2, [n], epsilon=0.05)
+    if transmittance is not None:
+        cir.loss_t(1, double(transmittance))
+    cir(data=two_mode_squeezed(r))
+    state, prob = cir.herald()
+    ratio = math.tanh(r) ** 2
+    torch.testing.assert_close(prob, double([(1 - ratio) * ratio**n]), rtol=1e-9, atol=0)
+    # Loss turns |n> into a binomial mixture of Fock states.
+    t = 1.0 if transmittance is None else transmittance
+    levels = range(n, n + 1) if transmittance is None else range(n + 1)
+    weights = [math.comb(n, k) * t**k * (1 - t) ** (n - k) for k in levels]
+    stabilizer = sum(w * math.exp(-math.pi) * laguerre(k, 2 * math.pi) for w, k in zip(weights, levels, strict=True))
+    info = cir.evaluate(state)
+    torch.testing.assert_close(info['squeezing_db'], double([[to_db(stabilizer)] * 2]), rtol=0, atol=1e-7)
+    target = cir.target.to_fock(n + 1)[0].abs().square()
+    expected = sum(w * target[k] for w, k in zip(weights, levels, strict=True))
+    torch.testing.assert_close(info['fidelity'][0], expected, rtol=0, atol=1e-10)
+    if transmittance is None:
+        torch.testing.assert_close(cir.evaluate(state.to_dm())['squeezing_db'], info['squeezing_db'], rtol=0, atol=1e-9)
+
+
+@one_unit
+def test_pure_output_at_strong_squeezing():
+    data = double([3.2, 0.4, 3.2, 1.5, 1.7, 0.5, 1.0, 0.7])
+    reference = dq.QumodeCircuit(2, 'vac', backend='bargmann').double()
+    for wire in range(2):
+        reference.s(wire, data[2 * wire], data[2 * wire + 1])
+    reference.mzi([0, 1], data[4:6])
+    for wire in range(2):
+        reference.ps(wire, data[6 + wire])
+    reference()
+    expected = reference.post_select([0], [1])[1]
+    cir = dq.HeraldedGKP(2, [1])
+    cir(data=data)
+    # The second route converts the covariance matrix.
+    for state, prob in (cir.herald(), cir.post_select([0], [1])):
+        assert not state.den_mat
+        torch.testing.assert_close(prob, expected, rtol=1e-8, atol=0)
+
+
+@one_unit
+@pytest.mark.parametrize('gate', ['d', 'any', 'opa', 'qp', 'cx', 'cz'])
+def test_additional_gates(gate):
+    cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2).double()
+    args = {'d': (2, 0.5, 0.3), 'any': (torch.eye(3) + 0j,), 'opa': (1, 0.3, 0.2, 0.1), 'qp': (0, 0.3)}
+    getattr(cir, gate)(*args.get(gate, ([0, 1], 0.3)))
+    cir.to(torch.double)
+    cir(data=random_data(3, 5))
+    state, prob = cir.herald()
+    # Conditioning the converted moments also supports gates without a Bargmann kernel.
+    expected_state, expected = cir.post_select([0, 1], [2, 1])
+    assert state.den_mat == expected_state.den_mat
+    torch.testing.assert_close(prob, expected, rtol=1e-10, atol=0)
+    torch.testing.assert_close(state.to_dm().to_fock(8), expected_state.to_dm().to_fock(8), rtol=0, atol=1e-10)
+
+
+@one_unit
+def test_hardware_model_matches_loss_gates():
+    data = random_data(3, 5)
+    results = []
+    for hardware in (False, True):
+        cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2)
+        if hardware:
+            model = dqp.HardwareModel()
+            model.output([0, 1, 2]).loss(t=double(0.95))
+            cir.set_hardware_model(model)
+        else:
+            for wire in range(3):
+                cir.loss_t(wire, double(0.95))
+        cir(data=data)
+        state, prob = cir.herald()
+        results.append([prob, *cir.evaluate(state).values()])
+    for actual, expected in zip(*results, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+
+
 # Metrics
 
 
@@ -180,6 +261,28 @@ def test_squeezed_vacuum_metrics(r):
     expected = 20 * r / math.log(10)
     torch.testing.assert_close(info['squeezing_db'], double([[expected, -expected]]), rtol=0, atol=1e-10)
     torch.testing.assert_close(info['offset'], torch.zeros(1, 2, dtype=torch.double), rtol=0, atol=1e-12)
+
+
+@one_unit
+@pytest.mark.parametrize('r', [2.0, 2.75, 4.0])
+def test_strong_squeezing_metrics_and_derivatives(r):
+    # A zero-angle MZI swaps the modes and turns the squeezed vacuum by a quarter period.
+    cir = dq.HeraldedGKP(2, [0], epsilon=0.2)
+    data = double([r, 0, 0, 0, 0, 0, 0, 0]).requires_grad_()
+    cir(data=data)
+    state, prob = cir.herald()
+    info = cir.evaluate(state)
+    slope = double([-20, 20]) / math.log(10)
+    torch.testing.assert_close(prob, torch.ones(1, dtype=torch.double), rtol=0, atol=1e-10)
+    torch.testing.assert_close(info['squeezing_db'][0], slope * r, rtol=0, atol=1e-8)
+    # Each component has its own finite derivative.
+    for value, expected in zip(info['squeezing_db'][0], slope, strict=True):
+        (grad,) = torch.autograd.grad(value, data, retain_graph=True)
+        assert torch.isfinite(grad).all()
+        torch.testing.assert_close(grad[0], expected, rtol=0, atol=1e-8)
+    for value in (prob, info['fidelity']):
+        (grad,) = torch.autograd.grad(value.sum(), data, retain_graph=True)
+        assert torch.isfinite(grad).all()
 
 
 @pytest.mark.parametrize('shift', [(0.2, 0.0), (0.0, -0.3), (0.5, 0.1), (1.4, -0.8)])
@@ -370,6 +473,62 @@ def test_canceled_pattern_is_rejected():
     cir(data=pack([0.5, 0.5, 0.4], [0, 0, 0], split))
     with pytest.raises(ValueError, match='zero.probability'):
         cir.herald()
+
+
+def interfering_squeezers(r, angle, dtype):
+    """Data of two equal squeezed vacua on a real mixer, which stay separable with even photon numbers."""
+    return torch.tensor([r, 0, r, 0, angle, 0, 0, 0], dtype=dtype)
+
+
+def undo_mixing(cir, dtype):
+    """Mix the modes after the loss and back again, which cancels only up to rounding errors."""
+    theta, phi = torch.tensor([0.7, 0.4], dtype=dtype)
+    cir.bs([0, 1], torch.stack([theta, phi]))
+    cir.bs([0, 1], torch.stack([-theta, phi]))
+
+
+@one_unit
+@pytest.mark.parametrize('noise', ['none', 'loss', 'double_loss', 'mixed_loss', 'hardware'])
+@pytest.mark.parametrize('dtype', [torch.float64, torch.float32], ids=['float64', 'float32'])
+def test_equal_squeezers_forbid_odd_counts(dtype, noise):
+    cir = dq.HeraldedGKP(2, [1], epsilon=0.2)
+    transmittance = torch.tensor(0.98, dtype=torch.float64 if noise == 'double_loss' else dtype)
+    if noise == 'hardware':
+        model = dqp.HardwareModel()
+        model.output(1).loss(t=double(0.98))
+        cir.set_hardware_model(model)
+    elif noise != 'none':
+        # Loss on the remaining mode does not change the counts of the measured one.
+        cir.loss_t(1, transmittance)
+        if noise == 'mixed_loss':
+            undo_mixing(cir, dtype)
+    for r in (0.3, 1.5, 3.25):
+        for angle in (0.4, 1.51, 1.95, 2.8):
+            cir(data=interfering_squeezers(r, angle, dtype))
+            with pytest.raises(ValueError, match='zero.probability'):
+                cir.herald()
+
+
+@one_unit
+def test_forbidden_batch_entries_are_reported():
+    cir = dq.HeraldedGKP(2, [1], epsilon=0.2)
+    cir.loss_t(1, double(0.98))
+    allowed = two_mode_squeezed(1.0)
+    cir(data=torch.stack([allowed, interfering_squeezers(3.25, 1.51, torch.double), allowed]))
+    with pytest.raises(ValueError, match=r'zero probability .* batch entries \[1\]'):
+        cir.herald()
+
+
+@one_unit
+@pytest.mark.parametrize(('r', 'n'), [(1e-4, 4), (1e-2, 9), (0.3, 20)])
+def test_rare_events_with_loss(r, n):
+    # Loss on the remaining mode does not change the event probability.
+    cir = dq.HeraldedGKP(2, [n], epsilon=0.2)
+    cir.loss_t(1, double(0.9))
+    cir(data=two_mode_squeezed(r))
+    _, prob = cir.herald()
+    ratio = math.tanh(r) ** 2
+    torch.testing.assert_close(prob, double([(1 - ratio) * ratio**n]), rtol=1e-9, atol=0)
 
 
 @one_unit
