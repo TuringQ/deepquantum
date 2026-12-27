@@ -29,6 +29,8 @@ from .bargmann import (
     _project_pnr,
     _project_spatial_pnr,
     _project_threshold,
+    _quadrature_density,
+    _wigner_function,
     fock_to_bargmann,
     gaussian_to_bargmann,
     vacuum_bargmann,
@@ -45,7 +47,6 @@ from .moments import (
     quadrature_moments_ladder,
     resolve_photon_centering,
 )
-from .phase_space import phase_grid, quadrature_density, wigner_function
 from .qmath import (
     cv_to_wigner,
     dirac_rep,
@@ -310,6 +311,19 @@ class GaussianState(nn.Module):
         graph_visualizer = GaussianGraphVisualizer(cov, threshold, mode)
         graph_visualizer.draw(layout=layout)
         return graph_visualizer
+
+
+def _phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
+    """Build a quadrature grid from a symmetric half-width or a pair of limits without changing the input."""
+    if isinstance(npoints, bool) or not hasattr(npoints, '__index__') or index(npoints) < 1:
+        raise ValueError(f'npoints must contain positive integers, got {npoints!r}')
+    limits = list(span) if isinstance(span, (list, tuple)) else [-span, span]
+    if len(limits) != 2:
+        raise ValueError(f'{name} must be a number or a pair of limits')
+    start, stop = (float(x) for x in limits)
+    if not (math.isfinite(start) and math.isfinite(stop) and start < stop):
+        raise ValueError(f'{name} must describe a finite increasing interval')
+    return torch.linspace(start, stop, index(npoints), dtype=like.real.dtype, device=like.device)
 
 
 class BargmannState(nn.Module):
@@ -1074,8 +1088,8 @@ class BargmannState(nn.Module):
             raise ValueError('npoints must be an integer or a pair of integers')
         nx, np_ = npoints
         kernel = self._readout_kernel()
-        xvec = phase_grid(xrange, nx, 'xrange', kernel.mat_a)
-        pvec = phase_grid(prange, np_, 'prange', kernel.mat_a)
+        xvec = _phase_grid(xrange, nx, 'xrange', kernel.mat_a)
+        pvec = _phase_grid(prange, np_, 'prange', kernel.mat_a)
         if normalize and min(nx, np_) < 2:
             raise ValueError('Grid normalization requires at least two points in each direction')
         values = self._wigner_values(kernel, wire, xvec, pvec)
@@ -1114,7 +1128,7 @@ class BargmannState(nn.Module):
         """
         wire = self._check_wire(wire)
         kernel = self._readout_kernel()
-        grid = phase_grid(xrange, npoints, 'xrange', kernel.mat_a)
+        grid = _phase_grid(xrange, npoints, 'xrange', kernel.mat_a)
         values = self._marginal_values(kernel, wire, phi, grid).to(self.mat_a.real.dtype)
         if plot:
             plot_marginal(values.detach().cpu(), grid.cpu(), k)
@@ -1150,11 +1164,11 @@ class BargmannState(nn.Module):
     def _wigner_values(
         self, kernel: BargmannPolyExp, wire: int, xvec: torch.Tensor, pvec: torch.Tensor
     ) -> torch.Tensor:
-        return self._check_density(wigner_function(kernel, self.den_mat, wire, xvec, pvec))
+        return self._check_density(_wigner_function(kernel, self.den_mat, wire, xvec, pvec))
 
     @_loss_readout
     def _marginal_values(self, kernel: BargmannPolyExp, wire: int, phi: Any, grid: torch.Tensor) -> torch.Tensor:
-        return self._check_density(quadrature_density(kernel, self.den_mat, wire, phi, grid))
+        return self._check_density(_quadrature_density(kernel, self.den_mat, wire, phi, grid))
 
     @staticmethod
     def _check_density(values: torch.Tensor) -> torch.Tensor:

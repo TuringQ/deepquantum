@@ -10,7 +10,7 @@ from scipy.special import eval_genlaguerre, eval_hermite, gammaln
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
-from deepquantum.photonic import bargmann, phase_space
+from deepquantum.photonic import bargmann
 
 PI = math.pi
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
@@ -495,7 +495,7 @@ def test_correlated_gaussians_match_bosonic_backend():
 def test_screening_keeps_every_relevant_term(monkeypatch):
     bell = bell_pair(dqp.QunaughtState(epsilon=damping(8), amp_cutoff=1e-3, backend='bargmann'))
     values = [(readout(state)[2], density(state, 0.3)[1]) for state in (bell, bell.partial_trace(1))]
-    monkeypatch.setattr(phase_space, '_MIN_SCREENED_TERMS', math.inf)
+    monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', math.inf)
     for state, (wigner, marginal) in zip((bell, bell.partial_trace(1)), values, strict=True):
         torch.testing.assert_close(readout(state)[2], wigner, atol=1e-15, rtol=0)
         torch.testing.assert_close(density(state, 0.3)[1], marginal, atol=1e-15, rtol=0)
@@ -505,7 +505,7 @@ def test_blocks_do_not_change_values(monkeypatch):
     state = conditional_circuit(True).post_select([1, 2], [1, 1], detector='threshold')[0]
     grid = grid_state('T', damping(10))
     expected = [(readout(x)[2], density(x, 0.3)[1]) for x in (state, grid, grid.to_dm())]
-    monkeypatch.setattr(phase_space, '_chunk_capacity', lambda *_: 3)
+    monkeypatch.setattr(bargmann, '_block_size', lambda *_: 3)
     for x, (wigner, marginal) in zip((state, grid, grid.to_dm()), expected, strict=True):
         torch.testing.assert_close(readout(x)[2], wigner, atol=1e-14, rtol=0)
         torch.testing.assert_close(density(x, 0.3)[1], marginal, atol=1e-14, rtol=0)
@@ -640,7 +640,7 @@ def test_bell_pair_gradient():
 
 def test_zero_density_coefficients_keep_derivatives(monkeypatch):
     def slope(threshold):
-        monkeypatch.setattr(phase_space, '_MIN_SCREENED_TERMS', threshold)
+        monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', threshold)
         theta = double(0.0, True)
         density = dqp.GKPState(theta, 0.3, 1e-3, 0.1, backend='bargmann').to_dm()
         value = density.wigner(0, **small)
