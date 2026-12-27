@@ -52,7 +52,7 @@ Photonic circuits:
 - Build passive optics with `cir.ps`, `cir.bs` and `cir.mzi`. Use `cir.s` and `cir.s2` for squeezing, `cir.d` for displacement and `cir.loss_t` for loss specified by power transmittance. Use `cir.add(op)` to compose operations or circuits.
 - Call `cir()` to run the circuit and `cir.draw()` to display its optical elements. Mark data-dependent gates with `encode=True` and pass their parameters in gate order through `cir(data=data)`.
 - Use `cir.any(unitary)` to apply an interferometer matrix or `cir.clements(unitary)` to synthesize it with optical elements. Inspect the ideal passive transformation with `cir.get_unitary()`. Use `dq.UnitaryDecomposer` for Clements or Reck decomposition parameters.
-- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer and `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix.
+- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer, `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix and `dq.HeraldedGKP` prepares approximate GKP states by photon counting.
 
 **Photonic backends and forward results**
 

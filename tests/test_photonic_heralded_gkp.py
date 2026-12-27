@@ -1,0 +1,456 @@
+"""GKP states heralded by photon counting on a Gaussian Boson Sampling circuit."""
+
+import copy
+import math
+
+import pytest
+import torch
+from scipy.stats import unitary_group
+
+import deepquantum as dq
+import deepquantum.photonic as dqp
+
+SQRT_PI = math.sqrt(math.pi)
+PRESETS = ['4m_333', '4m_333_lowsq', '5m_2222', '5m_2222_lowsq', '6m_22222', '8m_1111111']
+
+
+@pytest.fixture(autouse=True, params=[(1.0, 2**-0.5), (2.0, 2**-0.5)], ids=['hbar1', 'hbar2'])
+def photonic_units(request, monkeypatch):
+    monkeypatch.setattr(dqp, 'hbar', request.param[0])
+    monkeypatch.setattr(dqp, 'kappa', request.param[1])
+
+
+# These quantities do not involve quadrature units.
+one_unit = pytest.mark.parametrize('photonic_units', [(2.0, 2**-0.5)], indirect=True, ids=['hbar2'])
+
+
+def double(x):
+    return torch.as_tensor(x, dtype=torch.double)
+
+
+def damping(squeezing_db):
+    return math.atanh(10 ** (-squeezing_db / 10))
+
+
+def pack(r, theta, unitary):
+    """Encode squeezers and an interferometer matrix as circuit data."""
+    unitary = torch.as_tensor(unitary, dtype=torch.cdouble)
+    mesh = dq.Clements(len(unitary), [0] * len(unitary), cutoff=2)
+    angles = mesh.dict2data(dq.UnitaryDecomposer(unitary, 'cssr').decomp()[2], dtype=torch.double)
+    return torch.cat([torch.stack([double(r), double(theta)], dim=-1).flatten(), angles])
+
+
+def random_data(nmode, seed, scale=0.8):
+    generator = torch.Generator().manual_seed(seed)
+    data = 2 * math.pi * torch.rand(nmode**2 + 2 * nmode, generator=generator, dtype=torch.double)
+    data[: 2 * nmode : 2] = scale * torch.rand(nmode, generator=generator, dtype=torch.double)
+    return data
+
+
+def two_mode_squeezed(r):
+    """Data of the two-mode squeezed vacuum from two orthogonal squeezers and a 50:50 beam splitter."""
+    return pack([r, r], [0, math.pi], [[2**-0.5, 2**-0.5], [2**-0.5, -(2**-0.5)]])
+
+
+def laguerre(n, x):
+    values = [1.0, 1.0 - x]
+    for k in range(1, n):
+        values.append(((2 * k + 1 - x) * values[k] - k * values[k - 1]) / (k + 1))
+    return values[n]
+
+
+def to_db(stabilizer):
+    return -10 * math.log10(-math.log(abs(stabilizer)) / math.pi)
+
+
+def fock_stabilizers(rho):
+    """Evaluate the two stabilizers with matrices in a larger Fock space."""
+    cutoff = len(rho)
+    a = torch.diag(torch.arange(1, cutoff + 150, dtype=torch.double).sqrt(), 1) + 0j
+    q, p = (a + a.mH) / math.sqrt(2), (a - a.mH) / (1j * math.sqrt(2))
+    operators = (torch.matrix_exp(sign * 2j * SQRT_PI * x)[:cutoff, :cutoff] for sign, x in ((1, q), (-1, p)))
+    return [torch.trace(rho @ operator).item() for operator in operators]
+
+
+def damped_comb(epsilon, odd):
+    """Position wave function of the damped lattice from the Mehler kernel, with peaks at x_s."""
+    x = torch.linspace(-40, 40, 40001, dtype=torch.double)
+    s = torch.arange(-12, 13)
+    peaks = (2 * s + odd).double() * SQRT_PI
+    signs = double((-1.0) ** s) if odd else torch.ones(len(s), dtype=torch.double)
+    exponent = -(peaks**2) * math.tanh(epsilon) / 2
+    exponent = exponent - (x[:, None] - peaks / math.cosh(epsilon)) ** 2 / (2 * math.tanh(epsilon))
+    psi = torch.exp(exponent) @ signs
+    dx = x[1] - x[0]
+    psi = psi / (psi.square().sum() * dx).sqrt()
+    k = 2 * math.pi * torch.fft.fftfreq(len(x), dx.item(), dtype=torch.double)
+    shifted = torch.fft.ifft(torch.fft.fft(psi) * torch.exp(-2j * SQRT_PI * k)).real
+    stabilizers = [(psi**2 * torch.cos(2 * SQRT_PI * x)).sum() * dx, (psi * shifted).sum() * dx]
+    return x, psi, [value.item() for value in stabilizers]
+
+
+# Circuit
+
+
+def test_output_shapes_and_order_of_parameters():
+    cir = dq.HeraldedGKP(4, [3, 3, 3], epsilon=0.1, cutoff=30)
+    assert [tuple(op.wires) for op in cir.operators] == [
+        *((w,) for w in range(4)),
+        *((0, 1), (2, 3), (1, 2), (0, 1), (2, 3), (1, 2)),
+        *((w,) for w in range(4)),
+    ]
+    assert cir.ndata == 24
+    batch = torch.stack([random_data(4, seed) for seed in range(3)])
+    for data, size in ((batch[0], 1), (batch, 3)):
+        cov, mean = cir(data=data)
+        assert cov.shape == (size, 8, 8)
+        assert mean.shape == (size, 8, 1)
+        state, prob = cir.herald()
+        info = cir.evaluate(state)
+        assert (state.nmode, state.den_mat, state.cutoff) == (1, False, 30)
+        assert list(info) == ['fidelity', 'squeezing_db', 'offset']
+        assert [x.shape for x in (prob, *info.values())] == [(size,), (size,), (size, 2), (size, 2)]
+        assert {x.dtype for x in (cov, prob, *info.values())} == {torch.double}
+        torch.testing.assert_close(state.norm(), torch.ones(size, dtype=torch.double))
+
+
+def test_batch_matches_individual_runs():
+    cir = dq.HeraldedGKP(3, [2, 3], epsilon=0.1)
+    batch = torch.stack([random_data(3, seed) for seed in range(3)])
+    results = []
+    for data in (batch, *batch):
+        cir(data=data)
+        state, prob = cir.herald()
+        results.append([prob, *cir.evaluate(state).values()])
+    for i, row in enumerate(results[1:]):
+        for actual, expected in zip(row, results[0], strict=True):
+            torch.testing.assert_close(actual[0], expected[i], rtol=1e-9, atol=1e-9)
+
+
+@one_unit
+def test_circuit_matches_fock_simulation():
+    r, theta = [0.3, 0.25, 0.2], [0.4, 2.0, -1.0]
+    unitary = torch.tensor(unitary_group.rvs(3, random_state=5), dtype=torch.cdouble)
+    cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2)
+    cir(data=pack(r, theta, unitary))
+    state, prob = cir.herald()
+    cutoff = 8
+    fock = dq.QumodeCircuit(3, 'vac', cutoff=cutoff, basis=False).double()
+    for wire in range(3):
+        fock.s(wire, double(r[wire]), double(theta[wire]))
+    fock.any(unitary)
+    fock.to(torch.double)
+    # The interferometer conserves the total photon number, so amplitudes with a total below the cutoff are exact.
+    expected = fock()[0, 2, 1, : cutoff - 3]
+    actual = state.to_fock(cutoff - 3)[0] * prob.sqrt()
+    phase = torch.exp(1j * (expected[1] / actual[1]).angle())
+    torch.testing.assert_close(actual * phase, expected, rtol=1e-9, atol=1e-13)
+
+
+@pytest.mark.parametrize('n', [0, 1, 2, 5, 9])
+def test_two_mode_squeezed_vacuum_heralds_fock_states(n):
+    r = 0.9
+    cir = dq.HeraldedGKP(2, [n], epsilon=0.13)
+    cir(data=two_mode_squeezed(r))
+    state, prob = cir.herald()
+    info = cir.evaluate(state)
+    ratio = math.tanh(r) ** 2
+    torch.testing.assert_close(prob, double([(1 - ratio) * ratio**n]), rtol=1e-11, atol=0)
+    stabilizer = math.exp(-math.pi) * laguerre(n, 2 * math.pi)
+    torch.testing.assert_close(info['squeezing_db'], double([[to_db(stabilizer)] * 2]), rtol=0, atol=1e-8)
+    torch.testing.assert_close(info['offset'], double([[0.5 if stabilizer < 0 else 0.0] * 2]), rtol=0, atol=1e-9)
+    # The fidelity is the photon-number probability of the target.
+    x, psi, _ = damped_comb(0.13, n % 2)
+    hermite = [math.pi**-0.25 * torch.exp(-(x**2) / 2)]
+    hermite.append(math.sqrt(2) * x * hermite[0])
+    for k in range(2, n + 1):
+        hermite.append(math.sqrt(2 / k) * x * hermite[-1] - math.sqrt((k - 1) / k) * hermite[-2])
+    expected = ((hermite[n] * psi).sum() * (x[1] - x[0])) ** 2
+    torch.testing.assert_close(info['fidelity'][0], expected, rtol=0, atol=1e-6)
+
+
+# Metrics
+
+
+@pytest.mark.parametrize('r', [0.0, 0.3, 1.2])
+def test_squeezed_vacuum_metrics(r):
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.s(0, double(r), double(0.0))
+    info = dq.HeraldedGKP(2, [0]).evaluate(cir())
+    expected = 20 * r / math.log(10)
+    torch.testing.assert_close(info['squeezing_db'], double([[expected, -expected]]), rtol=0, atol=1e-10)
+    torch.testing.assert_close(info['offset'], torch.zeros(1, 2, dtype=torch.double), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('shift', [(0.2, 0.0), (0.0, -0.3), (0.5, 0.1), (1.4, -0.8)])
+def test_offset_of_displaced_target(shift):
+    circuit = dq.HeraldedGKP(2, [2], epsilon=damping(10))
+    alpha = complex(*shift) * SQRT_PI / math.sqrt(2)
+    cir = dq.QumodeCircuit(1, circuit.target, backend='bargmann')
+    cir.d(0, double(abs(alpha)), double(math.atan2(alpha.imag, alpha.real)))
+    info = circuit.evaluate(cir())
+    expected = double([[-((0.5 - x) % 1 - 0.5) for x in shift]])
+    torch.testing.assert_close(info['offset'], expected, rtol=0, atol=1e-9)
+    squeezing = circuit.evaluate(circuit.target)['squeezing_db']
+    torch.testing.assert_close(info['squeezing_db'], squeezing, rtol=0, atol=1e-8)
+
+
+@one_unit
+@pytest.mark.parametrize('squeezing_db', [8, 10, 12, 14, 16])
+@pytest.mark.parametrize('photons', [2, 3])
+def test_target_matches_damped_lattice(photons, squeezing_db):
+    epsilon = damping(squeezing_db)
+    cir = dq.HeraldedGKP(2, [photons], epsilon=epsilon)
+    odd = photons % 2
+    _, _, stabilizers = damped_comb(epsilon, odd)
+    for state in (cir.target, cir.target.to_dm()):
+        info = cir.evaluate(state)
+        torch.testing.assert_close(info['fidelity'], torch.ones(1, dtype=torch.double), rtol=0, atol=1e-6)
+        expected = double([[to_db(value) for value in stabilizers]])
+        torch.testing.assert_close(info['squeezing_db'], expected, rtol=0, atol=2e-5)
+        torch.testing.assert_close(info['offset'], double([[0.0, 0.5 * odd]]), rtol=0, atol=1e-9)
+
+
+@one_unit
+@pytest.mark.parametrize('squeezing_db', [6, 9, 12])
+def test_target_has_definite_parity(squeezing_db):
+    # Every comb keeps the same peaks on both sides of the origin.
+    for photons in (2, 3):
+        target = dq.HeraldedGKP(2, [photons], epsilon=damping(squeezing_db)).target
+        wrong = target.to_fock(40)[0, 1 - photons % 2 :: 2]
+        assert wrong.abs().max() < 1e-13
+
+
+@one_unit
+def test_even_target_is_logical_zero():
+    cir = dq.HeraldedGKP(2, [4], epsilon=0.1, cutoff=9)
+    expected = dqp.GKPState(0, 0, epsilon=0.1, cutoff=9, backend='bargmann')
+    assert cir.target.cutoff == 9
+    for actual, reference in zip(cir.target.buffers(), expected.buffers(), strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@one_unit
+def test_loss_gives_a_density_operator():
+    data = random_data(3, 4)
+    cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2)
+    for wire in range(3):
+        cir.loss_t(wire, double(0.9))
+    cir(data=data)
+    state, prob = cir.herald()
+    assert state.den_mat
+    info = cir.evaluate(state)
+    rho = state.to_fock(50)[0]
+    torch.testing.assert_close(torch.trace(rho).real, double(1.0), rtol=0, atol=1e-8)
+    stabilizers = fock_stabilizers(rho)
+    torch.testing.assert_close(info['squeezing_db'][0], double([to_db(x) for x in stabilizers]), rtol=0, atol=1e-5)
+    target = cir.target.to_fock(50)[0]
+    torch.testing.assert_close(info['fidelity'][0], (target.conj() @ rho @ target).real, rtol=0, atol=1e-7)
+    # A weight that is not one does not change the metrics.
+    weighted, weight = cir.post_select([0, 1], [2, 1], normalize=False)
+    torch.testing.assert_close(weight, prob)
+    for actual, expected in zip(cir.evaluate(weighted).values(), info.values(), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9)
+
+
+# Derivatives
+
+
+@one_unit
+@pytest.mark.parametrize('lossy', [False, True])
+def test_gradients(lossy):
+    cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2)
+    if lossy:
+        cir.loss_t(0, double(0.9))
+
+    def readout(data):
+        cir(data=data)
+        state, prob = cir.herald()
+        info = cir.evaluate(state)
+        return prob, info['fidelity'], info['squeezing_db']
+
+    data = random_data(3, 7).requires_grad_()
+    assert torch.autograd.gradcheck(readout, (data,), atol=1e-6, rtol=1e-4, fast_mode=True)
+
+
+@one_unit
+def test_loss_gradient_at_unit_transmission():
+    def fidelity(transmittance):
+        cir = dq.HeraldedGKP(2, [2], epsilon=0.2)
+        cir.loss_t(1, 1 * transmittance)
+        cir(data=two_mode_squeezed(0.7))
+        return cir.evaluate(cir.herald()[0])['fidelity'].sum()
+
+    one = torch.ones((), dtype=torch.double, requires_grad=True)
+    (slope,) = torch.autograd.grad(fidelity(one), one)
+    step = 1e-5
+    values = [fidelity(double(1 - i * step)).detach() for i in range(3)]
+    expected = (3 * values[0] - 4 * values[1] + values[2]) / (2 * step)
+    torch.testing.assert_close(slope, expected, rtol=1e-4, atol=1e-7)
+
+
+@one_unit
+def test_optimizer_improves_random_parameters():
+    cir = dq.HeraldedGKP(3, [2, 2], epsilon=0.2)
+    data = random_data(3, 1).requires_grad_()
+    optimizer = torch.optim.Adam([data], lr=0.03)
+    history = []
+    for _ in range(30):
+        optimizer.zero_grad()
+        cir(data=data)
+        state, prob = cir.herald()
+        loss = -(cir.evaluate(state)['fidelity'] + 0.02 * prob.log10()).sum()
+        loss.backward()
+        optimizer.step()
+        history.append(loss.item())
+    assert history[-1] < history[0] - 0.05
+
+
+# Validation
+
+
+@pytest.mark.parametrize(
+    ('nmode', 'photons'), [(1, []), (3, [1]), (3, [1, 2, 3]), (3, [1, -1]), (3, [1, 0.5]), (3, 2), (2, ['1'])]
+)
+def test_invalid_patterns(nmode, photons):
+    with pytest.raises(ValueError, match='modes|photons'):
+        dq.HeraldedGKP(nmode, photons)
+
+
+@pytest.mark.parametrize('epsilon', [0.0, -0.1, math.nan, math.inf])
+def test_invalid_epsilon(epsilon):
+    with pytest.raises(ValueError, match='epsilon'):
+        dq.HeraldedGKP(3, [1, 1], epsilon=epsilon)
+
+
+@pytest.mark.parametrize('shape', [(14,), (16,), (2, 14), (1, 1, 15), ()])
+def test_invalid_data_shape(shape):
+    cir = dq.HeraldedGKP(3, [1, 1])
+    with pytest.raises(ValueError, match='data must have shape'):
+        cir(data=torch.zeros(shape))
+
+
+def test_invalid_states():
+    cir = dq.HeraldedGKP(3, [1, 1])
+    with pytest.raises(TypeError, match='BargmannState'):
+        cir.evaluate(dqp.GKPState(0, 0))
+    with pytest.raises(ValueError, match='single mode'):
+        cir.evaluate(dqp.BargmannState('vac', nmode=2))
+    state = dqp.BargmannState('vac')
+    with pytest.raises(ValueError, match='positive state weight'):
+        cir.evaluate(state._with_tensors(state.mat_a, state.vec_b, 0 * state.coeff_c))
+    with pytest.raises(RuntimeError, match='forward'):
+        cir.herald()
+
+
+@one_unit
+@pytest.mark.parametrize('lossy', [False, True])
+def test_forbidden_pattern_is_rejected(lossy):
+    # Mode 0 does not couple to the others, so its squeezed vacuum has no odd photon number.
+    cir = dq.HeraldedGKP(3, [3, 1], epsilon=0.2)
+    unitary = torch.eye(3, dtype=torch.cdouble)
+    unitary[1:, 1:] = torch.tensor([[1, 1], [1, -1]]) / math.sqrt(2)
+    if lossy:
+        cir.loss_t(1, double(0.9))
+    data = pack([0.6, 0.5, 0.4], [0, 0, 1], unitary)
+    cir(data=data)
+    with pytest.raises(ValueError, match='zero.probability'):
+        cir.herald()
+    cir(data=torch.stack([random_data(3, 0), data]))
+    with pytest.raises(ValueError, match='zero.probability'):
+        cir.herald()
+
+
+@one_unit
+def test_canceled_pattern_is_rejected():
+    # Equal squeezed vacua leave a real beam splitter as independent squeezed vacua. The two paths to
+    # one photon in each port cancel.
+    split = torch.tensor([[1, 1, 0], [1, -1, 0], [0, 0, math.sqrt(2)]], dtype=torch.cdouble) / math.sqrt(2)
+    cir = dq.HeraldedGKP(3, [1, 1], epsilon=0.2)
+    cir(data=pack([0.5, 0.5, 0.4], [0, 0, 0], split))
+    with pytest.raises(ValueError, match='zero.probability'):
+        cir.herald()
+
+
+@one_unit
+def test_rare_events_are_kept():
+    # All photons come from weak squeezing or from a weak coupling.
+    r = 1e-4
+    cir = dq.HeraldedGKP(2, [4], epsilon=0.2)
+    cir(data=two_mode_squeezed(r))
+    _, prob = cir.herald()
+    ratio = math.tanh(r) ** 2
+    torch.testing.assert_close(prob, double([(1 - ratio) * ratio**4]), rtol=1e-7, atol=0)
+    angle = 1e-6
+    unitary = [[math.cos(angle), math.sin(angle)], [-math.sin(angle), math.cos(angle)]]
+    cir = dq.HeraldedGKP(2, [3], epsilon=0.2)
+    cir(data=pack([0, 0.8], [0, 0], unitary))
+    state, prob = cir.herald()
+    assert 0 < prob.item() < 1e-30
+    # Three weakly coupled photons leave an odd number behind.
+    assert state.to_fock(8)[0, ::2].abs().max() < 1e-6
+
+
+@one_unit
+def test_single_precision_and_copies():
+    data = random_data(3, 2)
+    cir = dq.HeraldedGKP(3, [2, 1], epsilon=0.2)
+    results = []
+    for value in (data, data.float()):
+        cir(data=value)
+        state, prob = cir.herald()
+        dtype = state.mat_a.dtype
+        results.append([prob.double(), *cir.evaluate(state).values()])
+        assert state.mat_a.dtype == dtype
+    assert dtype == torch.complex64
+    for actual, expected in zip(*results, strict=True):
+        assert actual.dtype == torch.double
+        torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+    cir(data=data)
+    copied = copy.deepcopy(cir)
+    assert isinstance(copied, dq.HeraldedGKP)
+    torch.testing.assert_close(copied.herald()[1], cir.herald()[1])
+
+
+# Stored parameters
+
+
+@one_unit
+def test_preset_names():
+    presets = dq.HeraldedGKP.presets()
+    assert list(presets) == PRESETS
+    assert all('data' not in entry for entry in presets.values())
+    presets['4m_333']['photons'].append(1)
+    assert dq.HeraldedGKP.presets()['4m_333']['photons'] == [3, 3, 3]
+    with pytest.raises(ValueError, match='Available presets: 4m_333'):
+        dq.HeraldedGKP.from_preset('unknown')
+
+
+@pytest.mark.parametrize('name', PRESETS)
+def test_presets_reproduce_stored_metrics(name):
+    entry = dq.HeraldedGKP.presets()[name]
+    cir, data = dq.HeraldedGKP.from_preset(name)
+    assert (cir.nmode, list(cir.photons), cir.epsilon) == (entry['nmode'], entry['photons'], entry['epsilon'])
+    assert data.dtype == torch.double
+    cir(data=data)
+    state, prob = cir.herald()
+    info = cir.evaluate(state)
+    assert not state.den_mat
+    torch.testing.assert_close(prob, double([entry['probability']]), rtol=1e-5, atol=0)
+    torch.testing.assert_close(info['fidelity'], double([entry['fidelity']]), rtol=0, atol=1e-6)
+    torch.testing.assert_close(info['squeezing_db'], double([entry['squeezing_db']]), rtol=0, atol=1e-4)
+    odd = sum(entry['photons']) % 2
+    torch.testing.assert_close(info['offset'], double([[0.0, 0.5 * odd]]), rtol=0, atol=1e-6)
+    largest = 20 / math.log(10) * data[: 2 * cir.nmode : 2].max().item()
+    assert largest == pytest.approx(entry['input_squeezing_db'], abs=1e-4)
+
+
+@one_unit
+def test_preset_matches_independent_search_result():
+    # Probability and effective squeezing of seed 13 from the engine that found these parameters.
+    cir, data = dq.HeraldedGKP.from_preset('4m_333')
+    cir(data=data)
+    state, prob = cir.herald()
+    info = cir.evaluate(state)
+    torch.testing.assert_close(prob, double([0.0010377267228207]), rtol=1e-5, atol=0)
+    torch.testing.assert_close(info['squeezing_db'], double([[9.0061793, 6.5237147]]), rtol=0, atol=1e-4)

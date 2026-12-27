@@ -1329,7 +1329,7 @@ def _grid_ket(
 
     Args:
         spacing: Distance between neighboring peaks for :math:`\hbar=1`.
-        amplitudes: Complex amplitudes of one or two interleaved combs, assigned to the peaks in turn.
+        amplitudes: Complex amplitudes of interleaved combs, assigned to the peaks in turn from the origin.
         epsilon: The finite energy damping parameter.
         amp_cutoff: Damping envelope threshold relative to the largest peak of the same comb.
         cutoff: The default Fock space truncation for readout.
@@ -1339,13 +1339,15 @@ def _grid_ket(
     # truncated combs fixed for all Bloch angles, including zero amplitudes with nonzero angle derivatives.
     ncomb = len(amplitudes)
     bound = -2 * math.log(amp_cutoff) / math.tanh(eps) / spacing**2
-    smax = math.isqrt(math.floor(bound + ncomb - 1))
+    smax = math.isqrt(math.floor(bound + (ncomb // 2) ** 2))
     if (smax * spacing) ** 2 / 2 > -math.log(torch.finfo(torch.double).tiny):
         raise ValueError('The squeezing exceeds the double-precision range of the ket. Increase epsilon or amp_cutoff')
     # The coefficients exp(-x**2 / 2) underflow in single precision at moderate squeezing.
     epsilon = torch.as_tensor(epsilon, dtype=torch.double)
     s = torch.arange(-smax, smax + 1, device=epsilon.device)
-    s = s[s**2 - (s % ncomb) ** 2 < bound]
+    # The largest peak of a comb is the one nearest to the origin, on either side.
+    nearest = torch.minimum(s % ncomb, -s % ncomb)
+    s = s[s**2 - nearest**2 < bound]
     amplitudes = amplitudes.to(epsilon.device)[s % ncomb]
     x = s.double() * spacing
     nterm = len(x)

@@ -99,6 +99,7 @@ from .photonic import (
     GKPState,
     GaussianBosonSampling,
     GaussianState,
+    HeraldedGKP,
     QumodeCircuit,
     QumodeCircuitTDM,
     QunaughtState,
