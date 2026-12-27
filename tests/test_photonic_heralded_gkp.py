@@ -155,6 +155,74 @@ def test_set_init_state_thermal_counts(nbar):
     torch.testing.assert_close(state.norm(), torch.ones_like(prob))
 
 
+@one_unit
+@pytest.mark.parametrize(('dtype', 'kappa'), [(torch.float32, 1.3), (torch.float64, 0.75)])
+def test_nonstandard_vacuum_units(monkeypatch, dtype, kappa):
+    monkeypatch.setattr(dqp, 'hbar', 1.0)
+    monkeypatch.setattr(dqp, 'kappa', kappa)
+    cir = dq.HeraldedGKP(2, [1]).to(dtype)
+    for initial in (None, 'vac'):
+        cir(data=torch.zeros(cir.ndata, dtype=dtype), state=initial)
+        with pytest.raises(ValueError, match='zero probability'):
+            cir.herald()
+
+
+@one_unit
+@pytest.mark.parametrize('lossy', [False, True])
+def test_input_squeezing_preserves_parity_in_mixed_batch(lossy):
+    # Only the thermal row can have an odd count. Loss is confined to the unmeasured port.
+    source = dq.QumodeCircuit(2, 'vac', backend='gaussian').float()
+    source.s(1, encode=True)
+    cov, mean = source(data=torch.tensor([[0.8, 0.5], [0, 0], [2.0, 0.5], [2.2, 0]], dtype=torch.float32))
+    cov[1, 1, 1] = cov[1, 3, 3] = 1 + 2 * torch.finfo(torch.float32).eps
+    cir = dq.HeraldedGKP(2, [1]).float()
+    if lossy:
+        cir.loss_t(1, torch.tensor(0.98, dtype=torch.float32))
+    cir.set_init_state([cov, mean])
+    cir(data=torch.zeros(cir.ndata, dtype=torch.float32))
+    with pytest.raises(ValueError, match=r'zero probability .* batch entries \[0, 2, 3\]'):
+        cir.herald()
+
+
+@one_unit
+@pytest.mark.parametrize(('dtype', 'alpha'), [(torch.float32, 10.0), (torch.float32, 12.0), (torch.float64, 28.0)])
+@pytest.mark.parametrize('lossy', [False, True])
+def test_large_displacement_on_remaining_mode(dtype, alpha, lossy):
+    # Zero controls swap the modes. Displacing the retained mode cannot affect the count.
+    source = dq.QumodeCircuit(2, 'vac', backend='gaussian').to(dtype)
+    source.d(0, encode=True)
+    source.d(1, encode=True)
+    controls = torch.tensor([[alpha, 0.2, 0, 0], [alpha, 0.2, 0.5, 0.1]], dtype=dtype, requires_grad=True)
+    cir = dq.HeraldedGKP(2, [0]).to(dtype)
+    if lossy:
+        cir.loss_t(1, torch.tensor(0.98, dtype=dtype))
+    cir.set_init_state(source(data=controls))
+    cir(data=torch.zeros(2, cir.ndata, dtype=dtype))
+    state, prob = cir.herald()
+    expected = (-controls[:, 2].square()).exp()
+    torch.testing.assert_close(prob, expected)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
+    torch.testing.assert_close(state.to_dm().norm(), torch.ones_like(prob))
+    (grad,) = torch.autograd.grad(prob.sum(), controls)
+    (reference,) = torch.autograd.grad(expected.sum(), controls)
+    torch.testing.assert_close(grad, reference)
+
+
+@one_unit
+@pytest.mark.parametrize(('dtype', 'phase'), [(torch.float32, 1e-4), (torch.float64, 1e-7)])
+def test_explicit_vacuum_matches_default_rare_event(dtype, phase):
+    cir = dq.HeraldedGKP(2, [1]).to(dtype)
+    data = torch.tensor([1.0, 0, 1.0, phase, math.pi / 2, 0, 0, 0], dtype=dtype)
+    cir(data=data)
+    expected, weight = cir.herald()
+    assert weight.item() > 0
+    for initial in ('vac', dq.GaussianState('vac', nmode=2).to(dtype)):
+        cir(data=data, state=initial)
+        state, prob = cir.herald()
+        torch.testing.assert_close(prob, weight, rtol=1e-5, atol=0)
+        torch.testing.assert_close(state.to_fock(8), expected.to_fock(8))
+
+
 def test_output_shapes_and_order_of_parameters():
     cir = dq.HeraldedGKP(4, [3, 3, 3], epsilon=0.1, cutoff=30)
     assert [tuple(op.wires) for op in cir.operators] == [

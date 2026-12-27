@@ -23,8 +23,8 @@ from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
 from .gate import Barrier
 from .gradient import _loss_readout
 from .operation import Channel
-from .qmath import sort_dict_fock_basis, takagi
-from .state import BargmannState, FockState, GKPState, _check_grid_params, _grid_ket
+from .qmath import quadrature_to_ladder, sort_dict_fock_basis, takagi
+from .state import BargmannState, FockState, GKPState, GaussianState, _check_grid_params, _grid_ket
 
 
 def _clements_layout(nmode: int) -> list[tuple[int, int]]:
@@ -313,24 +313,94 @@ class HeraldedGKP(QumodeCircuit):
             raise ValueError(
                 f'data must have shape ({self.ndata},) or (batch, {self.ndata}), but got {tuple(data.shape)}'
             )
+        # Use the same preparation for both evolutions, including a one-run override.
+        direct = (
+            self.backend == 'gaussian'
+            and not self.sources
+            and self.hardware_model is None
+            and all(type(op) in (*_PASSIVE, *_ACTIVE, Barrier) for op in self.operators)
+        )
+        if direct and state is not None and not isinstance(state, GaussianState):
+            state = GaussianState(state, nmode=self.nmode, cutoff=self.cutoff)
         result = super().forward(data, state, *args, **kwargs)
-        ideal = state is None and not self.sources and self.hardware_model is None
-        # The Bargmann backend does not implement all Gaussian gates. The others use the converted moments.
-        if ideal and all(type(op) in (*_PASSIVE, *_ACTIVE, Barrier) for op in self.operators):
+        if direct:
             # A state is a module. Keep this execution result out of the registered module tree.
-            self.__dict__['_kernel'] = self._evolve_kernel(data)
+            self.__dict__['_kernel'] = self._evolve_kernel(data, self.init_state if state is None else state)
         return result
 
-    def _evolve_kernel(self, data: torch.Tensor | None) -> BargmannState:
+    @staticmethod
+    @torch.no_grad()
+    def _pure_input_rows(cov: torch.Tensor) -> torch.Tensor:
+        """Test V Omega V^T = Omega in vacuum units with entrywise rounding bounds."""
+        n = cov.shape[-1] // 2
+        eye = torch.eye(2 * n, dtype=cov.dtype, device=cov.device)
+        q, p = eye.chunk(2, dim=-1)
+        omega = torch.cat([-p, q], dim=-1)
+        v = cov * (4 * dqp.kappa**2 / dqp.hbar)
+        x, y = v.chunk(2, dim=-1)
+        product = x @ y.mT
+        # Large terms can cancel for a rotated squeezed state. Bound each entry separately
+        # so that a large variance cannot hide a thermal population in another mode.
+        size = x.abs() @ y.mT.abs()
+        # Forming a squeezed quadrature can already lose precision in cosh(r) - sinh(r).
+        # Include the conjugate variance for a squeezed mode, but keep the tighter bound
+        # for a phase-insensitive input where a small excess variance can be thermal.
+        vq, vp = v.diagonal(dim1=-2, dim2=-1).chunk(2, dim=-1)
+        squeezed = (vq != vp) | (y[..., :n, :].diagonal(dim1=-2, dim2=-1) != 0)
+        local = torch.where(squeezed, vq + vp, 0).repeat(1, 2)
+        bound = size + size.mT + local.unsqueeze(-1) + local.unsqueeze(-2)
+        error = (product - product.mT - omega).abs()
+        pure = (error <= 3 * torch.finfo(cov.dtype).eps * bound).all((-2, -1))
+        if cov.dtype == torch.double:
+            # cir.double() may have promoted an already rounded single-precision vacuum.
+            vacuum = eye.float() * dqp.hbar / (4 * dqp.kappa**2)
+            pure |= (cov == vacuum).all((-2, -1))
+        return pure
+
+    def _input_kernel(self, initial: GaussianState) -> BargmannState:
+        """Convert the centered input first, keeping the displacement exponent separate."""
+        cov, mean = initial.cov, initial.mean
+        den_mat = not self._known_pure_gaussian_output()
+        displaced = (
+            mean.requires_grad or torch.autograd.forward_ad.unpack_dual(mean).tangent is not None or bool(mean.any())
+        )
+        centered = [cov, torch.zeros_like(mean)] if displaced else initial
+        state = BargmannState(centered, cutoff=self.cutoff, den_mat=den_mat)
+        if den_mat:
+            # Pure inputs have no ket-bra coupling. Remove only the conversion residue,
+            # before any physical loss, preserving derivatives of trainable covariances.
+            n = self.nmode
+            pure = self._pure_input_rows(cov)[:, None, None, None]
+            a = state.mat_a
+            residue = torch.where(pure, a[..., :n, n:].detach(), 0)
+            if bool(residue.any()):
+                a = a.clone()
+                a[..., :n, n:] -= residue
+                a[..., n:, :n] -= residue.mT
+                state = state._with_tensors(a, state.vec_b, state.coeff_c)
+                weight = torch.where(pure.flatten(), state.norm(), 1)
+                state = state._normalize(weight)
+        if not displaced:
+            return state
+        if not bool(torch.isfinite(mean).all()):
+            raise ValueError('Gaussian moments must be finite')
+        # Displacing a centered Gaussian gives b = beta - A beta* and multiplies its
+        # coefficient by exp(-Re(beta^dagger b)/2). For a density kernel beta holds both halves.
+        a = state.mat_a
+        beta = quadrature_to_ladder(mean)[:, None, : a.shape[-1]]
+        b = (beta - a @ beta.conj()).squeeze(-1)
+        exponent = -(beta.squeeze(-1).conj() * b).sum(-1).real / 2
+        kernel = state._with_tensors(a, b, state.coeff_c).polyexp
+        return state._new(kernel._scaled_exponential(exponent, torch.ones_like(exponent)))
+
+    def _evolve_kernel(self, data: torch.Tensor | None, initial: GaussianState) -> BargmannState:
         """Evolve the Bargmann kernel through the operations of the circuit.
 
         Converting the covariance matrix amplifies its rounding errors by the antisqueezed variance. With loss,
         they enter the event probability in first order. The entries of the kernel itself are bounded by one.
         """
-        # Use the same preparation and purity decision as the Gaussian PNR readout.
-        den_mat = not self._known_pure_gaussian_output()
-        state = BargmannState(self.init_state, cutoff=self.cutoff, den_mat=den_mat)
-        cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=den_mat)
+        state = self._input_kernel(initial)
+        cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=state.den_mat)
         cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
         return cir(data=data)
 
