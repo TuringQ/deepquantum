@@ -357,17 +357,16 @@ class HeraldedGKP(QumodeCircuit):
         self._get_output_state()
         wires = list(range(self.nmode - 1))
         if self._kernel is None:
-            state, probability = self.post_select(wires, self.photons, detector='pnrd')
+            state, probability = self.post_select(wires, self.photons, detector='pnrd', normalize=False)
         else:
             state = self._kernel._condition_on_counts([[wire] for wire in wires], self.photons, 'pnrd')
-            state, probability = self._finish_post_select(
-                state, state.norm(), (self.nmode - 1,), normalize=True, return_info=False
-            )
+            probability = self._event_weight(state.norm())
+        # Report all affected rows before dividing by the event weight.
         if lost := self._unresolved_events(probability):
             raise ValueError(
                 f'The photon pattern has zero probability within the numerical precision in batch entries {lost}'
             )
-        return state, probability
+        return state._normalize(probability), probability
 
     @torch.no_grad()
     def _unresolved_events(self, probability: torch.Tensor) -> list[int]:
@@ -381,15 +380,15 @@ class HeraldedGKP(QumodeCircuit):
         else:
             limit, perturbed = self._largest_variance(), self._perturbed_moments
         eps = self._rounding_error(probability)
-        rows = (probability < eps**0.5 * limit).nonzero().flatten()
-        lost = torch.zeros_like(rows, dtype=torch.bool)
+        lost = probability == 0
+        rows = (~lost & (probability < eps**0.5 * limit)).nonzero().flatten()
         generator = torch.Generator().manual_seed(0)
         for _ in range(2 if len(rows) else 0):
             state, group = perturbed(rows, 64 * eps, generator)
             groups = [list(range(wire * group, (wire + 1) * group)) for wire in range(self.nmode - 1)]
             value = state._condition_on_counts(groups, self.photons, 'pnrd').norm()
-            lost |= ~((value - probability[rows]).abs() <= 0.1 * probability[rows])
-        return rows[lost].tolist()
+            lost[rows] |= ~((value - probability[rows]).abs() <= 0.1 * probability[rows])
+        return lost.nonzero().flatten().tolist()
 
     def _rounding_error(self, result: torch.Tensor) -> float:
         """Get the lowest relative precision of the latest forward pass.
@@ -474,14 +473,17 @@ class HeraldedGKP(QumodeCircuit):
         device, kernel = state.mat_a.device, state.polyexp
         if device.type == 'mps':
             kernel = kernel.to(device='cpu')
-        info = _gkp_metrics(state._new(kernel.to(dtype=torch.cdouble)), self.target.to(kernel.device))
+        info = _gkp_metrics(
+            state._new(kernel.to(dtype=torch.cdouble)), self.target.to(kernel.device), state.mat_a.real.dtype
+        )
         return {key: value.float().to(device) for key, value in info.items()} if device.type == 'mps' else info
 
 
 @_loss_readout
-def _gkp_metrics(state: BargmannState, target: BargmannState) -> dict[str, torch.Tensor]:
+def _gkp_metrics(state: BargmannState, target: BargmannState, input_dtype: torch.dtype) -> dict[str, torch.Tensor]:
     """Evaluate the fidelity, effective squeezing and lattice offset of a single-mode state."""
-    weight = state.norm()
+    # Promoting the kernel for readout preserves roundoff from the original density operator.
+    weight = state._norm(input_dtype=input_dtype)
     if bool((weight <= 0).any()):
         raise ValueError('GKP metrics require a positive state weight')
     # The stabilizers S_q = exp(2i sqrt(pi) q) and S_p = exp(-2i sqrt(pi) p).

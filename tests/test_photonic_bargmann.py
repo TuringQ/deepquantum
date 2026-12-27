@@ -739,6 +739,21 @@ def test_purity_of_strongly_squeezed_moments(nmode, precision):
                 BargmannState(moments)
 
 
+@pytest.mark.parametrize('thermal_wire', [0, 1])
+def test_squeezing_does_not_mask_an_independent_thermal_mode(thermal_wire):
+    nbar = 5e-5
+    thermal = 1 + 2 * nbar
+    diagonal = torch.tensor([math.exp(-5.2), thermal, math.exp(5.2), thermal], dtype=torch.float32)
+    if thermal_wire == 0:
+        diagonal = diagonal[[1, 0, 3, 2]]
+    cov = torch.diag(diagonal) * dqp.hbar / (4 * dqp.kappa**2)
+    moments = [cov[None], cov.new_zeros(1, 4, 1)]
+    rho = BargmannState(moments, den_mat=True).partial_trace(1 - thermal_wire)
+    assert rho.to_fock(2)[0, 1, 1].real.item() == pytest.approx(nbar / (1 + nbar) ** 2, abs=3e-7)
+    with pytest.raises(ValueError, match='pure Gaussian'):
+        BargmannState(moments)
+
+
 def test_gradcheck_through_gates_and_loss():
     def evaluate(r, theta, displacement):
         state = BargmannState([1, 0]).to(dtype)

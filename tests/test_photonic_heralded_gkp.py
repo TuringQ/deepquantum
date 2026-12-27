@@ -520,6 +520,24 @@ def test_forbidden_batch_entries_are_reported():
 
 
 @one_unit
+@pytest.mark.parametrize('hardware', [False, True])
+def test_batch_reports_exact_zeros_and_unresolved_counts(hardware):
+    cir = dq.HeraldedGKP(2, [1])
+    if hardware:
+        model = dqp.HardwareModel()
+        model.output(1).loss(t=double(0.98))
+        cir.set_hardware_model(model)
+    else:
+        cir.loss_t(1, double(0.98))
+    allowed = two_mode_squeezed(1.0)
+    vacuum = torch.zeros_like(allowed)
+    forbidden = interfering_squeezers(1.5, 1.95, torch.double)
+    cir(data=torch.stack([vacuum, allowed, forbidden, allowed]))
+    with pytest.raises(ValueError, match=r'zero probability .* batch entries \[0, 2\]'):
+        cir.herald()
+
+
+@one_unit
 @pytest.mark.parametrize(('r', 'n'), [(1e-4, 4), (1e-2, 9), (0.3, 20)])
 def test_rare_events_with_loss(r, n):
     # Loss on the remaining mode does not change the event probability.
@@ -571,7 +589,33 @@ def test_single_precision_and_copies():
     torch.testing.assert_close(copied.herald()[1], cir.herald()[1])
 
 
+@one_unit
+def test_promoted_readout_rejects_a_nonreal_trace():
+    cir = dq.HeraldedGKP(2, [0])
+    rho = dq.BargmannState('vac', den_mat=True).float()
+    invalid = rho._with_tensors(rho.mat_a, rho.vec_b, rho.coeff_c * (1 + 1e-3j))
+    with pytest.raises(ValueError, match='significant imaginary component'):
+        cir.evaluate(invalid)
+
+
 # Stored parameters
+
+
+@one_unit
+@pytest.mark.parametrize('name', PRESETS)
+def test_lossy_single_precision_preset(name):
+    def read(dtype):
+        cir, data = dq.HeraldedGKP.from_preset(name)
+        cir.loss_t(cir.nmode - 1, torch.tensor(0.98, dtype=dtype))
+        cir(data=data.to(dtype))
+        state, prob = cir.herald()
+        assert state.den_mat
+        info = cir.evaluate(state)
+        return prob.double(), info['fidelity'], info['squeezing_db'], info['offset']
+
+    actual, expected = read(torch.float32), read(torch.float64)
+    torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=1e-3)
+    torch.testing.assert_close(actual[1:], expected[1:], atol=1e-3, rtol=0)
 
 
 @one_unit

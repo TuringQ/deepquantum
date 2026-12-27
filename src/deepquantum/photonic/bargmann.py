@@ -769,10 +769,12 @@ def gaussian_to_bargmann(
         # The block vanishes for a pure state. Relative rounding errors of the moments change the inverse by at most
         # |inverse| |gamma| |inverse| elementwise, which grows with the squeezing. A fixed tolerance would reject
         # pure states with strong squeezing.
-        size = quadrature_to_ladder(torch.linalg.inv(gamma.detach())).abs()
-        size = size @ quadrature_to_ladder(gamma.detach()).abs() @ size / scale**3
+        # The exchange matrix moves the top-left inverse block to the ket-bra block.
+        # Keep its entrywise bounds so squeezing in one mode cannot mask noise in an independent mode.
+        magnitude = inverse.detach().abs()
+        size = magnitude[:, :nmode, :] @ quadrature_to_ladder(gamma.detach()).abs() @ magnitude[:, :, :nmode] / scale
         eps = torch.finfo(cov.dtype).eps
-        tolerance = 4 * eps * size.amax((-2, -1), keepdim=True)
+        tolerance = 4 * eps * size
         # The kernel is normalizable within a distance of about 1 / |gamma|. Larger errors would spoil the ket.
         limit = 1e-2 / gamma.detach().abs().sum(-1, keepdim=True).amax(-2, keepdim=True)
         tolerance = torch.minimum(tolerance, limit).clamp_min(100 * eps)
