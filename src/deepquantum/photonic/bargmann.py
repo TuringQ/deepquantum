@@ -1128,10 +1128,8 @@ def _project_threshold(
 # Moment readout
 
 
-def _moment_generating(
-    polyexp: BargmannPolyExp, positions: list[int], log_scale: torch.Tensor | None = None
-) -> BargmannPolyExp:
-    r"""Get the normally ordered moment generating function of a density kernel.
+def _moment_kernel(polyexp: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
+    r"""Add sources for the normally ordered moment generating function of a density kernel.
 
     Sources are ordered as creation variables ``s`` followed by annihilation
     variables ``t`` for the selected modes. The generating function is
@@ -1147,20 +1145,29 @@ def _moment_generating(
     The last equality follows here because left annihilation differentiates
     ket variables and right creation differentiates bra variables. Exponentiating
     these derivatives translates the kernel, including its auxiliary-variable
-    couplings. No Fock cutoff is introduced.
-
-    ``log_scale`` holds the scales of a kernel from :meth:`BargmannPolyExp._projector`.
+    couplings. No Fock cutoff is introduced. This function returns the integrand,
+    with the sources before the ket and bra variables.
     """
-    nmode, nwire = polyexp.nfree // 2, len(positions)
-    nsource = 2 * nwire
+    nmode, nsource = polyexp.nfree // 2, 2 * len(positions)
     mat_a = functional.pad(polyexp.mat_a, (nsource, 0, nsource, 0))
     selected = [p + nmode for p in positions] + positions
     mat_a[..., :nsource, :nsource] = polyexp.mat_a[..., selected, :][..., selected]
     mat_a[..., :nsource, nsource:] = polyexp.mat_a[..., selected, :]
     mat_a[..., nsource:, :nsource] = polyexp.mat_a[..., selected]
     vec_b = torch.cat([polyexp.vec_b[..., selected], polyexp.vec_b], dim=-1)
-    joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
-    return joint._contract([(nsource + p, nsource + p + nmode) for p in range(nmode)], log_scale)
+    return BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
+
+
+def _moment_generating(
+    polyexp: BargmannPolyExp, positions: list[int], log_scale: torch.Tensor | None = None
+) -> BargmannPolyExp:
+    """Integrate :func:`_moment_kernel` to get the normally ordered moment generating function.
+
+    ``log_scale`` holds the scales of a kernel from :meth:`BargmannPolyExp._projector`.
+    """
+    nmode, nsource = polyexp.nfree // 2, 2 * len(positions)
+    pairs = [(nsource + p, nsource + p + nmode) for p in range(nmode)]
+    return _moment_kernel(polyexp, positions)._contract(pairs, log_scale)
 
 
 def _bargmann_derivative(polyexp: BargmannPolyExp, positions: tuple[int, ...]) -> torch.Tensor:

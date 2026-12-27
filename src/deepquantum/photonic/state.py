@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Sequence
+from operator import index
 from typing import Any, overload
 
 import matplotlib.pyplot as plt
@@ -31,7 +32,7 @@ from .bargmann import (
     gaussian_to_bargmann,
     vacuum_bargmann,
 )
-from .draw import GaussianGraphVisualizer
+from .draw import GaussianGraphVisualizer, plot_marginal, plot_wigner
 from .gradient import _loss_readout
 from .moments import (
     first_order_indices,
@@ -43,6 +44,7 @@ from .moments import (
     quadrature_moments_ladder,
     resolve_photon_centering,
 )
+from .phase_space import phase_grid, quadrature_density, wigner_function
 from .qmath import (
     cv_to_wigner,
     dirac_rep,
@@ -938,6 +940,126 @@ class BargmannState(nn.Module):
             centered=resolved_centered,
             normalize=normalize,
         )
+
+    def wigner(
+        self,
+        wire: int,
+        xrange: int | list = 10,
+        prange: int | list = 10,
+        npoints: int | list = 100,
+        plot: bool = True,
+        k: int = 0,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        r"""Get the discretized Wigner function of the specified mode without Fock truncation.
+
+        Other modes are traced out. The function of the reduced density operator :math:`\rho` is
+
+        .. math::
+
+            W(x,p) = \int\frac{du\,dv}{(2\pi)^2}\,e^{-i(ux+vp)}
+                \operatorname{Tr}\!\left[\rho\,e^{i(u\hat x+v\hat p)}\right],
+
+        so that :math:`\iint W\,dx\,dp=\operatorname{Tr}\rho` in the current ``hbar`` and ``kappa`` units.
+
+        Args:
+            wire: The Wigner function for the given wire.
+            xrange: The range of quadrature x, as a half-width or ``[min, max]``. Default: 10
+            prange: The range of quadrature p, as a half-width or ``[min, max]``. Default: 10
+            npoints: The number of discretization points, shared or as ``[nx, np]``. Default: 100
+            plot: Whether to plot the Wigner function. Default: ``True``
+            k: The index of the Wigner function within the batch to plot. Default: 0
+            normalize: Whether to divide by the sum over the grid times the cell area. With ``False``, return the
+                analytic values including the state weight, such as the event probability of a conditional
+                state from ``post_select(..., normalize=False)``. Default: ``True``
+
+        Returns:
+            Real tensor of shape ``(batch, nx, np)``.
+
+        Note:
+            The cost grows with the number of terms times ``nx * np``. A ket with :math:`L` terms has
+            :math:`L(L+1)/2` ket-bra pairs. Pairs whose combined effect is below the rounding error are skipped.
+        """
+        wire = self._check_wire(wire)
+        if not isinstance(npoints, (list, tuple)):
+            npoints = (npoints, npoints)
+        if len(npoints) != 2:
+            raise ValueError('npoints must be an integer or a pair of integers')
+        nx, np_ = npoints
+        kernel = self._readout_kernel()
+        xvec = phase_grid(xrange, nx, 'xrange', kernel.mat_a)
+        pvec = phase_grid(prange, np_, 'prange', kernel.mat_a)
+        if normalize and min(nx, np_) < 2:
+            raise ValueError('Grid normalization requires at least two points in each direction')
+        values = self._wigner_values(kernel, wire, xvec, pvec)
+        if normalize:
+            cell = (xvec[1] - xvec[0]) * (pvec[1] - pvec[0])
+            values = values / (values.sum(dim=(1, 2), keepdim=True) * cell)
+        values = values.to(self.mat_a.real.dtype)
+        if plot:
+            plot_wigner(values.detach().cpu(), xvec.cpu(), pvec.cpu(), k)
+        return values
+
+    def marginal(
+        self, wire: int, phi: Any = 0.0, xrange: int | list = 10, npoints: int = 100, plot: bool = True, k: int = 0
+    ) -> torch.Tensor:
+        r"""Get the discretized probability density of :math:`x\cos\phi + p\sin\phi` in the specified mode.
+
+        Other modes are traced out. The density is evaluated analytically, without a Wigner function or a
+        Fock truncation, in the current ``hbar`` and ``kappa`` units. It integrates to the state weight and is not
+        normalized on the grid.
+
+        Args:
+            wire: The marginal function for the given wire.
+            phi: The quadrature angle in radians. A tensor can carry gradients. Default: 0
+            xrange: The range of the quadrature, as a half-width or ``[min, max]``. Default: 10
+            npoints: The number of discretization points for the quadrature. Default: 100
+            plot: Whether to plot the marginal function. Default: ``True``
+            k: The index of the marginal function within the batch to plot. Default: 0
+
+        Returns:
+            Real tensor of shape ``(batch, npoints)``.
+
+        Note:
+            A one-mode ket uses the squared wavefunction, so its density is nonnegative. In other cases the terms
+            can cancel, which leaves errors of the order of the machine precision times the largest density.
+        """
+        wire = self._check_wire(wire)
+        kernel = self._readout_kernel()
+        grid = phase_grid(xrange, npoints, 'xrange', kernel.mat_a)
+        values = self._marginal_values(kernel, wire, phi, grid).to(self.mat_a.real.dtype)
+        if plot:
+            plot_marginal(values.detach().cpu(), grid.cpu(), k)
+        return values
+
+    def _check_wire(self, wire: int | torch.Tensor) -> int:
+        """Validate the mode of a single-mode readout."""
+        wire = index(wire)
+        if not 0 <= wire < self.nmode:
+            raise ValueError(f'wire must be between 0 and {self.nmode - 1}, got {wire}')
+        return wire
+
+    def _readout_kernel(self) -> BargmannPolyExp:
+        """Use double precision for phase-space sums where the device supports it."""
+        return self.polyexp if self.mat_a.device.type == 'mps' else self.polyexp.to(dtype=torch.complex128)
+
+    @_loss_readout
+    def _wigner_values(
+        self, kernel: BargmannPolyExp, wire: int, xvec: torch.Tensor, pvec: torch.Tensor
+    ) -> torch.Tensor:
+        return self._check_density(wigner_function(kernel, self.den_mat, wire, xvec, pvec))
+
+    @_loss_readout
+    def _marginal_values(self, kernel: BargmannPolyExp, wire: int, phi: Any, grid: torch.Tensor) -> torch.Tensor:
+        return self._check_density(quadrature_density(kernel, self.den_mat, wire, phi, grid))
+
+    @staticmethod
+    def _check_density(values: torch.Tensor) -> torch.Tensor:
+        """Reject the result of a kernel whose coefficients cannot represent the state."""
+        with _validation_values(values) as (checked, _):
+            if not bool(torch.isfinite(checked).all()):
+                raise ValueError('Phase-space values must be finite')
+        return values
 
     @_loss_readout
     def to_fock(self, cutoff: int | None = None) -> torch.Tensor:

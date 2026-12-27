@@ -838,6 +838,21 @@ class DrawClements:
                     plt.text(3.2 * j + 0.6 + 2.4, 1 - 0.25 * i[0] + 0.05, f'{temp_values[j][1]:.3f}', fontsize=fs)
 
 
+def plot_marginal(marginal: torch.Tensor, xvec: torch.Tensor, k: int = 0) -> None:
+    """Plot the probability density of one quadrature.
+
+    Args:
+        marginal (torch.Tensor): Discretized density values with shape (batch, npoints).
+        xvec (torch.Tensor): Values of the quadrature.
+        k (int): Batch index to visualize.
+    """
+    plt.subplots(1, 1, figsize=(12, 10))
+    plt.xlabel('Quadrature q')
+    plt.ylabel('Probability density')
+    plt.plot(xvec, marginal[k])
+    plt.show()
+
+
 def plot_wigner(wigner: torch.Tensor, xvec: torch.Tensor, pvec: torch.Tensor, k: int = 0) -> None:
     """Plot a 2D contour and a 3D surface of a discretized Wigner function W(x, p).
 
