@@ -456,6 +456,13 @@ def test_knill_pickle():
     torch.testing.assert_close(second_rec.samples, first_rec.samples)
 
 
+def _bin_mass(state, axis, edges):
+    mu = state.mean[0, :, axis, 0].real.double()
+    std = state.cov[0, :, axis, axis].double().sqrt()
+    cdf = torch.special.ndtr((torch.as_tensor(edges, dtype=torch.double)[:, None] - mu) / std)
+    return cdf.diff(dim=0) @ state.weight[0].real.double()
+
+
 def test_knill_marginal_probabilities():
     dqp.set_hbar(2.0)
     # Keep the conditional-state check small. The full 10 dB product has over 12 million terms.
@@ -464,10 +471,13 @@ def test_knill_marginal_probabilities():
     # Integrate each Gaussian over adjacent half-unit bins, including [-1.5, -1].
     edges = torch.arange(-4.0, 5.0, 0.5)
     for axis in (0, 1):
-        mean = out.mean[0, :, axis, 0].real
-        std = out.cov[0, :, axis, axis].sqrt()
-        cdf = torch.special.ndtr((edges[:, None] - mean) / std)
-        assert (cdf.diff(dim=0) @ out.weight[0].real >= -1e-12).all()
+        assert (_bin_mass(out, axis, edges) >= -1e-12).all()
+    # Strong cancellation in a resolved grid must not produce spurious covariance skew.
+    state = prepare_gkp((3 * math.pi / 4, math.pi), epsilon=3.3, amp_cutoff=1e-12)
+    assert _bin_mass(state, 0, [0.7, 1.2]).item() == pytest.approx(0.005446, abs=1e-7)
+    joint = join_modes(state, gkp_bell(epsilon=0.32))
+    out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([4.1, 0.2]))
+    assert _bin_mass(out, 0, [0, 0.5]).item() == pytest.approx(0.00678616, abs=1e-7)
 
 
 def test_knill_rare_reading_under_truncation(bell_dtype):
@@ -476,16 +486,43 @@ def test_knill_rare_reading_under_truncation(bell_dtype):
     joint = _input('0', 'qunaught_bs')
     opts = dict(epsilon=0.5, amp_cutoff=1e-7)
     fine = join_modes(prepare_gkp('0', **opts), gkp_bell(**opts))
-    # Refinement restores positive mass in the central q bin and a distant p bin.
-    for readings, axis, lo in [([3.4, 5.0], 0, 0.0), ([-1.58, -5.96], 1, 4.0)]:
+    for readings, axis, edges in [
+        ([3.4, 5.0], 0, [0, 0.5]),
+        ([-1.58, -5.96], 1, [4, 4.5]),
+        ([3.1, 4.0], 1, [0.5, 0.75]),
+    ]:
         raw = torch.tensor(readings)
         with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
             ec._run(joint, samples=raw)
         torch.testing.assert_close(exc.value.raw_samples, raw)
         out, _ = ec._run(fine, samples=raw)
-        mu, sigma = out.mean[0, :, axis, 0].real, out.cov[0, :, axis, axis].sqrt()
-        mass = torch.special.ndtr((lo + 0.5 - mu) / sigma) - torch.special.ndtr((lo - mu) / sigma)
-        assert mass @ out.weight[0].real > 0
+        assert _bin_mass(out, axis, edges).item() > 0
+
+
+def test_knill_negative_tail_and_cancellation():
+    dqp.set_hbar(2.0)
+    ec = qec.KnillGKP(0, 1, 2)
+    # Negative q mass beyond five vacuum standard deviations.
+    with pytest.raises(qec.KnillMeasurementError, match='probability'):
+        ec._run(_input('1', 'qunaught_bs', 0.22), samples=torch.tensor([6.8, 2.7]))
+    torch.set_default_dtype(torch.float32)
+    raw = torch.tensor([0.0, 4.56])
+    joint = join_modes(prepare_gkp('1', epsilon=1.4), gkp_bell(epsilon=0.8))
+    with pytest.raises(qec.KnillMeasurementError, match='probability'):
+        ec._run(joint, samples=raw)
+    fine = join_modes(prepare_gkp('1', epsilon=1.4, amp_cutoff=1e-9), gkp_bell(epsilon=0.8, amp_cutoff=1e-9))
+    out, _ = ec._run(fine, samples=raw)
+    assert _bin_mass(out, 0, [-1.0, -0.5]).item() == pytest.approx(0.01152, abs=1e-4)
+
+
+def test_knill_correlated_spectator():
+    dqp.set_hbar(2.0)
+    cov = torch.eye(8, dtype=torch.float32)
+    mean, weight = cov.new_zeros(20, 8), cov.new_full((20,), 0.05)
+    for amplitude in (4400, 8800):
+        mean[:, 3] = mean[:, 7] = torch.linspace(-amplitude, amplitude, 20, dtype=cov.dtype)
+        out, _ = qec.KnillGKP(0, 1, 2)._run([cov, mean, weight], samples=cov.new_zeros(2))
+        torch.testing.assert_close(out.mean[0, :, 1, 0].real, mean[:, 3])
 
 
 def test_knill_coarse_grid_at_10db():

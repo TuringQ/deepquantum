@@ -127,16 +127,16 @@ def test_resource_truncation():
 def test_gkp_normalization_under_cancellation():
     dqp.set_hbar(2.0)
     angles = (3 * math.pi / 4, math.pi)
+    prepare_gkp(angles, epsilon=0.9)
+    # A larger candidate square with identical retained sites is equally well resolved.
+    a, b = (prepare_gkp(angles, epsilon=2.75, amp_cutoff=t) for t in (4e-9, 3e-9))
+    torch.testing.assert_close(a.weight, b.weight)
     with pytest.raises(ValueError, match='normalization'):
         prepare_gkp(angles, epsilon=3.3)
-    state = prepare_gkp(angles, epsilon=3.3, amp_cutoff=1e-12)
-    assert (state.marginal(0, xrange=[0.7, 1.2], npoints=5, plot=False) >= 0).all()
-    # Cancellation must not introduce spurious covariance skew during conditioning.
-    joint = join_modes(state, gkp_bell(epsilon=0.32))
-    qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([4.1, 0.2]))
     torch.set_default_dtype(torch.float32)
-    with pytest.raises(ValueError, match='normalization'):
-        prepare_gkp(angles, epsilon=3.3, amp_cutoff=1e-12)
+    for theta, eps in [(angles[0], 3.3), (2.3643, 2.78)]:
+        with pytest.raises(ValueError, match='precision'):
+            prepare_gkp((theta, math.pi), epsilon=eps, amp_cutoff=1e-12)
 
 
 def test_resource_damping_and_unit_limits(monkeypatch):

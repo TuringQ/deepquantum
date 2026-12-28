@@ -16,46 +16,60 @@ _MAX_AMP_CUTOFF = 1e-5
 _DEFAULT_AMP_CUTOFF = _MAX_AMP_CUTOFF
 
 
+def _weight_roundoff(abs_sum: torch.Tensor) -> torch.Tensor:
+    return 32 * torch.finfo(abs_sum.dtype).eps * abs_sum
+
+
 @torch.no_grad()
-def _check_grid_normalization(state: BosonicState, epsilon: torch.Tensor, threshold: torch.Tensor, radius: int) -> None:
+def _check_grid_normalization(state: BosonicState, epsilon: torch.Tensor, threshold: torch.Tensor) -> None:
     """Estimate the truncation and roundoff amplified by a signed logical grid's normalization."""
     weights = state.weight[0]
     # The central coefficient is one before normalization and filtering preserves inversion symmetry.
     norm = weights[len(weights) // 2].real.reciprocal()
-    dropped = (2 * radius + 1) ** 2 - len(weights)
-    # Bound omitted mass inside the square by the number of dropped sites times
-    # the cutoff. Outside, integrate the Gaussian tails along both axes.
+    limit = math.sqrt(_MAX_AMP_CUTOFF)
+    if not (torch.isfinite(norm) & (norm > 0)):
+        raise ValueError('Invalid GKP grid normalization. Reduce amp_cutoff')
+    if not _weight_roundoff(weights.abs().sum()) <= limit:
+        raise ValueError('Unresolved GKP grid normalization. Increase precision before preparation')
+    # Integrate the number of sites with Gaussian envelope >= u from 0 to threshold.
+    # Unit cells fit in a disk of radius sqrt(-log(u)/a) + sqrt(1/2). Jensen bounds
+    # its mean area. Each retained site contributes the full threshold to this bound.
     a = math.pi / 4 * epsilon.tanh()
-    tail = 2 * (1 + (math.pi / a).sqrt()) / (a * radius)
-    error = (dropped + tail) * threshold / norm + torch.finfo(weights.dtype).eps * weights.abs().sum()
-    if not (torch.isfinite(norm) & (norm > 0) & (error <= math.sqrt(_MAX_AMP_CUTOFF))):
-        raise ValueError('Unresolved GKP grid normalization. Reduce amp_cutoff or increase precision')
+    area = math.pi * (((1 - threshold.log()) / a).sqrt() + math.sqrt(0.5)).square()
+    if not (area - len(weights)) * threshold <= limit * norm:
+        raise ValueError('Unresolved GKP grid normalization. Reduce amp_cutoff')
 
 
 @torch.no_grad()
 def _check_moments(
     state: BosonicState, wire: int, source_dtype: torch.dtype | None = None, input_scale: float = 0.0
-) -> None:
+) -> torch.Tensor:
+    """Validate a single-mode covariance and return its real quadrature means."""
     cov, mean = gaussian_marginal([state.cov[0], state.mean[0]], [wire])
     weights = state.weight[0] / state.weight[0].sum()
     magnitudes = weights.abs()
     # Center near a dominant component so a distant zero-weight term cannot set the scale.
     reference = 0 if len(mean) == 1 else magnitudes.argmax()
-    mean = mean[..., 0] - mean[reference, :, 0].real
+    origin = mean[reference, :, 0].real
+    mean = mean[..., 0] - origin
     center = (weights[:, None] * mean).sum(0)
     delta = mean - center
     # Keep a shared covariance out of the cancelling signed sum.
     base = cov[0] if len(cov) == 1 else (weights[:, None, None] * cov).sum(0)
     # Weight first so a distant zero-weight component cannot overflow on squaring.
     weighted = weights[:, None] * delta
-    qq, pp = (weighted * delta).sum(0)
-    # Compute the symmetric cross term once. Keep any skew in the supplied covariance.
+    # Use the same reduction order for strongly correlated axes. Preserve any skew in base.
+    qq = (weighted[:, 0] * delta[:, 0]).sum()
+    pp = (weighted[:, 1] * delta[:, 1]).sum()
     qp = (weighted[:, 0] * delta[:, 1]).sum()
+    # Retain the small component covariance when adding a large classical variance.
+    if base.device.type != 'mps':
+        base = base.to(torch.cdouble)
     moment = base + torch.stack([qq, qp, qp, pp]).reshape(2, 2)
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
-    roundoff = 64 * torch.finfo(moment.dtype).eps * magnitudes.sum()
+    roundoff = 64 * torch.finfo(weights.dtype).eps * magnitudes.sum()
     real_mean = center.imag.abs().amax() <= roundoff * math.sqrt(vacuum)
     real_cov = moment.imag.abs().amax() <= roundoff * vacuum
     if not (real_mean & real_cov):
@@ -74,6 +88,7 @@ def _check_moments(
     tol = min(math.sqrt(eps), 64 * eps * (1 + scale))
     if qq <= 0 or pp <= 0 or det / Fraction(vacuum) ** 2 < 1 - tol:
         raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
+    return origin + center.real
 
 
 def _check_grid_size(epsilon: torch.Tensor, threshold: torch.Tensor, qunaught: bool, max_bytes: int | None) -> int:
@@ -104,8 +119,8 @@ def prepare_gkp(
     use the current PyTorch default floating-point dtype. Coarser truncation
     can disrupt cancellation between signed Wigner terms and produce negative
     quadrature probabilities, which conditioning can amplify. Logical grids
-    are rejected if estimated truncation and roundoff after normalization
-    exceed the square root of the maximum cutoff.
+    are rejected if either estimated truncation or roundoff after normalization
+    exceeds the square root of the maximum cutoff.
 
     Args:
         label: ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'``, ``'-i'``, ``'qunaught'`` or
@@ -137,7 +152,7 @@ def prepare_gkp(
     if angles is not None:
         with torch.device(eps.device):
             state = GKPState(*angles, epsilon=eps, amp_cutoff=threshold, cutoff=cutoff)
-        _check_grid_normalization(state, eps, threshold, radius)
+        _check_grid_normalization(state, eps, threshold)
     else:
         state = _qunaught(eps, threshold, cutoff, radius)
     if not (state.cov[..., 0, 0] > 0).all():
