@@ -75,18 +75,30 @@ def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
     )
 
 
-def _covariance_dtypes(state: BosonicState, weight: torch.Tensor | None = None) -> tuple[torch.dtype, ...]:
-    """Read per-wire input precision before wrapping a circuit's weight in a new view."""
-    source = state if weight is None else weight
-    dtypes = getattr(source, '_qec_covariance_dtypes', ())
-    return dtypes if len(dtypes) == state.nmode else (state.cov.dtype,) * state.nmode
+def _covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...] | None = None) -> tuple[torch.dtype, ...]:
+    """Resolve the precision of each input wire before promoting the covariance."""
+    if dtypes is None:
+        dtypes = getattr(state, '_qec_covariance_dtypes', None)
+    elif (
+        not isinstance(dtypes, tuple)
+        or len(dtypes) != state.nmode
+        or any(dt not in (torch.float32, torch.float64) for dt in dtypes)
+    ):
+        raise ValueError('Expected one float32 or float64 covariance dtype per input wire')
+    if dtypes is None or state.cov.dtype != torch.float64:
+        return (state.cov.dtype,) * state.nmode
+    return dtypes
+
+
+def _clear_covariance_dtypes(state: BosonicState, _keys) -> None:
+    # A native state dict supplies new tensors without their preparation history.
+    state._qec_covariance_dtypes = None
 
 
 def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...]) -> None:
-    state._qec_covariance_dtypes = dtypes
-    # Native Gaussian gates and loss pass the weight through unchanged. Tag only fresh QEC outputs.
-    if any(dtype != state.cov.dtype for dtype in dtypes):
-        state.weight._qec_covariance_dtypes = dtypes
+    if any(dtype != torch.float64 for dtype in dtypes):
+        state._qec_covariance_dtypes = dtypes
+        state.register_load_state_dict_post_hook(_clear_covariance_dtypes)
 
 
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:

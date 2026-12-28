@@ -36,8 +36,8 @@ class KnillRecord:
 
     Attributes:
         raw_samples: Measured ``(q_D - q_A1, p_D + p_A1) / sqrt(2)`` outcomes.
-        samples: Lattice-scaled readings ``sqrt(2) * raw_samples``. Large readings
-            relative to the spacing use double precision for decoding.
+        samples: Lattice-scaled readings ``sqrt(2) * raw_samples``. If either reading
+            is large relative to the spacing, both axes use double precision for decoding.
         spacing: Logical grid spacing used for this decision.
         syndrome: Centered residuals in ``[-spacing / 2, spacing / 2)``.
         peak_index: Signed nearest lattice indices, with half ties to the right.
@@ -196,27 +196,39 @@ class KnillGKP(nn.Module):
         super().__setstate__(state)
         self._covariance_units = WeakTensorKeyDictionary()
 
-    def forward(self, state: BosonicState | list[torch.Tensor]) -> tuple[BosonicState, KnillRecord]:
+    def forward(
+        self, state: BosonicState | list[torch.Tensor], *, covariance_dtypes: tuple[torch.dtype, ...] | None = None
+    ) -> tuple[BosonicState, KnillRecord]:
         """Sample and condition one joint state.
 
         Args:
             state: A ``BosonicState`` or ``[cov, mean, weight]`` in ``xxpp`` order
                 with batch size one.
+            covariance_dtypes: Source precision per input wire for covariance checks only.
+                Unmodified QEC states retain this through products and conditioning.
+                Tensor lists and states restored via ``load_state_dict`` default to the
+                current covariance dtype. After promotion, mode mixing or manual edits,
+                pass the least precise contributing dtype (``torch.float32`` or
+                ``torch.float64``) for each wire in the resulting order.
 
         Returns:
             The surviving ``BosonicState`` and ``KnillRecord`` (importable from
             ``deepquantum.photonic.qec.knill``).
         """
-        return self._run(state)
+        return self._run(state, covariance_dtypes=covariance_dtypes)
 
     def _run(
-        self, state: BosonicState | list[torch.Tensor], *, samples: torch.Tensor | None = None
+        self,
+        state: BosonicState | list[torch.Tensor],
+        *,
+        samples: torch.Tensor | None = None,
+        covariance_dtypes: tuple[torch.dtype, ...] | None = None,
     ) -> tuple[BosonicState, KnillRecord]:
         data, a1, a2, recovery = self._configuration()
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
         if isinstance(state, BosonicState):
-            input_cov, weight = state.cov, None
+            input_cov = state.cov
         elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
             input_cov, mean, weight = state
             if input_cov.ndim not in (2, 3, 4) or weight.ndim not in (1, 2):
@@ -241,7 +253,7 @@ class KnillGKP(nn.Module):
         if max(data, a1, a2) >= n:
             raise ValueError('Knill wire outside the input state')
         dtype = _state_dtype(state)
-        source_dtypes = _covariance_dtypes(state, weight)
+        source_dtypes = _covariance_dtypes(state, covariance_dtypes)
         nterms = state.weight.shape[1]
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')

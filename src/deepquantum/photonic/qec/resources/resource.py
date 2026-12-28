@@ -20,9 +20,11 @@ def _check_moments(
     state: BosonicState, wire: int, source_dtype: torch.dtype | None = None, input_scale: float = 0.0
 ) -> None:
     cov, mean = gaussian_marginal([state.cov[0], state.mean[0]], [wire])
-    # A common real displacement cancels from centered moments and the imaginary mean.
-    mean = mean[..., 0] - mean[0, :, 0].real
     weights = state.weight[0] / state.weight[0].sum()
+    magnitudes = weights.abs()
+    # Center near a dominant component so a distant zero-weight term cannot set the scale.
+    reference = 0 if len(mean) == 1 else magnitudes.argmax()
+    mean = mean[..., 0] - mean[reference, :, 0].real
     center = (weights[:, None] * mean).sum(0)
     delta = mean - center
     # Keep a shared covariance out of the cancelling signed sum.
@@ -31,7 +33,7 @@ def _check_moments(
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
-    roundoff = 64 * torch.finfo(moment.dtype).eps * weights.abs().sum()
+    roundoff = 64 * torch.finfo(moment.dtype).eps * magnitudes.sum()
     real_mean = center.imag.abs().amax() <= roundoff * math.sqrt(vacuum)
     real_cov = moment.imag.abs().amax() <= roundoff * vacuum
     if not (real_mean & real_cov):

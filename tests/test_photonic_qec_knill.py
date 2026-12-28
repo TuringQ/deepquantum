@@ -98,8 +98,7 @@ def _check_bell_branch(state, ports, raw, dtype):
     torch.testing.assert_close(pending.frame_delta, parity)
     torch.testing.assert_close(rec.displacement.double(), shift, **tol)
     torch.testing.assert_close(rec.syndrome.double(), y - peaks.double() * SPACING, **tol)
-    torch.testing.assert_close(out.cov, before.cov, **tol)
-    torch.testing.assert_close(out.weight, before.weight, **tol)
+    _check_state(out, (before.cov, before.mean + shift[:, None], before.weight), dtype)
     if ports is None:
         return before, out
     expected, density = _conditional_reference(state, 0, 1, [2], raw)
@@ -112,7 +111,6 @@ def _check_bell_branch(state, ports, raw, dtype):
     torch.testing.assert_close(actual, (expected[0].expand_as(actual[0]), *expected[1:]), check_dtype=False, **tol)
 
     _check_state(before, expected, dtype)
-    _check_state(out, (expected[0], expected[1] + shift[:, None], expected[2]), dtype)
     return before, out
 
 
@@ -174,23 +172,39 @@ def test_complex_and_correlated_mixtures(bell_dtype):
             _check_bell_branch(correlated, ports, torch.tensor(raw), torch.double)
 
 
-@pytest.mark.parametrize('recovery', ['frame', 'active'])
-def test_squeezed_spectator_across_rounds(recovery):
+@pytest.fixture
+def spectator():
     torch.set_default_dtype(torch.float32)
     cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
     cir.s(0, r=0.3, theta=0.2)
-    spectator = dqp.BosonicState(cir())
+    return dqp.BosonicState(cir())
+
+
+@pytest.mark.parametrize('recovery', ['frame', 'active'])
+def test_squeezed_spectator_across_rounds(recovery, spectator):
     joint = join_modes(dqp.CatState(0.03, 0.4), gkp_bell(epsilon=0.32), spectator)
     prep = dqp.QumodeCircuit(4, joint)
     prep.loss_t(0, 0.8)
     raw = joint.cov.new_tensor([0.83, -1.71])
-    out, _ = qec.KnillGKP(0, 1, 2, recovery=recovery)._run(prep(), samples=raw)
+    ec = qec.KnillGKP(0, 1, 2, recovery=recovery)
+    out, _ = ec._run(prep(), samples=raw, covariance_dtypes=(torch.float32,) * 4)
     torch.testing.assert_close(out.cov[..., 1::2, 1::2], spectator.cov, check_dtype=False)
     pair = dqp.QumodeCircuit(2, 'vac', backend='bosonic')
     pair.s2([0, 1], r=0.3, theta=0.2)
     second = join_modes(out, dqp.BosonicState(pair()))
     again, _ = qec.KnillGKP(0, 2, 3, recovery=recovery)._run(second, samples=raw)
     torch.testing.assert_close(again.cov[..., ::2, ::2], spectator.cov, check_dtype=False)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_mixed_precision_after_mode_swap(device, spectator):
+    joint = join_modes(dqp.BosonicState('vac', nmode=3).double(), spectator).to(device)
+    prep = dqp.QumodeCircuit(4, joint)
+    prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
+    dtypes = (torch.double, torch.double, torch.float, torch.double)
+    with torch.random.fork_rng(devices=[joint.cov.device] if joint.cov.is_cuda else []):
+        out, _ = qec.KnillGKP(0, 1, 2)(prep(), covariance_dtypes=dtypes)
+    torch.testing.assert_close(out.cov[..., ::2, ::2], spectator.cov.to(out.cov))
 
 
 def test_conditional_moments_under_displacement_and_squeezing():
@@ -212,6 +226,18 @@ def test_conditional_moments_under_displacement_and_squeezing():
     raw = torch.tensor([0.83, -1.71])
     out, _ = ec._run(state, samples=raw)
     _check_state(out, _conditional_reference(state, 0, 1, [2], raw)[0])
+
+
+def test_zero_weight_outlier_preserves_conditional_state():
+    torch.set_default_dtype(torch.float32)
+    state = prepare_gkp('0', epsilon=1.2)
+    mean = torch.cat([torch.full_like(state.mean[:, :1], 1e4), state.mean], dim=1)
+    weight = torch.cat([torch.zeros_like(state.weight[:, :1]), state.weight], dim=1)
+    for shift in (0, -1):
+        padded = dqp.BosonicState([state.cov, mean.roll(shift, 1), weight.roll(shift, 1)])
+        joint = join_modes(dqp.BosonicState('vac', nmode=2), padded)
+        out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.zeros(2))
+        _check_state(out, (padded.cov, padded.mean, padded.weight), torch.float32)
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -476,6 +502,19 @@ def test_knill_correlated_output_uncertainty(dtype, qq, pp, qp, skew):
     torch.testing.assert_close(out.cov[0, 0], cov[2::3, 2::3])
 
 
+def test_fp64_covariance_is_independent_of_reused_weights():
+    ec = qec.KnillGKP(0, 1, 2)
+    mixed = join_modes(dqp.BosonicState('vac', nmode=2), dqp.BosonicState('vac').float())
+    invalid = dqp.BosonicState('vac', nmode=3)
+    invalid.cov[..., 2, 2] = 0.5 - 2**-20
+    for weight in (mixed.weight, mixed.weight.clone()):
+        with pytest.raises(ValueError, match='covariance'):
+            ec._run([invalid.cov, invalid.mean, weight], samples=torch.zeros(2))
+    mixed.load_state_dict(invalid.state_dict())
+    with pytest.raises(ValueError, match='covariance'):
+        ec._run(mixed, samples=torch.zeros(2))
+
+
 def test_knill_conditional_density():
     ec = qec.KnillGKP(0, 1, 2)
     with pytest.raises(ValueError, match='density'):
@@ -531,6 +570,9 @@ def test_knill_invalid_inputs_before_sampling():
         ec(dqp.GaussianState('vac', nmode=3))
     with pytest.raises(ValueError, match='wire'):
         ec(dqp.BosonicState('vac', nmode=2))
+    for dtypes in ((torch.double,), (torch.double, torch.half, torch.double)):
+        with pytest.raises(ValueError, match='covariance dtype'):
+            ec(oversized, covariance_dtypes=dtypes)
     for bad in (
         [torch.tensor(0.0), torch.zeros(6, 1), torch.ones(1)],
         [torch.eye(6), torch.zeros(1, 6), torch.tensor(1.0)],
