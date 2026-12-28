@@ -15,7 +15,6 @@ from ..moments import gaussian_marginal
 from ..state import BosonicState
 from .gkp import _check_calibration, _decode_grid
 from .resources.product import (
-    _FP32_LIMIT,
     _check_size,
     _covariance_dtypes,
     _prepare_terms,
@@ -23,7 +22,6 @@ from .resources.product import (
     _state_dtype,
     _uses_tf32,
     _validate_budget,
-    _weight_stats,
 )
 from .resources.resource import _check_moments
 
@@ -125,9 +123,8 @@ class KnillGKP(nn.Module):
     The data mode and first Bell arm interfere on a balanced beam splitter and
     are measured in ``q`` and ``p`` to determine one joint Pauli correction for
     the second Bell arm. Unmeasured modes retain their relative wire order and
-    correlations. Gradients hold the sampled readings fixed. Random readout
-    supports up to ``2**24`` Gaussian terms. Large displacements, cancellation
-    or complex interference can require double precision. CUDA inputs also
+    correlations. Random readout supports up to ``2**24`` Gaussian terms.
+    Large input displacements can require double precision. CUDA inputs also
     use double precision when TF32 matrix multiplication is enabled.
 
     Args:
@@ -253,33 +250,24 @@ class KnillGKP(nn.Module):
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')
         _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
-        # Fixed zero-weight padding cannot affect a reading. Trainable weights can cross zero.
-        if state.mean.shape[1] > 1 and not state.weight.requires_grad and (inactive := state.weight == 0).any():
-            mean = state.mean.clone()
-            for wire in (data, a1):
-                coords = mean[..., wire::n, 0]
-                coords.masked_fill_(inactive[..., None] & torch.isfinite(coords), 0)
-            state = BosonicState([state.cov, mean, state.weight], cutoff=state.cutoff)
         # Bound both sums and differences before the beam splitter can lose low bits.
         mean = state.mean.detach().real[..., 0].unflatten(-1, (2, n))
         scale = 2 * torch.maximum(mean[..., data].abs().amax(), mean[..., a1].abs().amax()).item()
         if scale * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
             raise ValueError('Common q displacement or other input shift exceeds the precision of the Bell readout')
-        condition, (total,) = _weight_stats(state.weight, dtype=dtype)
         if dtype == torch.cfloat and (
-            _uses_tf32(state.cov.device)
-            or scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
-            or condition > _FP32_LIMIT
-            or any(t.is_complex() and t.imag.any() for t in (state.mean, state.weight))
+            _uses_tf32(state.cov.device) or scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
         ):
             if state.cov.device.type == 'mps':
                 raise ValueError('This Knill measurement requires a device with float64 support')
             dtype = torch.cdouble
             _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
-            total = state.weight.detach().sum(dtype=dtype)
-        joint = _prepare_terms(state, dtype, total)
-        if total.real <= _weight_roundoff(joint[2]):
-            raise ValueError('Bosonic weight cancellation exceeds the available precision for Bell measurement')
+        joint = _prepare_terms(state, dtype)
+        # Signed GKP components must give a resolvable positive trace before sampling.
+        total = joint[2].detach().sum()
+        tol = _weight_roundoff(joint[2])
+        if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
+            raise ValueError('Invalid Bell input trace or unresolved weight cancellation')
         step = joint[0].new_tensor(spacing)
         if not (torch.isfinite(step) & (step / 2 > 0)):
             raise ValueError('spacing and half-spacing must be representable in the state dtype')

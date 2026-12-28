@@ -1,4 +1,4 @@
-"""Finite-energy square GKP lattices in the native Bosonic representation."""
+"""Square GKP parameters and the qunaught grid for Bell preparation."""
 
 import math
 from numbers import Real
@@ -31,12 +31,10 @@ def _label_angles(label: str | tuple) -> tuple | None:
 
 
 def _options(*values) -> dict:
-    tensors = [x for x in values if isinstance(x, torch.Tensor)]
-    devices = {x.device for x in tensors}
+    devices = {x.device for x in values if isinstance(x, torch.Tensor)}
     if len(devices) > 1:
         raise ValueError('All GKP parameters must share a device')
-    use_double = torch.get_default_dtype() == torch.double or any(x.dtype == torch.double for x in tensors)
-    return {'dtype': torch.double if use_double else torch.float, 'device': next(iter(devices), None)}
+    return {'dtype': torch.get_default_dtype(), 'device': next(iter(devices), None)}
 
 
 def _scalar(value: _Scalar, name: str, options: dict) -> torch.Tensor:
@@ -70,8 +68,7 @@ def _resolve_epsilon(epsilon: _Scalar | None, squeezing_db: _Scalar | None, opti
     return epsilon
 
 
-def _bosonic_grid(
-    angles: tuple[torch.Tensor, torch.Tensor] | None,
+def _qunaught(
     epsilon: torch.Tensor,
     amp_cutoff: torch.Tensor,
     cutoff: int | None,
@@ -80,27 +77,15 @@ def _bosonic_grid(
     axis = torch.arange(-radius, radius + 1, device=epsilon.device)
     k, j = torch.meshgrid(axis, axis, indexing='ij')
     radius2 = (k.square() + j.square()).to(epsilon.dtype)
-    decay = (-2 * epsilon).exp()
-    if angles is None:
-        coeff = 1 - 2 * ((k * j) % 2)
-        weight = coeff * (-epsilon.tanh() * (math.pi / 2) * radius2).exp()
-        scale = math.sqrt(math.pi * dqp.hbar)
-    else:
-        theta, phi = angles
-        bloch = torch.stack([theta.new_ones(()), theta.cos(), theta.sin() * phi.cos(), -theta.sin() * phi.sin()])
-        sign = 1 - 2 * (((k // 2) * j + (j // 2) * k) % 2)
-        coeff = sign * bloch[2 * (k % 2) + j % 2]
-        weight = coeff * (-0.25 * math.pi * radius2 * (1 - decay) / (1 + decay)).exp()
-        scale = math.sqrt(math.pi * dqp.hbar / 2)
+    # The square qunaught comb alternates sign at odd-odd lattice sites.
+    coeff = 1 - 2 * ((k * j) % 2)
+    weight = coeff * (-epsilon.tanh() * (math.pi / 2) * radius2).exp()
     keep = weight.abs() > amp_cutoff
     weight = weight[keep] + 0j
     total = weight.sum()
     if not torch.isfinite(total) or total.real <= torch.finfo(epsilon.dtype).eps:
         raise ValueError('Invalid GKP grid normalization. Reduce amp_cutoff')
     centers = torch.stack([k[keep], j[keep]], -1).to(epsilon.dtype)
-    centers = centers * (-epsilon).exp() / (1 + decay) * scale / dqp.kappa
-    cov = torch.eye(2, dtype=epsilon.dtype, device=epsilon.device) * (dqp.hbar / (4 * dqp.kappa**2))
-    cov = cov * (1 - decay) / (1 + decay)
-    state = BosonicState([cov, centers + 0j, weight / total], cutoff=cutoff)
-    state._normalized_source = True
-    return state
+    centers = centers * math.sqrt(math.pi * dqp.hbar) / (2 * dqp.kappa * epsilon.cosh())
+    cov = torch.eye(2, dtype=epsilon.dtype, device=epsilon.device) * (dqp.hbar / (4 * dqp.kappa**2)) * epsilon.tanh()
+    return BosonicState([cov, centers + 0j, weight / total], cutoff=cutoff)

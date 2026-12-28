@@ -9,7 +9,7 @@ import deepquantum.photonic as dqp
 
 from ...moments import gaussian_marginal
 from ...state import BosonicState, GKPState
-from ..states._grid import _Scalar, _bosonic_grid, _label_angles, _options, _resolve_epsilon, _scalar
+from ..states._grid import _Scalar, _label_angles, _options, _qunaught, _resolve_epsilon, _scalar
 from .product import _check_size
 
 _DEFAULT_AMP_CUTOFF = 1e-5
@@ -79,6 +79,9 @@ def prepare_gkp(
 ) -> BosonicState:
     r"""Prepare a finite-energy square GKP state in the current photonic units.
 
+    Logical states use the native ``GKPState`` with fixed damping. Grid parameters
+    use the current PyTorch default floating-point dtype.
+
     Args:
         label: ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'``, ``'-i'``, ``'qunaught'`` or
             Bloch angles :math:`(\theta, \phi)` with logical-one phase :math:`e^{-i\phi}`.
@@ -105,14 +108,14 @@ def prepare_gkp(
         raise ValueError('amp_cutoff must be strictly between zero and one')
 
     radius = _check_grid_size(eps, threshold, angles is None, max_bytes)
-    if angles is not None and not eps.requires_grad and eps.dtype == torch.get_default_dtype():
+    if angles is not None:
         with torch.device(eps.device):
-            state = GKPState(*angles, epsilon=eps.detach(), amp_cutoff=threshold, cutoff=cutoff)
+            state = GKPState(*angles, epsilon=eps, amp_cutoff=threshold, cutoff=cutoff)
         norm = state.weight[0, state.weight.shape[1] // 2].real.reciprocal()
         if not torch.isfinite(norm) or norm <= torch.finfo(eps.dtype).eps:
             raise ValueError('Invalid GKP grid normalization. Reduce amp_cutoff')
     else:
-        state = _bosonic_grid(angles, eps, threshold, cutoff, radius)
+        state = _qunaught(eps, threshold, cutoff, radius)
     if not (state.cov[..., 0, 0] > 0).all():
         raise ValueError('GKP peak variance must be positive in the chosen photonic units and dtype')
     _check_moments(state, 0)

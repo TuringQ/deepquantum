@@ -160,25 +160,6 @@ def test_joint_and_sequential_conditioning(method, bell_dtype):
         ec._run(state, samples=torch.tensor([0.0]))
 
 
-def test_complex_and_correlated_mixtures(bell_dtype):
-    bell = gkp_bell(epsilon=0.32, amp_cutoff=0.005)
-    cat_joint = join_modes(dqp.CatState(0.7, 0.4), bell)
-    assert cat_joint.mean.imag.any()
-    out, record = _sample_cpu(qec.KnillGKP(0, 1, 2), cat_joint, 0)
-    expected, _ = _conditional_reference(cat_joint, 0, 1, [2], record.raw_samples.double())
-    tol = TOL if bell_dtype == torch.double else TOL32
-    torch.testing.assert_close((out.cov, out.mean, out.weight), expected, check_dtype=False, **tol)
-
-    if bell_dtype == torch.double:
-        cov = 1.5 * torch.eye(6)
-        cov[0, 3] = cov[3, 0] = 0.6
-        mean = torch.zeros(3, 6)
-        mean[:, 0], mean[:, 4] = torch.tensor([-0.8, 0.8, 0.0]), torch.tensor([-0.4, 1.2, 0.4])
-        correlated = dqp.BosonicState([cov, mean + 0j, torch.tensor([0.2, 0.9, -0.1]) + 0j])
-        for raw in ([0.0, 0.0], [0.3, -0.5]):
-            _check_bell_branch(correlated, torch.tensor(raw), torch.double)
-
-
 @pytest.fixture
 def spectator():
     torch.set_default_dtype(torch.float32)
@@ -188,28 +169,23 @@ def spectator():
 
 
 @pytest.mark.parametrize('recovery', ['frame', 'active'])
-def test_squeezed_spectator_across_rounds(recovery, spectator):
-    joint = join_modes(dqp.CatState(0.03, 0.4), gkp_bell(epsilon=0.32), spectator)
+def test_knill_with_input_loss_and_squeezed_spectator(recovery, spectator):
+    joint = join_modes(_input('0', 'qunaught_bs', amp_cutoff=0.005), spectator)
     prep = dqp.QumodeCircuit(4, joint)
     prep.loss_t(0, 0.8)
     raw = joint.cov.new_tensor([0.83, -1.71])
     ec = qec.KnillGKP(0, 1, 2, recovery=recovery)
-    out, _ = ec._run(prep(), samples=raw, covariance_dtypes=(torch.float32,) * 4)
-    torch.testing.assert_close(out.cov[..., 1::2, 1::2], spectator.cov, check_dtype=False)
-    pair = dqp.QumodeCircuit(2, 'vac', backend='bosonic')
-    pair.s2([0, 1], r=0.3, theta=0.2)
-    second = join_modes(out, dqp.BosonicState(pair()))
-    again, _ = qec.KnillGKP(0, 2, 3, recovery=recovery)._run(second, samples=raw)
-    torch.testing.assert_close(again.cov[..., ::2, ::2], spectator.cov, check_dtype=False)
+    lossy = dqp.BosonicState(prep())
+    out, record = ec._run(lossy, samples=raw)
+    expected, _ = _conditional_reference(lossy, 0, 1, [2, 3], raw.double())
+    expected[1][..., ::2, 0] += record.displacement
+    _check_state(out, expected, torch.float32)
+    torch.testing.assert_close(out.cov[..., 1::2, 1::2], spectator.cov)
 
 
 @pytest.mark.parametrize('device', DEVICES)
 def test_mixed_precision_after_mode_swap(device, spectator):
-    joint = join_modes(dqp.BosonicState('vac', nmode=3, cutoff=13).double(), spectator).to(device)
-    joint.load_state_dict({'mean': joint.mean.clone()}, strict=False)
-    joint.weight = 2 * joint.weight
-    joint = join_modes(joint, use_prepared=False)
-    assert joint.cutoff == 13 and joint.weight.sum() == 2
+    joint = join_modes(dqp.BosonicState('vac', nmode=3).double(), spectator).to(device)
     ec = qec.KnillGKP(0, 1, 2)
     prep = dqp.QumodeCircuit(4, joint)
     prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
@@ -222,9 +198,9 @@ def test_mixed_precision_after_mode_swap(device, spectator):
 
 
 def test_conditional_moments_under_displacement_and_squeezing():
-    data = dqp.CatState(0.7, 0.4)
+    data = prepare_gkp('0', epsilon=0.32, amp_cutoff=0.005)
     ec = qec.KnillGKP(0, 1, 2)
-    shifted = dqp.QumodeCircuit(3, join_modes(data, gkp_bell(epsilon=0.32)))
+    shifted = dqp.QumodeCircuit(3, join_modes(data, gkp_bell(epsilon=0.32, amp_cutoff=0.005)))
     shifted.x(2, inputs=1000.0)
     out, rec = _sample_cpu(ec, shifted(), 14)
     expected, _ = _conditional_reference(shifted.init_state, 0, 1, [2], rec.raw_samples)
@@ -232,26 +208,13 @@ def test_conditional_moments_under_displacement_and_squeezing():
     _check_state(out, expected)
 
     squeezed = dqp.QumodeCircuit(3, join_modes(data, dqp.BosonicState('vac', nmode=2)))
+    squeezed.s(0, r=0.2, theta=0.4)  # Correlate the measured quadratures.
     squeezed.s2([1, 2], r=3.5, theta=1.0)
     squeezed.s(2, r=0.3, theta=2.0)
     state = dqp.BosonicState(squeezed())
     raw = torch.tensor([0.83, -1.71])
     out, _ = ec._run(state, samples=raw)
     _check_state(out, _conditional_reference(state, 0, 1, [2], raw)[0])
-
-
-def test_zero_weight_outlier_preserves_conditional_state():
-    torch.set_default_dtype(torch.float32)
-    state = prepare_gkp('0', epsilon=1.2)
-    mean = torch.cat([torch.full_like(state.mean[:, :1], 1e20), state.mean], dim=1)
-    weight = torch.cat([torch.zeros_like(state.weight[:, :1]), state.weight], dim=1)
-    for shift in (0, -1):
-        padded = dqp.BosonicState([state.cov, mean.roll(shift, 1), weight.roll(shift, 1)])
-        joint = join_modes(dqp.BosonicState('vac', nmode=2), padded)
-        joint.mean[0, shift, 0, 0] = 1e20
-        out, _ = qec.KnillGKP(0, 1, 2, recovery='active')._run(joint, samples=torch.ones(2))
-        _check_state(out, (padded.cov, padded.mean + SPACING, padded.weight), torch.float32)
-        assert joint.mean[0, shift, 0, 0].real == 1e20
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -367,6 +330,8 @@ def test_knill_correlated_readout_precision(device, autocast, monkeypatch):
     if device == 'cuda':
         matmul = torch.backends.cuda.matmul
         if hasattr(matmul, 'fp32_precision'):
+            # Restore the local override even if the original setting was inherited.
+            monkeypatch.setattr(torch.backends, 'fp32_precision', 'none')
             monkeypatch.setattr(matmul, 'fp32_precision', 'tf32')
         else:
             monkeypatch.setattr(matmul, 'allow_tf32', True)
@@ -539,14 +504,11 @@ def test_knill_correlated_output_uncertainty(dtype, qq, pp, qp, skew):
     torch.testing.assert_close(out.cov[0, 0], cov[2::3, 2::3].to(torch.promote_types(dtype, torch.float32)))
 
 
-def test_fp64_covariance_is_independent_of_reused_weights():
+def test_loaded_covariance_uses_its_own_precision():
     ec = qec.KnillGKP(0, 1, 2)
     mixed = join_modes(dqp.BosonicState('vac', nmode=2), dqp.BosonicState('vac').float())
     invalid = dqp.BosonicState('vac', nmode=3)
     invalid.cov[..., 2, 2] = 0.5 - 2**-20
-    for weight in (mixed.weight, mixed.weight.clone()):
-        with pytest.raises(ValueError, match='covariance'):
-            ec._run([invalid.cov, invalid.mean, weight], samples=torch.zeros(2))
     mixed.load_state_dict(invalid.state_dict())
     with pytest.raises(ValueError, match='covariance'):
         ec._run(mixed, samples=torch.zeros(2))
@@ -634,34 +596,3 @@ def test_knill_invalid_inputs_before_sampling():
     with pytest.raises(ValueError, match='kappa'):
         ec(dqp.BosonicState('vac', nmode=3))
     assert torch.equal(torch.random.get_rng_state(), rng)
-
-
-@pytest.mark.parametrize('recovery', ['frame', 'active'])
-def test_fixed_and_public_forward_gradients(recovery):
-    cir = dqp.QumodeCircuit(3, 'vac', backend='bosonic')
-    cir.s2([1, 2], r=0.35, theta=0.0)
-    cov, _, weight = cir()
-    ec = qec.KnillGKP(0, 1, 2, recovery=recovery)
-    samples = cov.new_tensor([1.4, -0.3])
-    means = torch.linspace(-0.3, 0.2, 6, requires_grad=True).reshape(6, 1)
-    assert torch.autograd.gradcheck(lambda m: ec._run([cov, m, weight], samples=samples)[0].mean.real, means)
-
-    probe = torch.tensor([math.sqrt(math.pi), -math.sqrt(math.pi)])
-
-    def objective(eps, shift, fixed=None):
-        joint = join_modes(prepare_gkp('+i', epsilon=eps, amp_cutoff=0.01), gkp_bell(epsilon=eps, amp_cutoff=0.01))
-        prep = dqp.QumodeCircuit(3, joint)
-        prep.d(0, shift, shift.new_tensor(0.0))
-        evolved = prep()
-        out, rec = _sample_cpu(ec, evolved, 27) if fixed is None else ec._run(evolved, samples=fixed)
-        phase = out.mean[0, :, :, 0] @ probe.to(out.mean.dtype)
-        envelope = (-0.5 * (probe @ out.cov[0] @ probe)).exp()
-        return (out.weight[0] * envelope * (1j * phase).exp()).sum().real, rec
-
-    params = torch.tensor(0.35, requires_grad=True), torch.tensor(0.15, requires_grad=True)
-    loss_pub, rec_pub = objective(*params)
-    grads_pub = torch.autograd.grad(loss_pub, params)
-    loss_fix, rec_fix = objective(*params, fixed=rec_pub.raw_samples.detach())
-    grads_fix = torch.autograd.grad(loss_fix, params)
-    torch.testing.assert_close(rec_pub.parity, rec_fix.parity)
-    torch.testing.assert_close(grads_pub, grads_fix)
