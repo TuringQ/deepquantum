@@ -46,13 +46,16 @@ def gkp_bell(
         raise ValueError("Expected method 'qunaught_bs' or 'controlled'")
     eps = _bell_inputs(epsilon, 'epsilon')
     db = _bell_inputs(squeezing_db, 'squeezing_db')
-    options = _options(*eps, *db, amp_cutoff)
-    widths = [_resolve_epsilon(e, s, options) for e, s in zip(eps, db, strict=True)]
-    labels = ('qunaught', 'qunaught') if method == 'qunaught_bs' else ('+', '0')
-    sources = [
-        prepare_gkp(label, epsilon=width, amp_cutoff=amp_cutoff, cutoff=cutoff, max_bytes=max_bytes)
-        for label, width in zip(labels, widths, strict=True)
-    ]
+    params = dict(amp_cutoff=amp_cutoff, cutoff=cutoff, max_bytes=max_bytes)
+    # Equal-valued tensors can have independent gradients. Reuse only identical inputs.
+    if method == 'qunaught_bs' and eps[0] is eps[1] and db[0] is db[1]:
+        source = prepare_gkp('qunaught', epsilon=eps[0], squeezing_db=db[0], **params)
+        sources = [source, source]
+    else:
+        options = _options(*eps, *db, amp_cutoff)
+        widths = [_resolve_epsilon(e, s, options) for e, s in zip(eps, db, strict=True)]
+        labels = ('qunaught', 'qunaught') if method == 'qunaught_bs' else ('+', '0')
+        sources = [prepare_gkp(label, epsilon=width, **params) for label, width in zip(labels, widths, strict=True)]
     pair = join_modes(*sources, max_bytes=max_bytes)
     circuit = QumodeCircuit(2, pair)
     if method == 'qunaught_bs':

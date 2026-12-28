@@ -10,7 +10,7 @@ from torch.utils.weak import WeakTensorKeyDictionary
 import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
-from ..measurement import Homodyne
+from ..measurement import Generaldyne
 from ..moments import gaussian_marginal
 from ..state import BosonicState
 from .gkp import _check_calibration, _decode_grid
@@ -81,21 +81,23 @@ def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tens
 def _condition_bell(
     joint: list[torch.Tensor], data: int, a1: int, *, samples: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-    cov = joint[0]
-    n = cov.shape[-1] // 2
+    n = joint[0].shape[-1] // 2
     cir = QumodeCircuit(n, 'vac', backend='bosonic')
-    cir.bs([data, a1], inputs=cov.new_tensor([math.pi / 4, 0.0]))
+    # Balanced splitter with an exact -i phase on A1. Rounding pi/2 would mix
+    # anti-squeezed q into the p reading. Both ports now use x homodyne.
+    splitter = joint[1].new_tensor([[1, -1], [-1j, -1j]]) * math.sqrt(0.5)
+    cir.any(splitter, wires=[data, a1])
     if samples is not None and (samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all()):
         raise ValueError('Expected two finite real Bell samples')
     cir(state=joint)
     # Only the measured marginal needs one covariance per component for sampling.
     cir.state[1] = cir.state[1].expand(-1, joint[2].shape[1], -1, -1)
     readings = []
-    for i, (wire, angle) in enumerate(((data, 0.0), (a1, math.pi / 2))):
-        sample = cir.measure_homodyne(shots=1, wires=wire, phi=angle) if samples is None else samples[i]
-        homodyne = Homodyne(cov.new_tensor(angle), nmode=n, wires=wire)
+    for i, wire in enumerate((data, a1)):
+        sample = cir.measure_homodyne(shots=1, wires=wire, phi=0.0) if samples is None else samples[i]
+        homodyne = Generaldyne(nmode=n, wires=wire)
         conditioned = homodyne(cir.state, samples=sample)
-        _check_bell_density(cir.state, wire + i * n, homodyne.samples)
+        _check_bell_density(cir.state, wire, homodyne.samples)
         cir.state = conditioned
         readings.append(homodyne.samples)
     return torch.cat(readings, dim=-1)[0], cir.state
@@ -270,17 +272,16 @@ class KnillGKP(nn.Module):
                 raise ValueError('This Knill measurement requires a device with float64 support')
             dtype = torch.cdouble
             _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
-        joint = _prepare_terms(state, dtype)
-        if joint[2].detach().sum().real <= _weight_roundoff(joint[2]):
+        joint, total = _prepare_terms(state, dtype)
+        if total.real <= _weight_roundoff(joint[2]):
             raise ValueError('Bosonic weight cancellation exceeds the available precision for Bell measurement')
         step = joint[0].new_tensor(spacing)
         if not (torch.isfinite(step) & (step / 2 > 0)):
             raise ValueError('spacing and half-spacing must be representable in the state dtype')
-        raw, conditioned = _condition_bell(joint, data, a1, samples=samples)
+        raw, (cov, mean, weight) = _condition_bell(joint, data, a1, samples=samples)
         y, residual, peak, parity = _decode_pair(raw, spacing)
 
         keep = [w for w in range(n) if w not in (data, a1)]
-        cov, mean, weight = conditioned
         cov, mean = gaussian_marginal([cov, mean], keep)
         out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
         variances = joint[0].detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n)).amax(2)

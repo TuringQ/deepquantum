@@ -132,6 +132,22 @@ def test_bell_ports_and_readout_scale(data, a1):
             torch.testing.assert_close(rec.samples, math.sqrt(2) * rec.raw_samples, **TOL)
 
 
+def test_squeezed_bell_readout():
+    # Equal squeezing of both measured modes rescales the readings but leaves the posterior unchanged.
+    cov = torch.eye(6, dtype=torch.float32)
+    cov[1, 2] = cov[2, 1] = math.sqrt(3) / 2
+    cov[4, 5] = cov[5, 4] = -math.sqrt(3) / 2
+    scale = cov.new_tensor([1e4, 1e4, 1, 1e-4, 1e-4, 1])
+    ec = qec.KnillGKP(0, 1, 2)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
+        ref, base = ec([cov, cov.new_zeros(6, 1), cov.new_ones(1)])
+        torch.default_generator.manual_seed(0)
+        out, record = ec([cov * scale[:, None] * scale, cov.new_zeros(6, 1), cov.new_ones(1)])
+    torch.testing.assert_close(record.raw_samples / scale[::3], base.raw_samples, **TOL32)
+    _check_state(out, (ref.cov, ref.mean, ref.weight), torch.float32)
+
+
 @pytest.mark.parametrize('method', METHODS)
 def test_joint_and_sequential_conditioning(method, bell_dtype):
     state = _input('0', method, amp_cutoff=0.005)

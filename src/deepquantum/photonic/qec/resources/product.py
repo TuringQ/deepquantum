@@ -60,17 +60,17 @@ def _weight_eps(weight: torch.Tensor) -> float:
     return torch.finfo(torch.promote_types(weight.dtype, torch.float32)).eps
 
 
-def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> list[torch.Tensor]:
+def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> tuple[list[torch.Tensor], torch.Tensor]:
     mean = state.mean.to(dtype)
     cov = state.cov.to(mean.real.dtype)
     weight = state.weight.to(dtype)
-    if not all(torch.isfinite(x).all() for x in (cov, mean, weight)):
+    if not (torch.isfinite(cov).all() & torch.isfinite(mean).all() & torch.isfinite(weight).all()):
         raise ValueError('Bosonic inputs must be finite')
     total = weight.detach().sum()
     tol = 64 * _weight_eps(state.weight) * total.real
-    if not torch.isfinite(total) or total.real <= 0 or total.imag.abs() > tol:
+    if not (torch.isfinite(total) & (total.real > 0) & (total.imag.abs() <= tol)):
         raise ValueError('Expected finite positive real total Bosonic weight')
-    return [cov, mean, weight]
+    return [cov, mean, weight], total
 
 
 def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
@@ -146,10 +146,9 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
     factors = []
     expected = states[0].weight.new_ones((), dtype=dtype)
     for state in states:
-        terms = _prepare_terms(state, dtype)
+        terms, total = _prepare_terms(state, dtype)
         cov, mean, weight = align_shape(*terms)
         factor = BosonicState([terms[0] if shared else cov, mean, weight], cutoff=state.cutoff)
-        total = weight.detach().sum()
         expected = expected * total.real
         factor._normalized_source = _normalized_source(state, total)
         factors.append(factor)
