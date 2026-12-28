@@ -77,13 +77,6 @@ def _check_state(state, expected, dtype=torch.double):
     torch.testing.assert_close(state.weight.sum(), state.weight.new_tensor(1.0), **tol)
 
 
-def _bell_ports(state):
-    cir = dqp.QumodeCircuit(3, state)
-    cir.bs([0, 1], inputs=torch.tensor([math.pi / 4, 0.0]))
-    cir.ps(1, inputs=torch.tensor(-math.pi / 2))
-    return dqp.qmath.align_shape(*cir())
-
-
 def _port_density(terms, wire, reading):
     cov, mean, weight = terms
     var = cov[..., wire, wire]
@@ -91,7 +84,7 @@ def _port_density(terms, wire, reading):
     return (weight * (-0.5 * delta.square() / var).exp() / (2 * math.pi * var).sqrt()).sum()
 
 
-def _check_bell_branch(state, ports, raw, dtype):
+def _check_bell_branch(state, raw, dtype, *, check_posterior=True):
     before, pending = qec.KnillGKP(0, 1, 2)._run(state, samples=raw)
     out, rec = qec.KnillGKP(0, 1, 2, recovery='active')._run(state, samples=raw)
     tol = TOL if dtype == torch.double else TOL32
@@ -105,13 +98,8 @@ def _check_bell_branch(state, ports, raw, dtype):
     torch.testing.assert_close(rec.displacement.double(), shift, **tol)
     torch.testing.assert_close(rec.syndrome.double(), y - peaks.double() * SPACING, **tol)
     _check_state(out, (before.cov, before.mean + shift[:, None], before.weight), dtype)
-    if ports is None:
-        return before, out
-    expected, density = _conditional_reference(state, 0, 1, [2], raw)
-    after_q = dqp.Homodyne(0.0, nmode=3, wires=0)(ports, samples=raw[0])
-    chain = _port_density(ports, 0, raw[0]) * _port_density(after_q, 1, raw[1])
-    torch.testing.assert_close(chain, density, atol=0, rtol=tol['rtol'], check_dtype=False)
-    _check_state(before, expected, dtype)
+    if check_posterior:
+        _check_state(before, _conditional_reference(state, 0, 1, [2], raw)[0], dtype)
     return before, out
 
 
@@ -148,12 +136,24 @@ def test_squeezed_bell_readout():
 def test_joint_and_sequential_conditioning(method, bell_dtype):
     state = _input('0', method, amp_cutoff=0.005)
     assert (state.weight.real < 0).any()
-    ports = _bell_ports(state)
     ec = qec.KnillGKP(0, 1, 2)
     sampled, record = _sample_cpu(ec, state, 27)
-    before, _ = _check_bell_branch(state, ports, record.raw_samples, bell_dtype)
-    _check_state(sampled, (before.cov, before.mean, before.weight), bell_dtype)
-    _check_bell_branch(state, ports, torch.tensor([0.2, -0.4]), bell_dtype)
+    raw = record.raw_samples
+    expected, density = _conditional_reference(state, 0, 1, [2], raw)
+    _check_state(sampled, expected, bell_dtype)
+    replay, _ = _check_bell_branch(state, raw, bell_dtype, check_posterior=False)
+    _check_state(replay, (sampled.cov, sampled.mean, sampled.weight), bell_dtype)
+
+    cir = dqp.QumodeCircuit(3, state)
+    cir.bs([0, 1], inputs=torch.tensor([math.pi / 4, 0.0]))
+    cir.ps(1, inputs=torch.tensor(-math.pi / 2))
+    ports = dqp.qmath.align_shape(*cir())
+    after_q = dqp.Homodyne(0.0, nmode=3, wires=0)(ports, samples=raw[0])
+    chain = _port_density(ports, 0, raw[0]) * _port_density(after_q, 1, raw[1])
+    tol = TOL if bell_dtype == torch.double else TOL32
+    torch.testing.assert_close(chain, density, atol=0, rtol=tol['rtol'], check_dtype=False)
+
+    _check_bell_branch(state, torch.tensor([0.2, -0.4]), bell_dtype)
     with pytest.raises(ValueError, match='conditional'):
         ec._run(state, samples=torch.tensor([0.0, 1e4]))
     with pytest.raises(ValueError, match='Bell samples'):
@@ -175,9 +175,8 @@ def test_complex_and_correlated_mixtures(bell_dtype):
         mean = torch.zeros(3, 6)
         mean[:, 0], mean[:, 4] = torch.tensor([-0.8, 0.8, 0.0]), torch.tensor([-0.4, 1.2, 0.4])
         correlated = dqp.BosonicState([cov, mean + 0j, torch.tensor([0.2, 0.9, -0.1]) + 0j])
-        ports = _bell_ports(correlated)
         for raw in ([0.0, 0.0], [0.3, -0.5]):
-            _check_bell_branch(correlated, ports, torch.tensor(raw), torch.double)
+            _check_bell_branch(correlated, torch.tensor(raw), torch.double)
 
 
 @pytest.fixture
@@ -206,8 +205,11 @@ def test_squeezed_spectator_across_rounds(recovery, spectator):
 
 @pytest.mark.parametrize('device', DEVICES)
 def test_mixed_precision_after_mode_swap(device, spectator):
-    joint = join_modes(dqp.BosonicState('vac', nmode=3).double(), spectator).to(device)
+    joint = join_modes(dqp.BosonicState('vac', nmode=3, cutoff=13).double(), spectator).to(device)
     joint.load_state_dict({'mean': joint.mean.clone()}, strict=False)
+    joint.weight = 2 * joint.weight
+    joint = join_modes(joint, use_prepared=False)
+    assert joint.cutoff == 13 and joint.weight.sum() == 2
     ec = qec.KnillGKP(0, 1, 2)
     prep = dqp.QumodeCircuit(4, joint)
     prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
@@ -266,12 +268,11 @@ def test_zero_weight_outlier_preserves_conditional_state():
 )
 def test_knill_four_branches_preserve_logical_axes(method, label, axis, sign, bell_dtype):
     state = _input(label, method, amp_cutoff=0.005)
-    # Cross-check the full posterior once per branch, method and dtype.
-    ports = _bell_ports(state) if label == '0' else None
     vector = torch.tensor(axis) * (math.pi / SPACING)
     for bits in BRANCHES:
         raw = torch.tensor(bits) * math.sqrt(math.pi / 2)
-        before, out = _check_bell_branch(state, ports, raw, bell_dtype)
+        # Cross-check the full posterior once per branch, method and dtype.
+        before, out = _check_bell_branch(state, raw, bell_dtype, check_posterior=label == '0')
         phase = (-1) ** (axis[0] * bits[0] + axis[1] * bits[1])
         for branch, direction in [(before, sign * phase), (out, sign)]:
             envelope = (-0.5 * (vector @ branch.cov @ vector)).exp()
@@ -361,18 +362,30 @@ def test_knill_units_and_mixed_precision(device, hbar, kappa, double_cov):
 
 
 @pytest.mark.parametrize('device', DEVICES)
-def test_knill_autocast(device):
-    vacuum = dqp.BosonicState('vac', nmode=3).float().to(device)
-    precision = torch.get_float32_matmul_precision()
-    try:
-        torch.set_float32_matmul_precision('high')
-        with torch.random.fork_rng(devices=[vacuum.cov.device] if device == 'cuda' else []), torch.autocast(device):
-            out, rec = qec.KnillGKP(0, 1, 2, recovery='active')(vacuum)
-    finally:
-        torch.set_float32_matmul_precision(precision)
-    assert rec.raw_samples.dtype == out.cov.dtype == torch.float32
-    torch.testing.assert_close(out.cov, vacuum.cov[..., 2::3, 2::3])
-    torch.testing.assert_close(out.mean.real.flatten(), rec.displacement)
+@pytest.mark.parametrize('autocast', [False, True])
+def test_knill_correlated_readout_precision(device, autocast, monkeypatch):
+    if device == 'cuda':
+        matmul = torch.backends.cuda.matmul
+        if hasattr(matmul, 'fp32_precision'):
+            monkeypatch.setattr(matmul, 'fp32_precision', 'tf32')
+        else:
+            monkeypatch.setattr(matmul, 'allow_tf32', True)
+    # Vacuum data, a two-mode squeezed pair (r = log 2) and a vacuum spectator.
+    dqp.set_hbar(2.0)
+    cov = torch.eye(8, dtype=torch.float32, device=device)
+    cov[1, 1] = cov[2, 2] = cov[5, 5] = cov[6, 6] = 17 / 8
+    cov[1, 2] = cov[2, 1] = 15 / 8
+    cov[5, 6] = cov[6, 5] = -15 / 8
+    state = [cov, cov.new_zeros(8, 1), cov.new_ones(1)]
+    with torch.random.fork_rng(devices=[cov.device] if cov.is_cuda else []), torch.autocast(device, enabled=autocast):
+        out, rec = qec.KnillGKP(0, 1, 2, recovery='active')(state)
+    assert rec.raw_samples.dtype == out.cov.dtype == (torch.double if cov.is_cuda else torch.float32)
+    torch.testing.assert_close(out.cov[0, 0], torch.eye(4, dtype=out.cov.dtype, device=device))
+    expected = rec.displacement - (3 * math.sqrt(2) / 5) * rec.raw_samples
+    torch.testing.assert_close(out.mean[0, 0, ::2, 0].real, expected)
+    if cov.is_cuda:
+        with pytest.raises(MemoryError, match='measurement'):
+            qec.KnillGKP(0, 1, 2, max_bytes=655)(state)
 
 
 @pytest.mark.parametrize(

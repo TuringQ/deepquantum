@@ -7,7 +7,7 @@ import torch
 from ...circuit import QumodeCircuit
 from ...state import BosonicState
 from ..states._grid import _Scalar, _options, _resolve_epsilon
-from .product import join_modes
+from .product import _check_size, _uses_tf32, join_modes
 from .resource import _DEFAULT_AMP_CUTOFF, prepare_gkp
 
 _Levels = _Scalar | tuple[_Scalar, _Scalar]
@@ -59,10 +59,18 @@ def gkp_bell(
         labels = ('qunaught', 'qunaught') if method == 'qunaught_bs' else ('+', '0')
         sources = [prepare_gkp(label, epsilon=width, **params) for label, width in zip(labels, widths, strict=True)]
     pair = join_modes(*sources, max_bytes=max_bytes)
+    # Avoid TF32 rounding in the optical transform while preserving the grid dtype.
+    promote = pair.cov.dtype == torch.float32 and _uses_tf32(pair.cov.device)
+    if promote:
+        _check_size(2, pair.weight.shape[1], torch.cdouble, max_bytes)
+        pair.double()
     circuit = QumodeCircuit(2, pair)
     if method == 'qunaught_bs':
         circuit.bs([0, 1], inputs=pair.cov.new_tensor([math.pi / 4, 0.0]))
     else:
         circuit.cx([0, 1], inputs=pair.cov.new_tensor(1.0))
     with torch.autocast(pair.cov.device.type, enabled=False):
-        return BosonicState(circuit(), cutoff=pair.cutoff)
+        out = BosonicState(circuit(), cutoff=pair.cutoff)
+    # Both input grids have unit trace and the optical gates preserve it.
+    out._normalized_source = True
+    return out.float() if promote else out

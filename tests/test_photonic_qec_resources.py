@@ -269,6 +269,7 @@ def test_bell_input_order_and_independent_gradients():
     assert torch.autograd.gradcheck(cross, widths)
     slopes = torch.autograd.grad(cross(widths), widths)[0]
     assert slopes[0] * slopes[1] < 0
+    assert torch.autograd.gradcheck(lambda x: gkp_bell(epsilon=x, amp_cutoff=0.1).weight.real.square().sum(), widths[0])
 
 
 def _check_product(left, right):
@@ -334,6 +335,8 @@ def test_join_input_validation_and_independence():
     state.weight *= 2
     torch.testing.assert_close(single.weight, original)
     torch.testing.assert_close(join_modes(state, state).weight.sum(), original.new_tensor(4.0))
+    with pytest.raises(ValueError, match='unit-trace'):
+        join_modes(state, use_prepared=True)
     state.weight *= 1 + 1j
     with pytest.raises(ValueError, match='positive real'):
         join_modes(state)
@@ -350,21 +353,47 @@ def test_join_input_validation_and_independence():
         join_modes(huge, huge)
 
 
-@pytest.mark.parametrize('scale,dtype,trainable', [(1.1, torch.bfloat16, False), (1.0, torch.double, True)])
-def test_product_weight_scale_preserves_normalized_photon_moments(scale, dtype, trainable):
-    resource = prepare_gkp('qunaught', epsilon=0.32, amp_cutoff=0.1)
+@pytest.mark.parametrize(
+    'source,use_prepared', [('low_precision', None), ('scalar', None), ('grid', None), ('grid', False)]
+)
+def test_product_weight_scale_preserves_normalized_photon_moments(source, use_prepared):
+    resource = prepare_gkp('qunaught', epsilon=0.32, amp_cutoff=0.1, cutoff=13)
     vacuum = dqp.BosonicState('vac')
-    vacuum.weight = torch.tensor([[scale]], dtype=dtype, requires_grad=trainable)
-    product = join_modes(vacuum, resource)
     reference = dqp.QumodeCircuit(1, resource)
-    circuit = dqp.QumodeCircuit(2, product)
     reference()
+    expected = reference.photon_number_moments()
+    scale = torch.tensor(1.0, requires_grad=True)
+    if source == 'low_precision':
+        vacuum.weight = torch.tensor([[1.1]], dtype=torch.bfloat16)
+    else:
+        state = resource if source == 'grid' else vacuum
+        state.weight = state.weight * scale
+    product = join_modes(resource, vacuum, use_prepared=use_prepared)
+    assert product.cutoff == resource.cutoff
+    circuit = dqp.QumodeCircuit(2, product)
     circuit()
-    moments = circuit.photon_number_moments(wires=1)
-    torch.testing.assert_close(moments, reference.photon_number_moments())
-    if trainable:
-        grad = torch.autograd.grad(moments[1].sum(), vacuum.weight)[0]
-        torch.testing.assert_close(grad, torch.zeros_like(grad))
+    moments = circuit.photon_number_moments(wires=0)
+    torch.testing.assert_close(moments, expected)
+    if source != 'low_precision':
+        torch.testing.assert_close(torch.autograd.grad(moments[1].sum(), scale)[0], torch.zeros_like(scale))
+
+
+def test_independent_source_preserves_weak_cat_gradient():
+    torch.set_default_dtype(torch.float32)
+    r = torch.tensor(0.0005, requires_grad=True)
+
+    def gradient(trainable, use_prepared=None):
+        cat = dqp.CatState(r, math.pi / 4, p=1)
+        aux = prepare_gkp('qunaught', epsilon=torch.tensor(10.0, requires_grad=trainable), amp_cutoff=0.5)
+        circuit = dqp.QumodeCircuit(2, join_modes(cat, aux, use_prepared=use_prepared))
+        circuit()
+        return torch.autograd.grad(circuit.photon_number_moments(wires=0)[1].sum(), r)[0]
+
+    baseline = gradient(False, use_prepared=True)
+    assert baseline.abs() < 1e-3
+    torch.testing.assert_close(gradient(True), baseline)
+    with pytest.raises(ValueError, match='cancellation'):
+        gradient(True, use_prepared=False)
 
 
 def test_qec_memory_limits():

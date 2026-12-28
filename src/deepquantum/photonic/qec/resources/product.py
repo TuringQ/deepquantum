@@ -9,15 +9,28 @@ from ...qmath import align_shape
 from ...state import BosonicState, combine_bosonic_states
 
 _PRODUCT_RTOL = 1e-5
+_FP32_LIMIT = _PRODUCT_RTOL / torch.finfo(torch.float32).eps
+_FP64_LIMIT = _PRODUCT_RTOL / torch.finfo(torch.float64).eps
+
+
+def _uses_tf32(device: torch.device) -> bool:
+    """Autocast and CUDA's float32 matmul precision are independent."""
+    if device.type != 'cuda':
+        return False
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, 'fp32_precision'):
+        return matmul.fp32_precision == 'tf32'
+    return matmul.allow_tf32
 
 
 @torch.no_grad()
-def _insufficient_precision(*weights: torch.Tensor, dtype: torch.dtype = torch.cfloat) -> bool:
-    """Estimate cancellation before expanding a tensor product."""
+def _weight_stats(*weights: torch.Tensor, dtype: torch.dtype = torch.cfloat) -> tuple[float, list[torch.Tensor]]:
+    """Return the product condition estimate and individual traces before expansion."""
     # The ratio of absolute to signed weight sums multiplies across independent sources.
-    terms = (w.to(dtype) for w in weights)
-    condition = math.prod(w.abs().sum() / w.sum().abs() for w in terms)
-    return bool(condition * torch.finfo(dtype).eps > _PRODUCT_RTOL)
+    terms = [w.to(dtype) for w in weights]
+    totals = [w.sum() for w in terms]
+    condition = math.prod(w.abs().sum() / t.abs() for w, t in zip(terms, totals, strict=True))
+    return condition.item(), totals
 
 
 def _validate_budget(max_bytes: int | None) -> None:
@@ -60,24 +73,16 @@ def _weight_eps(weight: torch.Tensor) -> float:
     return torch.finfo(torch.promote_types(weight.dtype, torch.float32)).eps
 
 
-def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> tuple[list[torch.Tensor], torch.Tensor]:
+def _prepare_terms(state: BosonicState, dtype: torch.dtype, total: torch.Tensor) -> list[torch.Tensor]:
     mean = state.mean.to(dtype)
     cov = state.cov.to(mean.real.dtype)
     weight = state.weight.to(dtype)
     if not (torch.isfinite(cov).all() & torch.isfinite(mean).all() & torch.isfinite(weight).all()):
         raise ValueError('Bosonic inputs must be finite')
-    total = weight.detach().sum()
     tol = 64 * _weight_eps(state.weight) * total.real
     if not (torch.isfinite(total) & (total.real > 0) & (total.imag.abs() <= tol)):
         raise ValueError('Expected finite positive real total Bosonic weight')
-    return [cov, mean, weight], total
-
-
-def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
-    # A trainable scalar can equal one without having a constant trace.
-    if state.weight.numel() == 1 and state.weight.requires_grad:
-        return False
-    return getattr(state, '_normalized_source', False) and bool((total - 1).abs() <= 16 * _weight_eps(state.weight))
+    return [cov, mean, weight]
 
 
 def _covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...] | None = None) -> tuple[torch.dtype, ...]:
@@ -107,23 +112,29 @@ def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...])
         state.register_load_state_dict_pre_hook(_clear_covariance_dtypes)
 
 
-def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
+def join_modes(*states: BosonicState, max_bytes: int | None = None, use_prepared: bool | None = None) -> BosonicState:
     """Take the ordered tensor product of independent, single-batch Bosonic states.
 
-    After editing a prepared source's weights, pass a fresh ``BosonicState([cov, mean, weight])``
-    so native moment calculations do not assume a fixed unit trace.
+    Weights retain their original scale. The prepared-state optimization lets native
+    photon moments treat the trace as a constant, even when signed terms cancel.
 
     Args:
         *states: One or more sources in input wire order, sharing units and device.
         max_bytes: Optional bound on the expanded result tensors.
+        use_prepared: Pass ``False`` after editing weights to differentiate the actual
+            trace. ``True`` requires prepared inputs of fixed unit trace. By default,
+            trainable products use their actual trace except for strongly cancelling
+            preparations, where differentiating the sum can lose the gradient.
 
     Returns:
         A combined ``BosonicState`` in ``xxpp`` order with the first input's cutoff.
         Products prone to weight cancellation use double precision or raise
-        ``ValueError`` if the product is still unreliable.
+        ``ValueError`` if the product or its trace gradient is unreliable.
     """
     if not states:
         raise ValueError('Expected at least one Bosonic state')
+    if use_prepared is not None and type(use_prepared) is not bool:
+        raise TypeError('use_prepared must be a boolean or None')
     dtype = torch.complex64
     for state in states:
         dtype = torch.promote_types(dtype, _state_dtype(state))
@@ -134,29 +145,41 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
     _check_size(nmode, nterms, dtype, max_bytes)
     shared = all(s.cov.shape[1] == 1 for s in states)
     weights = [s.weight for s in states]
-    if nterms > 1 and _insufficient_precision(*weights, dtype=dtype):
-        # Unit factors preserve a single source's weights. Native moments can still
-        # handle their cancellation if the product retains its prepared status.
-        nontrivial = sum(w.numel() > 1 or w.item() != 1 for w in weights)
-        if (
-            nontrivial > 1
-            or not shared
-            or not all(_normalized_source(s, s.weight.detach().sum(dtype=dtype)) for s in states)
-        ):
-            if states[0].cov.device.type == 'mps':
-                raise ValueError('This Bosonic product requires a device with float64 support')
-            if dtype == torch.cdouble or _insufficient_precision(*weights, dtype=torch.cdouble):
-                raise ValueError('Bosonic weight cancellation exceeds double precision for this product')
+    condition, totals = _weight_stats(*weights, dtype=dtype)
+    # Promoting an already prepared source cannot recover a cancelled derivative.
+    sensitive = condition > _FP32_LIMIT
+    trainable = any(w.requires_grad for w in weights)
+    trust = (not trainable or sensitive or nterms == 1) if use_prepared is None else use_prepared
+    prepared = (
+        trust
+        and shared
+        and all(
+            getattr(s, '_normalized_source', False) and (total - 1).abs() <= 16 * _weight_eps(s.weight)
+            for s, total in zip(states, totals, strict=True)
+        )
+    )
+    if use_prepared and not prepared:
+        raise ValueError('use_prepared=True requires prepared unit-trace sources with shared covariance')
+    if sensitive and trainable and not prepared:
+        raise ValueError('Bosonic weight cancellation prevents reliable gradients for a variable trace')
+    # A single prepared source times unit factors retains its original coefficients.
+    if sensitive and not (prepared and sum(w.numel() > 1 for w in weights) == 1):
+        if states[0].cov.device.type == 'mps':
+            raise ValueError('This Bosonic product requires a device with float64 support')
+        if dtype != torch.cdouble:
             dtype = torch.cdouble
             _check_size(nmode, nterms, dtype, max_bytes)
+            condition, totals = _weight_stats(*weights, dtype=dtype)
+        if condition > _FP64_LIMIT:
+            raise ValueError('Bosonic weight cancellation exceeds double precision for this product')
     factors = []
     expected = states[0].weight.new_ones((), dtype=dtype)
-    for state in states:
-        terms, total = _prepare_terms(state, dtype)
+    for state, total in zip(states, totals, strict=True):
+        terms = _prepare_terms(state, dtype, total)
         cov, mean, weight = align_shape(*terms)
         factor = BosonicState([terms[0] if shared else cov, mean, weight], cutoff=state.cutoff)
         expected = expected * total.real
-        factor._normalized_source = _normalized_source(state, total)
+        factor._normalized_source = prepared
         factors.append(factor)
     out = combine_bosonic_states(factors)
     if len(states) == 1:

@@ -10,19 +10,20 @@ from torch.utils.weak import WeakTensorKeyDictionary
 import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
-from ..gate import UAnyGate
 from ..measurement import Generaldyne
 from ..moments import gaussian_marginal
 from ..state import BosonicState
 from .gkp import _check_calibration, _decode_grid
 from .resources.product import (
+    _FP32_LIMIT,
     _check_size,
     _covariance_dtypes,
-    _insufficient_precision,
     _prepare_terms,
     _set_covariance_dtypes,
     _state_dtype,
+    _uses_tf32,
     _validate_budget,
+    _weight_stats,
 )
 from .resources.resource import _check_moments
 
@@ -84,10 +85,9 @@ def _condition_bell(
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     n = joint[0].shape[-1] // 2
     cir = QumodeCircuit(n, joint, backend='bosonic')
-    # The exact -i phase keeps anti-squeezed q out of p. Validate the constant
-    # on CPU so TF32 rounding cannot trip the native unitarity check.
-    splitter = joint[1].new_tensor([[1, -1], [-1j, -1j]], device='cpu') * math.sqrt(0.5)
-    cir.add(UAnyGate(splitter, nmode=n, wires=[data, a1]).to(joint[0].device))
+    # The exact -i phase keeps anti-squeezed q out of the p readout.
+    splitter = joint[1].new_tensor([[1, -1], [-1j, -1j]]) * math.sqrt(0.5)
+    cir.any(splitter, wires=[data, a1])
     if samples is not None and (samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all()):
         raise ValueError('Expected two finite real Bell samples')
     cir()
@@ -127,7 +127,8 @@ class KnillGKP(nn.Module):
     the second Bell arm. Unmeasured modes retain their relative wire order and
     correlations. Gradients hold the sampled readings fixed. Random readout
     supports up to ``2**24`` Gaussian terms. Large displacements, cancellation
-    or complex interference can require double precision.
+    or complex interference can require double precision. CUDA inputs also
+    use double precision when TF32 matrix multiplication is enabled.
 
     Args:
         data_wire: Input data mode measured in ``q`` after interference.
@@ -264,16 +265,19 @@ class KnillGKP(nn.Module):
         scale = 2 * torch.maximum(mean[..., data].abs().amax(), mean[..., a1].abs().amax()).item()
         if scale * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
             raise ValueError('Common q displacement or other input shift exceeds the precision of the Bell readout')
+        condition, (total,) = _weight_stats(state.weight, dtype=dtype)
         if dtype == torch.cfloat and (
-            scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
-            or _insufficient_precision(state.weight)
+            _uses_tf32(state.cov.device)
+            or scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
+            or condition > _FP32_LIMIT
             or any(t.is_complex() and t.imag.any() for t in (state.mean, state.weight))
         ):
             if state.cov.device.type == 'mps':
                 raise ValueError('This Knill measurement requires a device with float64 support')
             dtype = torch.cdouble
             _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
-        joint, total = _prepare_terms(state, dtype)
+            total = state.weight.detach().sum(dtype=dtype)
+        joint = _prepare_terms(state, dtype, total)
         if total.real <= _weight_roundoff(joint[2]):
             raise ValueError('Bosonic weight cancellation exceeds the available precision for Bell measurement')
         step = joint[0].new_tensor(spacing)
