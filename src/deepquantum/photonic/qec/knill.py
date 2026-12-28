@@ -12,7 +12,6 @@ import deepquantum.photonic as dqp
 from ..circuit import QumodeCircuit
 from ..measurement import Homodyne
 from ..moments import gaussian_marginal
-from ..qmath import align_shape
 from ..state import BosonicState
 from .gkp import _check_calibration, _decode_grid
 from .resources.product import (
@@ -67,21 +66,16 @@ def _weight_roundoff(weight: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _check_bell_density(state: list[torch.Tensor], data: int, a1: int, raw: torch.Tensor) -> None:
+def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tensor) -> None:
+    """Check the signed likelihood before its normalization loses the sign."""
     cov, mean, weight = state
-    p = cov.shape[-1] // 2 + a1
-    var_q = cov[..., data, data]
-    gain = cov[..., p, data] / var_q
-    var_p = cov[..., p, p] - gain * cov[..., data, p]
-    dq = raw[0] - mean[..., data, 0]
-    dp = raw[1] - mean[..., p, 0] - gain * dq
-    for delta, variance in ((dq, var_q), (dp, var_p)):
-        weight = weight * torch.exp(-0.5 * (delta.square() / variance + variance.log()))
-        total = weight.sum()
-        tol = _weight_roundoff(weight)
-        if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
-            raise ValueError('Invalid or unresolved conditional Bell density. Reduce amp_cutoff or increase precision')
-        weight = weight / total
+    variance = cov[..., axis, axis]
+    delta = sample - mean[..., axis, 0]
+    weight = weight * torch.exp(-0.5 * (delta.square() / variance + variance.log()))
+    total = weight.sum()
+    tol = _weight_roundoff(weight)
+    if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
+        raise ValueError('Invalid or unresolved conditional Bell density. Reduce amp_cutoff or increase precision')
 
 
 def _condition_bell(
@@ -93,19 +87,18 @@ def _condition_bell(
     cir.bs([data, a1], inputs=cov.new_tensor([math.pi / 4, 0.0]))
     if samples is not None and (samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all()):
         raise ValueError('Expected two finite real Bell samples')
-    state = conditioned = cir(state=joint)
+    cir(state=joint)
+    # Only the measured marginal needs one covariance per component for sampling.
+    cir.state[1] = cir.state[1].expand(-1, joint[2].shape[1], -1, -1)
     readings = []
     for i, (wire, angle) in enumerate(((data, 0.0), (a1, math.pi / 2))):
+        sample = cir.measure_homodyne(shots=1, wires=wire, phi=angle) if samples is None else samples[i]
         homodyne = Homodyne(cov.new_tensor(angle), nmode=n, wires=wire)
-        sample = None if samples is None else samples[i]
-        conditioned = homodyne(align_shape(*conditioned), samples=sample)
-        if cov.shape[1] == 1 and conditioned[0].shape[1] > 1:
-            # Conditioning preserves a shared covariance. Release the expanded storage.
-            conditioned[0] = conditioned[0][:, :1].clone()
+        conditioned = homodyne(cir.state, samples=sample)
+        _check_bell_density(cir.state, wire + i * n, homodyne.samples)
+        cir.state = conditioned
         readings.append(homodyne.samples)
-    raw = torch.cat(readings, dim=-1)[0]
-    _check_bell_density(state, data, a1, raw)
-    return raw, conditioned
+    return torch.cat(readings, dim=-1)[0], cir.state
 
 
 def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -256,6 +249,13 @@ class KnillGKP(nn.Module):
         if samples is None and nterms > 2**24:
             raise ValueError(f'Knill sampling received {nterms} terms, exceeding the native limit of {2**24}')
         _check_size(n, nterms, dtype, self.max_bytes, stage='measurement')
+        # Fixed zero-weight padding cannot affect a reading. Trainable weights can cross zero.
+        if state.mean.shape[1] > 1 and not state.weight.requires_grad and (inactive := state.weight == 0).any():
+            mean = state.mean.clone()
+            for wire in (data, a1):
+                coords = mean[..., wire::n, 0]
+                coords.masked_fill_(inactive[..., None] & torch.isfinite(coords), 0)
+            state = BosonicState([state.cov, mean, state.weight], cutoff=state.cutoff)
         # Bound both sums and differences before the beam splitter can lose low bits.
         mean = state.mean.detach().real[..., 0].unflatten(-1, (2, n))
         scale = 2 * torch.maximum(mean[..., data].abs().amax(), mean[..., a1].abs().amax()).item()
@@ -283,8 +283,12 @@ class KnillGKP(nn.Module):
         cov, mean, weight = conditioned
         cov, mean = gaussian_marginal([cov, mean], keep)
         out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-        variances = state.cov.detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n))
-        input_scales = variances.amax((0, 1, 2)).tolist()
+        variances = joint[0].detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n)).amax(2)
+        if variances.shape[1] > 1:
+            # Scale the symmetry check by the components that survive conditioning.
+            mass = weight.detach().abs()
+            variances *= (mass / mass.sum())[..., None]
+        input_scales = variances.sum((0, 1)).tolist()
         for wire, original in enumerate(keep):
             _check_moments(out, wire, source_dtypes[original], input_scales[original])
         new_wire = keep.index(a2)

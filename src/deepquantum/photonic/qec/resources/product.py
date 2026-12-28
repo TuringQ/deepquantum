@@ -56,6 +56,10 @@ def _state_dtype(state: BosonicState) -> torch.dtype:
     return torch.promote_types(dtype, torch.complex64)
 
 
+def _weight_eps(weight: torch.Tensor) -> float:
+    return torch.finfo(torch.promote_types(weight.dtype, torch.float32)).eps
+
+
 def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> list[torch.Tensor]:
     mean = state.mean.to(dtype)
     cov = state.cov.to(mean.real.dtype)
@@ -63,16 +67,14 @@ def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> list[torch.Tensor
     if not all(torch.isfinite(x).all() for x in (cov, mean, weight)):
         raise ValueError('Bosonic inputs must be finite')
     total = weight.detach().sum()
-    tol = 64 * torch.finfo(state.weight.dtype).eps * total.real
+    tol = 64 * _weight_eps(state.weight) * total.real
     if not torch.isfinite(total) or total.real <= 0 or total.imag.abs() > tol:
         raise ValueError('Expected finite positive real total Bosonic weight')
     return [cov, mean, weight]
 
 
 def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
-    return getattr(state, '_normalized_source', False) and bool(
-        (total - 1).abs() <= 16 * torch.finfo(state.weight.dtype).eps
-    )
+    return getattr(state, '_normalized_source', False) and bool((total - 1).abs() <= 16 * _weight_eps(state.weight))
 
 
 def _covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...] | None = None) -> tuple[torch.dtype, ...]:

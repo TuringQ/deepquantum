@@ -348,6 +348,18 @@ def test_join_input_validation_and_independence():
         join_modes(huge, huge)
 
 
+def test_product_weight_scale_preserves_normalized_photon_moments():
+    resource = prepare_gkp('qunaught', epsilon=0.32, amp_cutoff=0.1)
+    vacuum = dqp.BosonicState('vac')
+    vacuum.weight = torch.tensor([[1.1]], dtype=torch.bfloat16)
+    product = join_modes(vacuum, resource)
+    reference = dqp.QumodeCircuit(1, resource)
+    circuit = dqp.QumodeCircuit(2, product)
+    reference()
+    circuit()
+    torch.testing.assert_close(circuit.photon_number_moments(wires=1), reference.photon_number_moments())
+
+
 def test_qec_memory_limits():
     one, three = dqp.BosonicState('vac', nmode=1), dqp.BosonicState('vac', nmode=3)
     assert join_modes(one, one, max_bytes=208).nmode == 2

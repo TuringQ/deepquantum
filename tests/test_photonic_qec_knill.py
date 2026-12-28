@@ -240,8 +240,10 @@ def test_zero_weight_outlier_preserves_conditional_state():
     for shift in (0, -1):
         padded = dqp.BosonicState([state.cov, mean.roll(shift, 1), weight.roll(shift, 1)])
         joint = join_modes(dqp.BosonicState('vac', nmode=2), padded)
+        joint.mean[0, shift, 0, 0] = 1e20
         out, _ = qec.KnillGKP(0, 1, 2, recovery='active')._run(joint, samples=torch.ones(2))
         _check_state(out, (padded.cov, padded.mean + SPACING, padded.weight), torch.float32)
+        assert joint.mean[0, shift, 0, 0].real == 1e20
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -481,6 +483,14 @@ def test_knill_output_uncertainty():
     invalid.cov[..., 5, 2] = 1.0
     with pytest.raises(ValueError, match='covariance'):
         ec._run(invalid, samples=torch.zeros(2))
+
+    # A component excluded by the Bell reading cannot relax the symmetry bound.
+    cov = torch.eye(6).repeat(2, 1, 1) / 2
+    cov[0, 2, 5], cov[1, 2, 2] = 1e-10, 1e8
+    mean = torch.zeros(2, 6)
+    mean[1, 0] = 100.0
+    with pytest.raises(ValueError, match='symmetric'):
+        ec._run([cov, mean, torch.tensor([0.999, 0.001])], samples=torch.zeros(2))
 
 
 @pytest.mark.parametrize(
