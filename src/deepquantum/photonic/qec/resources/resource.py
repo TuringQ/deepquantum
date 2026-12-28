@@ -40,6 +40,15 @@ def _check_grid_normalization(state: BosonicState, epsilon: torch.Tensor, thresh
         raise ValueError('Unresolved GKP grid normalization. Reduce amp_cutoff')
 
 
+def _centered_covariance(weights: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    # Weight first so a distant zero-weight component cannot overflow on squaring.
+    weighted = weights[:, None] * delta
+    qq = (weighted[:, 0] * delta[:, 0]).sum()
+    pp = (weighted[:, 1] * delta[:, 1]).sum()
+    qp = (weighted[:, 0] * delta[:, 1]).sum()
+    return torch.stack([qq, qp, qp, pp]).reshape(2, 2)
+
+
 @torch.no_grad()
 def _check_moments(
     state: BosonicState, wire: int, source_dtype: torch.dtype | None = None, input_scale: float = 0.0
@@ -51,21 +60,35 @@ def _check_moments(
     # Center near a dominant component so a distant zero-weight term cannot set the scale.
     reference = 0 if len(mean) == 1 else magnitudes.argmax()
     origin = mean[reference, :, 0].real
-    mean = mean[..., 0] - origin
-    center = (weights[:, None] * mean).sum(0)
-    delta = mean - center
+    mean = mean[..., 0]
+    delta = mean - origin
+    center = (weights[:, None] * delta).sum(0)
+    delta -= center
     # Keep a shared covariance out of the cancelling signed sum.
     base = cov[0] if len(cov) == 1 else (weights[:, None, None] * cov).sum(0)
-    # Weight first so a distant zero-weight component cannot overflow on squaring.
-    weighted = weights[:, None] * delta
-    # Use the same reduction order for strongly correlated axes. Preserve any skew in base.
-    qq = (weighted[:, 0] * delta[:, 0]).sum()
-    pp = (weighted[:, 1] * delta[:, 1]).sum()
-    qp = (weighted[:, 0] * delta[:, 1]).sum()
     # Retain the small component covariance when adding a large classical variance.
     if base.device.type != 'mps':
         base = base.to(torch.cdouble)
-    moment = base + torch.stack([qq, qp, qp, pp]).reshape(2, 2)
+    moment = base + _centered_covariance(weights, delta)
+    (qq, qp), (pq, pp) = moment.real.tolist()
+    # Near-collinear means can lose the determinant in float32. Promote before
+    # centering and multiplying, in blocks to bound temporary storage.
+    if (
+        len(mean) > 1
+        and delta.dtype == torch.cfloat
+        and base.device.type != 'mps'
+        and math.isclose(qq * pp, qp * pq, rel_tol=64 * torch.finfo(delta.dtype).eps)
+    ):
+        block_size = 65_536
+        blocks = [slice(i, i + block_size) for i in range(0, len(mean), block_size)]
+        w = state.weight[0]
+        total = sum(w[b].sum(dtype=torch.cdouble) for b in blocks)
+        center = sum((w[b, None] * (mean[b].cdouble() - origin)).sum(0) for b in blocks) / total
+        spread = sum(_centered_covariance(w[b], mean[b].cdouble() - origin - center) for b in blocks)
+        if len(cov) > 1:
+            base = sum((w[b, None, None].cdouble() * cov[b]).sum(0) for b in blocks) / total
+        moment = base + spread / total
+        (qq, qp), (pq, pp) = moment.real.tolist()
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
@@ -74,7 +97,6 @@ def _check_moments(
     real_cov = moment.imag.abs().amax() <= roundoff * vacuum
     if not (real_mean & real_cov):
         raise ValueError('Expected real single-mode moments')
-    (qq, qp), (pq, pp) = moment.real.tolist()
     # Conditional updates can cancel large off-diagonal terms.
     cross_scale = max(vacuum, math.sqrt(abs(qq)) * math.sqrt(abs(pp)))
     symmetry_tol = min(math.sqrt(eps) * cross_scale, 64 * eps * max(input_scale, cross_scale))
@@ -120,7 +142,8 @@ def prepare_gkp(
     can disrupt cancellation between signed Wigner terms and produce negative
     quadrature probabilities, which conditioning can amplify. Logical grids
     are rejected if either estimated truncation or roundoff after normalization
-    exceeds the square root of the maximum cutoff.
+    exceeds the square root of the maximum cutoff. The truncation estimate
+    conservatively bounds omitted weights using the requested cutoff.
 
     Args:
         label: ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'``, ``'-i'``, ``'qunaught'`` or

@@ -99,7 +99,7 @@ def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tens
 
 def _index_centers(mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Group identical centers without sorting a whole repeated product grid on CPU."""
-    if mean.device.type == 'cpu' and len(mean) > _BLOCK_SIZE:
+    if mean.device.type == 'cpu':
         centers = torch.unique(mean[:_BLOCK_SIZE])
         index = torch.searchsorted(centers, mean.contiguous()).clamp_max_(len(centers) - 1)
         if torch.equal(centers[index], mean):
@@ -107,13 +107,25 @@ def _index_centers(mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.unique(mean, return_inverse=True)
 
 
+def _merge_grid(q: torch.Tensor, p: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Sum repeated (q, p) pairs once for all projections of a shared covariance."""
+    x, i = _index_centers(q)
+    y, j = _index_centers(p)
+    size = len(x) * len(y)
+    if size > min(len(weight), 2**20):
+        return q, p, weight
+    grid = weight.new_zeros(size).scatter_add_(0, i.mul_(len(y)).add_(j), weight)
+    grid = grid.view(len(x), len(y))
+    rows, cols = grid.nonzero(as_tuple=True)
+    return x[rows], y[cols], grid[rows, cols]
+
+
 def _check_marginal(mean: torch.Tensor, variance: torch.Tensor, weight: torch.Tensor, center: torch.Tensor) -> None:
     """Integrate signed Gaussian bins where negative components have appreciable support."""
-    dtype = torch.float64 if mean.device.type != 'mps' else mean.dtype
+    dtype = weight.dtype
     if len(variance) == 1:
-        # Product grids repeat exactly the same one-dimensional Gaussian many times.
-        mean, index = _index_centers(mean)
-        weight = mean.new_zeros(mean.shape, dtype=dtype).scatter_add_(0, index, weight.to(dtype))
+        mean, index = torch.unique(mean, return_inverse=True)
+        weight = weight.new_zeros(mean.shape).scatter_add_(0, index, weight)
         del index
     # Negligible outliers must not set the range. All terms still enter the integral.
     negative = weight < -_MAX_AMP_CUTOFF / len(weight)
@@ -125,13 +137,14 @@ def _check_marginal(mean: torch.Tensor, variance: torch.Tensor, weight: torch.Te
     widths = sigma if len(sigma) == 1 else sigma[negative]
     # Each one-sided Gaussian tail beyond eight standard deviations is below 1e-15.
     lo, hi = (centers - 8 * widths).amin(), (centers + 8 * widths).amax()
+    # Include midpoints to resolve narrow negative lobes near bin boundaries.
     quarter = math.sqrt(dqp.hbar / (4 * dqp.kappa**2)) / 4
     step = (widths.amin() / 2).clamp_max(quarter)
-    bins = int(((hi - lo) / step).ceil().clamp(2, 256))
+    bins = 2 * int(((hi - lo) / step).ceil().clamp(2, 256))
     edges = torch.linspace(0, 1, bins + 1, dtype=dtype, device=mean.device) * (hi - lo) + lo
-    if bins == 256:
+    if bins == 512:
         # Keep central resolution even for widely separated peaks.
-        inner = torch.arange(-20, 21, device=mean.device, dtype=dtype) * quarter
+        inner = torch.arange(-40, 41, device=mean.device, dtype=dtype) * (quarter / 2)
         edges = torch.cat([edges, inner]).sort().values
     mass = edges.new_zeros(len(edges) - 1)
     scale = torch.zeros_like(mass)
@@ -145,10 +158,10 @@ def _check_marginal(mean: torch.Tensor, variance: torch.Tensor, weight: torch.Te
         terms = torch.special.ndtr(z).diff(dim=0) * weight[block]
         mass += terms.sum(1)
         scale += terms.abs().sum(1)
-    if not (mass >= -_MAX_AMP_CUTOFF).all():
-        raise ValueError('Negative conditional quadrature probability. Reduce amp_cutoff or increase precision')
-    if not (mass + _MAX_AMP_CUTOFF >= _weight_roundoff(scale)).all():
-        raise ValueError('Unresolved conditional quadrature probability. Increase precision')
+    # A negative interval can straddle bin boundaries. Check all contiguous runs in linear time.
+    cdf = nn.functional.pad((mass - _weight_roundoff(scale)).cumsum(0), (1, 0))
+    if not (cdf.cummax(0).values - cdf).amax() <= _MAX_AMP_CUTOFF:
+        raise ValueError('Negative or unresolved quadrature probability. Reduce amp_cutoff or increase precision')
 
 
 @torch.no_grad()
@@ -183,8 +196,23 @@ def _check_logical_output(state: BosonicState, wire: int, spacing: float, center
         raise ValueError('Unphysical logical characteristic function. Reduce amp_cutoff')
     # Real Gaussian CDFs apply only when all contributing centers are real.
     if center is not None and (weight.real < 0).any() and not ((weight != 0) & mean.imag.any(-1)).any():
-        for axis in (0, 1):
-            _check_marginal(mean[:, axis].real, cov[:, axis, axis], weight.real, center[axis])
+        dtype = torch.float64 if mean.device.type != 'mps' else cov.dtype
+        q, p = mean.real.unbind(-1)
+        w = weight.real.to(dtype)
+        if len(cov) > 1 and torch.equal(cov, cov[:1].expand_as(cov)):
+            cov = cov[:1]
+        if len(cov) == 1 and len(w) > _BLOCK_SIZE:
+            q, p, w = _merge_grid(q, p, w)
+        _check_marginal(q, cov[:, 0, 0], w, center[0])
+        _check_marginal(p, cov[:, 1, 1], w, center[1])
+        cov, center = cov.to(dtype), center.to(dtype)
+        trace = cov[:, 0, 0] + cov[:, 1, 1]
+        cross = cov[:, 0, 1] + cov[:, 1, 0]
+        q = q.to(dtype)
+        for sign in (-1, 1):
+            mu = torch.add(q, p, alpha=sign) / math.sqrt(2)
+            offset = (center[0] + sign * center[1]) / math.sqrt(2)
+            _check_marginal(mu, (trace + sign * cross) / 2, w, offset)
 
 
 def _condition_bell(
@@ -241,7 +269,9 @@ class KnillGKP(nn.Module):
     and either diagonal must sum to at most one. Other spacings use individual
     bounds only. When cancellation or low likelihood can amplify truncation,
     signed grids with real centers are also checked for negative probabilities
-    in q and p bins covering the negative components' Gaussian tails.
+    along q, p and both 45-degree diagonals. The check integrates adjacent
+    bins over the negative components' Gaussian tails and tests for decreases
+    in the cumulative probability across any number of bins.
     These checks cannot certify positivity.
     Discarding failures and resampling biases the distribution of outcomes.
 

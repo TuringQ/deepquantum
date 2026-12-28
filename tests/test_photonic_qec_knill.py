@@ -457,8 +457,10 @@ def test_knill_pickle():
 
 
 def _bin_mass(state, axis, edges):
-    mu = state.mean[0, :, axis, 0].real.double()
-    std = state.cov[0, :, axis, axis].double().sqrt()
+    direction = torch.tensor(axis, dtype=torch.double)
+    direction /= direction.norm()
+    mu = state.mean[0, :, :, 0].real.double() @ direction
+    std = (direction @ state.cov[0].double() @ direction).sqrt()
     cdf = torch.special.ndtr((torch.as_tensor(edges, dtype=torch.double)[:, None] - mu) / std)
     return cdf.diff(dim=0) @ state.weight[0].real.double()
 
@@ -470,33 +472,60 @@ def test_knill_marginal_probabilities():
     out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([1.0, 3.0]))
     # Integrate each Gaussian over adjacent half-unit bins, including [-1.5, -1].
     edges = torch.arange(-4.0, 5.0, 0.5)
-    for axis in (0, 1):
+    for axis in [(1, 0), (0, 1)]:
         assert (_bin_mass(out, axis, edges) >= -1e-12).all()
     # Strong cancellation in a resolved grid must not produce spurious covariance skew.
     state = prepare_gkp((3 * math.pi / 4, math.pi), epsilon=3.3, amp_cutoff=1e-12)
-    assert _bin_mass(state, 0, [0.7, 1.2]).item() == pytest.approx(0.005446, abs=1e-7)
+    assert _bin_mass(state, (1, 0), [0.7, 1.2]).item() == pytest.approx(0.005446, abs=1e-7)
     joint = join_modes(state, gkp_bell(epsilon=0.32))
     out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([4.1, 0.2]))
-    assert _bin_mass(out, 0, [0, 0.5]).item() == pytest.approx(0.00678616, abs=1e-7)
+    assert _bin_mass(out, (1, 0), [0, 0.5]).item() == pytest.approx(0.00678616, abs=1e-7)
 
 
 def test_knill_rare_reading_under_truncation(bell_dtype):
     dqp.set_hbar(2.0)
     ec = qec.KnillGKP(0, 1, 2)
     joint = _input('0', 'qunaught_bs')
-    opts = dict(epsilon=0.5, amp_cutoff=1e-7)
-    fine = join_modes(prepare_gkp('0', **opts), gkp_bell(**opts))
-    for readings, axis, edges in [
-        ([3.4, 5.0], 0, [0, 0.5]),
-        ([-1.58, -5.96], 1, [4, 4.5]),
-        ([3.1, 4.0], 1, [0.5, 0.75]),
+    for readings, axis, edges, cutoff in [
+        ([3.4, 5.0], (1, 0), [0, 0.5], 1e-8),
+        ([-1.58, -5.96], (0, 1), [4, 4.5], 1e-7),
+        ([3.1, 4.0], (0, 1), [0.5, 0.75], 1e-7),
     ]:
         raw = torch.tensor(readings)
         with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
             ec._run(joint, samples=raw)
         torch.testing.assert_close(exc.value.raw_samples, raw)
+        opts = dict(epsilon=0.5, amp_cutoff=cutoff)
+        fine = join_modes(prepare_gkp('0', **opts), gkp_bell(**opts))
         out, _ = ec._run(fine, samples=raw)
         assert _bin_mass(out, axis, edges).item() > 0
+
+
+@pytest.mark.parametrize(
+    'method,data_eps,bell_eps,cutoff,readings,axis,edges',
+    [
+        ('qunaught_bs', 0.5, 0.5, 1e-7, [3.4, 5.0], (1, 0), [5.06, 6.16]),  # Spans several bins.
+        ('qunaught_bs', 0.8, 0.8, 1e-5, [3.85, 3.55], (0, 1), [1.44, 1.63]),
+        ('controlled', 0.5, 0.5, 1e-5, [2.1, 3.3], (1, 1), [0.75, 1.0]),
+        ('controlled', 0.5, 0.8, 1e-5, [4.125, 5.25], (1, -1), [-1.0, -0.5]),
+    ],
+)
+def test_knill_negative_intervals(method, data_eps, bell_eps, cutoff, readings, axis, edges):
+    dqp.set_hbar(2.0)
+    state = join_modes(
+        prepare_gkp('0', epsilon=data_eps, amp_cutoff=cutoff),
+        gkp_bell(method=method, epsilon=bell_eps, amp_cutoff=cutoff),
+    )
+    raw = torch.tensor(readings)
+    expected, _ = _conditional_reference(state, 0, 1, [2], raw)
+    assert _bin_mass(dqp.BosonicState(list(expected)), axis, edges).item() < -1e-5
+    ec = qec.KnillGKP(0, 1, 2)
+    with pytest.raises(qec.KnillMeasurementError, match='probability'):
+        ec._run(state, samples=raw)
+    if axis == (0, 1):  # Expanding a shared covariance must not change the verdict.
+        cov = state.cov.expand(1, state.weight.numel(), 6, 6).clone()
+        with pytest.raises(qec.KnillMeasurementError, match='probability'):
+            ec._run([cov, state.mean, state.weight], samples=raw)
 
 
 def test_knill_negative_tail_and_cancellation():
@@ -512,17 +541,22 @@ def test_knill_negative_tail_and_cancellation():
         ec._run(joint, samples=raw)
     fine = join_modes(prepare_gkp('1', epsilon=1.4, amp_cutoff=1e-9), gkp_bell(epsilon=0.8, amp_cutoff=1e-9))
     out, _ = ec._run(fine, samples=raw)
-    assert _bin_mass(out, 0, [-1.0, -0.5]).item() == pytest.approx(0.01152, abs=1e-4)
+    assert _bin_mass(out, (1, 0), [-1.0, -0.5]).item() == pytest.approx(0.01152, abs=1e-4)
 
 
 def test_knill_correlated_spectator():
     dqp.set_hbar(2.0)
     cov = torch.eye(8, dtype=torch.float32)
     mean, weight = cov.new_zeros(20, 8), cov.new_full((20,), 0.05)
-    for amplitude in (4400, 8800):
-        mean[:, 3] = mean[:, 7] = torch.linspace(-amplitude, amplitude, 20, dtype=cov.dtype)
+    for amplitude, slope in [(4400, 1), (8800, 1), (5500, 1.5)]:
+        mean[:, 3] = torch.linspace(-amplitude, amplitude, 20, dtype=cov.dtype)
+        mean[:, 7] = slope * mean[:, 3]
         out, _ = qec.KnillGKP(0, 1, 2)._run([cov, mean, weight], samples=cov.new_zeros(2))
-        torch.testing.assert_close(out.mean[0, :, 1, 0].real, mean[:, 3])
+        torch.testing.assert_close(out.mean[0, :, 1::2, 0].real, mean[:, 3::4])
+    # The same displacements cannot make a singular covariance physical.
+    cov[3::4, 3::4] = cov.new_tensor([[1.0, 1.5], [1.5, 2.25]])
+    with pytest.raises(qec.KnillMeasurementError, match='covariance'):
+        qec.KnillGKP(0, 1, 2)._run([cov, mean, weight], samples=cov.new_zeros(2))
 
 
 def test_knill_coarse_grid_at_10db():
