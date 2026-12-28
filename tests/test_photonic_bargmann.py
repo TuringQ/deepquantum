@@ -676,7 +676,6 @@ def test_batched_encoding_matches_single_samples():
 @pytest.mark.parametrize(
     'method,args',
     [
-        ('get_prob', ([1],)),
         ('get_amplitude', ([1],)),
         ('measure_homodyne', ()),
     ],

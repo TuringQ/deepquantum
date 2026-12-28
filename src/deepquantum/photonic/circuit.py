@@ -1958,25 +1958,29 @@ class QumodeCircuit(Operation):
             final_state: The final Fock basis state with shape ``(nmode,)``. For Gaussian backend,
                 multiple final states with shape ``(npattern, nmode)`` are also supported and returned in
                 the supplied order, including patterns with different total photon counts.
-                With Bargmann orthogonal basis modes, give one spatial PNR or threshold pattern.
+                For Bargmann, give one spatial PNR or threshold pattern after forward.
+                Counts sum over each port's basis modes and are independent of the Fock cutoff.
                 Threshold patterns contain 0 or 1 per mode.
             refer_state: The initial Fock basis state or the final Gaussian state. Default: ``None``
             unitary: The unitary matrix. Default: ``None`` (the ideal circuit unitary)
         """
         detector = self._readout_detector()
+        if self.backend == 'bargmann':
+            from .submode import _spatial_counts
+
+            if refer_state is not None or unitary is not None:
+                raise ValueError('Bargmann probabilities use the most recent forward state.')
+            counts = tuple(_spatial_counts(final_state, self.nmode))
+            ports = self._bargmann_ports(detector)
+            wires = tuple(self._unroll_dict[w][-1] for w in self.wires) if self._with_delay else tuple(self.wires)
+            _, weight = ports._condition_bargmann_on_counts(wires, counts, detector)
+            return self._event_weight(weight)
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             if refer_state is not None or unitary is not None:
                 raise ValueError('Submode probabilities use the most recent forward state.')
-            if self.backend == 'bargmann':
-                from .submode import _spatial_counts
-
-                counts = tuple(_spatial_counts(final_state, self.nmode))
-                _, weight = submode_circuit.result()._condition_bargmann_on_counts(tuple(self.wires), counts, detector)
-                return self._event_weight(weight)
             if detector != 'pnrd':
                 raise NotImplementedError('Spatial submode probabilities support only PNR detection.')
             return submode_circuit.get_spatial_prob(final_state)
-        self._reject_unsupported_bargmann_readout('get_prob()')
         if self.backend == 'fock' and detector != 'pnrd':
             raise NotImplementedError('Fock probabilities support only PNR detection.')
         threshold = self.backend == 'gaussian' and detector == 'threshold'
@@ -3515,9 +3519,8 @@ class QumodeCircuit(Operation):
             photons: The selected photon numbers, one nonnegative integer per measured spatial mode.
                 With submodes, each number sums over all orthogonal basis modes.
                 With ``detector='threshold'``, use 0 for vacuum and 1 for one or more photons.
-            keep: Unmeasured spatial modes to retain, in output order, on Fock circuits or circuits
-                with orthogonal basis modes. On a delay circuit with submodes, these indices refer
-                to the concurrent wires of the one-step joint state.
+            keep: Unmeasured spatial modes to retain, in output order. On a delay circuit,
+                these indices refer to the concurrent wires of the one-step joint state.
                 Other unmeasured modes are traced out. Default: ``None`` (all unmeasured modes)
             detector: Use ``'pnrd'`` for the photon-number-resolving detector or
                 ``'threshold'`` for the threshold detector. An explicit value applies only to this readout.
@@ -3556,28 +3559,16 @@ class QumodeCircuit(Operation):
         detector = self._readout_detector(detector)
         if self.backend == 'fock' and self.basis:
             raise NotImplementedError('Fock post_select requires basis=False')
-        if (
-            self.backend != 'fock'
-            and self._submode_circuit is None
-            and (keep is not None or submode is not None or lo is not None)
-        ):
-            raise NotImplementedError('keep, submode and lo require the Fock backend or orthogonal basis modes')
+        if self.backend != 'fock' and self._submode_circuit is None and (submode is not None or lo is not None):
+            raise NotImplementedError('submode and lo require the Fock backend or orthogonal basis modes')
         wires, photons, cutoff = self._prepare_post_select(wires, photons, detector, cutoff)
         if self._with_delay:
             wires = tuple(self._unroll_dict[w][-1] for w in wires)
-        nmode = self._nmode_tdm if self._with_delay else self.nmode
-        remaining = tuple(w for w in range(nmode) if w not in wires)
         if self.backend == 'fock' and cutoff > self.cutoff:
             raise ValueError('Output cutoff must lie within the simulated Fock space')
-        if self.backend == 'fock' or self._submode_circuit is not None:
-            state, probability, remaining = self._post_select_spatial(
-                wires, photons, keep, detector, submode=submode, lo=lo
-            )
-        else:
-            state = self._state_for_photon_counting(detector)._condition_on_counts(
-                [[w] for w in wires], photons, detector
-            )
-            probability = state.norm()
+        state, probability, remaining = self._post_select_spatial(
+            wires, photons, keep, detector, submode=submode, lo=lo
+        )
         if isinstance(state, BargmannState):
             state.cutoff = cutoff
         else:
@@ -3600,6 +3591,13 @@ class QumodeCircuit(Operation):
         if submodes:
             return replace(source, data=state, backend='bargmann', den_mat=state.den_mat, factorized=False, blocks=())
         return state
+
+    def _bargmann_ports(self, detector: str) -> 'dqp.SubmodeResult':
+        """Give ordinary and multimode ports the same grouping and retained-wire semantics."""
+        source = self._state_for_photon_counting(detector)
+        if isinstance(source, BargmannState):
+            return dqp.SubmodeResult(source, source.nmode, 1, 'bargmann', source.den_mat, False)
+        return source
 
     def _known_pure_gaussian_output(self) -> bool:
         """Check the saved preparation once when Gaussian unitaries preserve its purity."""
@@ -3754,11 +3752,8 @@ class QumodeCircuit(Operation):
 
         wires, photons = list(wires), list(photons)
         nmode = self._nmode_tdm if self._with_delay else self.nmode
-        if keep is None:
-            keep = [w for w in range(nmode) if w not in wires]
-        else:
-            keep = moment_wires(keep, nmode) if self._with_delay else self._convert_indices(keep)
-        if not keep or len(set(keep)) != len(keep) or set(keep) & set(wires):
+        keep = [w for w in range(nmode) if w not in wires] if keep is None else moment_wires(keep, nmode)
+        if not keep or set(keep) & set(wires):
             raise ValueError('Retain at least one unmeasured spatial wire.')
         submode_circuit = self._submode_circuit
         d = 1 if submode_circuit is None else submode_circuit.nsubmode
@@ -3769,7 +3764,7 @@ class QumodeCircuit(Operation):
         if submode is not None and (type(submode) is not int or not 0 <= submode < d):
             raise ValueError('submode must index the common submode basis.')
         if self.backend != 'fock':
-            state, probability = self._state_for_photon_counting(detector)._condition_bargmann_on_counts(
+            state, probability = self._bargmann_ports(detector)._condition_bargmann_on_counts(
                 tuple(wires), tuple(photons), detector, keep=keep, submode=submode, lo=lo
             )
             return state, probability, tuple(keep)

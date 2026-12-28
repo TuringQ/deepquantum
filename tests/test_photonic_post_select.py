@@ -790,3 +790,64 @@ def test_mixed_loss_against_gaussian_and_no_fock_expansion(monkeypatch):
         results.append((state.to_fock(5), p))
     torch.testing.assert_close(results[0][0], results[1][0])
     torch.testing.assert_close(results[0][1], results[1][1])
+
+
+@pytest.mark.parametrize('detector', ['pnrd', 'threshold'])
+@pytest.mark.parametrize('backend,submodes', [('gaussian', False), ('bargmann', False), ('bargmann', True)])
+def test_ordered_retained_ports_and_single_event(detector, backend, submodes):
+    data = torch.tensor([[0.31, 0.51, 0.82], [0.43, 0.24, 0.62]], dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(3, 'vac', backend=backend, cutoff=2)
+    for port in range(3):
+        cir.d(port, encode=True)
+    if submodes:
+        cir.set_hardware_model(dqp.HardwareModel().d().submodes([1.0, 0.0]))
+    saved = cir.double()(torch.stack([data, data * 0], -1).flatten(1), detector=detector)
+    original = cir.quadrature_mean(phi=0, **({'lo': [1, 0]} if submodes else {})).clone()
+    vacuum = (-data.square()).exp()
+    n = 2 if detector == 'pnrd' else 1
+    weights = vacuum * data**4 / 2 if detector == 'pnrd' else 1 - vacuum
+    if backend == 'bargmann':
+        prob = cir.get_prob([n, 0, n])
+        expected = weights[:, 0] * vacuum[:, 1] * weights[:, 2]
+        torch.testing.assert_close(prob, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(prob.sum(), data, retain_graph=True),
+            torch.autograd.grad(expected.sum(), data, retain_graph=True),
+        )
+    for keep in ([2, 1], [2]):
+        state, probability, info = cir.post_select(
+            0, n, keep=keep, return_info=True, **({'submode': 0} if submodes else {})
+        )
+        assert info['remaining_wires'] == tuple(keep)
+        assert state.den_mat == (detector == 'threshold' or len(keep) == 1 or submodes)
+        torch.testing.assert_close(state.norm(), torch.ones_like(probability))
+        mean = state.quadrature_mean(phi=0).squeeze(-1)
+        torch.testing.assert_close(mean, 2 * data[:, keep])
+        torch.testing.assert_close(probability, weights[:, 0])
+        loss = (mean[:, 0] * probability).sum()
+        torch.testing.assert_close(
+            torch.autograd.grad(loss, data, retain_graph=True),
+            torch.autograd.grad((2 * data[:, 2] * weights[:, 0]).sum(), data, retain_graph=True),
+        )
+    assert saved is cir.state
+    torch.testing.assert_close(cir.quadrature_mean(phi=0, **({'lo': [1, 0]} if submodes else {})), original)
+
+
+def test_bargmann_event_validation_and_loop_marginal():
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.s(0, 0.37, 0.2)
+    cir.delay(0, ntau=2, inputs=[0.51, 0.17])
+    with pytest.raises(RuntimeError, match='forward'):
+        cir.get_prob([0])
+    cir.double()(detector='threshold')
+    torch.testing.assert_close(cir.get_prob([1]), cir.post_select(0, 1)[1])
+    with pytest.raises(ValueError, match='Threshold'):
+        cir.get_prob([2])
+    with pytest.raises(ValueError, match='forward'):
+        cir.get_prob([0], refer_state=cir.state)
+    for pattern in ([-1], [0.5], [[1]], [0, 1]):
+        with pytest.raises(ValueError, match='integer count'):
+            cir.get_prob(pattern)
+    for keep in ([], [0, 0], [-1], [3], [True], [cir._unroll_dict[0][-1]]):
+        with pytest.raises(ValueError):
+            cir.post_select(0, 0, keep=keep)
