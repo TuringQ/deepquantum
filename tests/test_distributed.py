@@ -166,7 +166,7 @@ def _check_photonic_swaps():
     photonic_swap(state, 0, 3)
     _assert_state_matches(state, expected.transpose(0, 3))
 
-    # Measurement also uses this helper directly, including swaps between two rank digits.
+    # Exercise exchanges between two rank digits as well as local/global swaps.
     generator = torch.Generator().manual_seed(917)
     expected = torch.randn([2] * 4, dtype=torch.cdouble, generator=generator)
     expected /= expected.norm()
@@ -176,6 +176,12 @@ def _check_photonic_swaps():
         photonic_swap(state, target1, target2)
         expected = expected.transpose(3 - target1, 3 - target2).contiguous()
         _assert_state_matches(state, expected)
+
+    if state.nmode_global == 2:
+        # With no local modes, the exchange must preserve a scalar shard.
+        scalar = dq.DistributedFockState([1, 0], cutoff=2)
+        photonic_swap(scalar, 0, 1)
+        assert scalar.amps.ndim == 0 and scalar.amps.item() == int(scalar.rank == 1)
 
 
 def _check_measurements():
@@ -204,16 +210,27 @@ def _check_measurements():
 
     nglobal = photonic.init_state.nmode_global
     if nglobal > 1:
-        # No local modes. Measuring only the last wire swaps two rank digits on scalar shards.
-        scalar = dq.DistributedQumodeCircuit(nglobal, [0] * (nglobal - 1) + [1], cutoff=2)
-        scalar()
-        assert scalar.measure(shots=8, wires=nglobal - 1) == ({dq.FockState([1]): 8} if dist.get_rank() == 0 else {})
-    _check_photonic_sampling_grad(nglobal + 2)
+        # Omit the first rank digit. Even with one shot both shards contribute
+        # to the same outcome, for scalar shards and for a mixed rank/local readout.
+        for nlocal in (0, 1):
+            nmode = nglobal + nlocal
+            record = [1] + [0] * (nmode - 2)
+            terms = [(0.6, [0, *record]), (0.8, [1, *record])]
+            pair = dq.DistributedQumodeCircuit(nmode, terms, cutoff=2)
+            pair()
+            result = pair.measure(shots=1, wires=list(range(1, nmode)), with_prob=True)
+            if dist.get_rank() == 0:
+                count, prob = result[dq.FockState(record)]
+                assert count == 1 and prob.item() == pytest.approx(1.0)
+            else:
+                assert result == {}
+    # Span multiple probability blocks when tracing out the local modes.
+    _check_photonic_sampling_grad(nglobal + 9)
 
 
 def _check_photonic_sampling_grad(nmode):
-    # With four or more ranks, omitting wire 0 swaps two rank digits before a local exchange.
-    circuit = dq.DistributedQumodeCircuit(nmode, [1] + [0] * (nmode - 1), cutoff=2)
+    # Exercise compact marginals and sampling conditional on the rank on one graph.
+    circuit = dq.DistributedQumodeCircuit(nmode, [1] * (nmode - 1) + [0], cutoff=2)
     circuit.bs([0, nmode - 1], encode=True)
     x = torch.tensor([0.37, 0.21], dtype=torch.double, requires_grad=True)
     state = circuit(x, with_grad=True)
