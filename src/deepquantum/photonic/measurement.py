@@ -1,5 +1,6 @@
 """Photonic measurements"""
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -146,6 +147,16 @@ class Generaldyne(Operation):
             observed = self.wires + [wire + self.nmode for wire in self.wires]
             noise_cov = self.cov_m
         return self._condition(x, observed, noise_cov, samples)
+
+
+@dataclass(frozen=True)
+class _HomodyneSettings:
+    """One calibrated quadrature angle and affine Gaussian readout per spatial port."""
+
+    phi: torch.Tensor
+    scale: torch.Tensor
+    bias: torch.Tensor
+    variance: torch.Tensor
 
 
 class Homodyne(Generaldyne):

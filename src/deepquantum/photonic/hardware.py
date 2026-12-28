@@ -10,7 +10,9 @@ import torch
 from torch import nn
 from torch.func import functional_call
 
-from .channel import DisplacementChannel, OPA, PhotonLoss, _loss_to_theta
+import deepquantum.photonic as dqp
+
+from .channel import DisplacementChannel, OPA, PhotonLoss, _loss_to_theta, _vacuum_loss_coefficients
 from .gate import (
     BeamSplitter,
     BeamSplitterPhi,
@@ -30,7 +32,7 @@ from .gate import (
     Squeezing,
     Squeezing2,
 )
-from .measurement import Homodyne
+from .measurement import Homodyne, _HomodyneSettings
 from .operation import Delay, Operation
 from .source import Submodes
 
@@ -1043,6 +1045,41 @@ class HardwareModel(nn.Module):
                     matches[gate].pop(key, None)
                     matches[gate][key] = (binding, parameter)
         return {gate: list(bindings.values()) for gate, bindings in matches.items()}
+
+    def _homodyne_settings(
+        self, sources: Sequence[Homodyne], run: _HardwareRun, reference: torch.Tensor
+    ) -> _HomodyneSettings:
+        """Resolve one phase realization and the additive noise in record units, without drawing outcomes."""
+        bindings = self._bind(sources)
+        angles, scales, offsets, variances = [], [], [], []
+        zero, one = reference.new_zeros(()), reference.new_ones(())
+        vacuum = dqp.hbar / (4 * dqp.kappa**2)
+        for source in sources:
+            rules = bindings.get(source, ())
+            phi = self._parameter_overrides(source, run, rules).get('phi', source.phi)
+            field, loss = one, zero
+            gain, bias, noise = one, zero, zero
+            for binding, _ in rules:
+                plugin = binding.plugin
+                if binding.where == 'before':
+                    if type(plugin) is not Loss:
+                        raise NotImplementedError(
+                            'Analytic homodyne readout supports detection loss before measurement.'
+                        )
+                    is_power = plugin.convention != 'theta'
+                    control = plugin.t if is_power else plugin.theta
+                    field, loss = _vacuum_loss_coefficients(control.to(reference).reshape(()), is_power=is_power)
+                elif binding.where == 'readout':
+                    gain, bias, noise = (
+                        x.to(reference).reshape(()) for x in (plugin.gain, plugin.bias, plugin.noise_var)
+                    )
+                elif binding.where == 'after':
+                    raise ValueError('Analytic homodyne readout does not apply after plugins.')
+            angles.append(phi.to(reference).reshape(()))
+            scales.append(gain * field)
+            offsets.append(bias)
+            variances.append(noise + gain.square() * loss * vacuum)
+        return _HomodyneSettings(torch.stack(angles), torch.stack(scales), torch.stack(offsets), torch.stack(variances))
 
     def _new_run(self, backend: str, wires: Sequence[int], basis: bool = False) -> _HardwareRun:
         return _HardwareRun(backend, self._generator, tuple(wires), len(wires), basis)

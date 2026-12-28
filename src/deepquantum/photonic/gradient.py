@@ -225,14 +225,16 @@ def _record_loss_fields(forward: Callable) -> Callable:
     return run
 
 
-def _loss_readout(readout: Callable) -> Callable:
+def _loss_readout(readout: Callable, *, detector: bool = False) -> Callable:
     @wraps(readout)
     def read(owner: Any, *args: Any, **kwargs: Any) -> Any:
         fields = getattr(owner, '_loss_fields', None)
-        if not fields or _recording.get() is not None or not torch.is_grad_enabled():
+        if (not fields and not detector) or _recording.get() is not None or not torch.is_grad_enabled():
             return readout(owner, *args, **kwargs)
-        # Nested readouts contribute once, at the outermost observable.
-        token = _recording.set([])
+        # A detector can introduce its own zero field after the optical forward pass.
+        # Collect it on this call only, without changing the saved circuit.
+        fields = list(fields or ())
+        token = _recording.set(fields)
         try:
             value = readout(owner, *args, **kwargs)
         finally:

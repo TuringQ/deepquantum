@@ -55,7 +55,7 @@ from .gradient import _loss_readout, _physical_probability, _record_loss_fields
 from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
-from .measurement import Generaldyne, Homodyne
+from .measurement import Generaldyne, Homodyne, _HomodyneSettings
 from .moments import (
     first_order_indices,
     gaussian_marginal,
@@ -269,7 +269,11 @@ class QumodeCircuit(Operation):
                 raise NotImplementedError(
                     'Fock basis state plugins support loss and orthogonal-basis coefficients only.'
                 )
-        if self.backend == 'bargmann' and not self.den_mat and any(isinstance(m, Loss) for m in model.modules()):
+        if (
+            self.backend == 'bargmann'
+            and not self.den_mat
+            and any(isinstance(b.plugin, Loss) and b.op_types != (Homodyne,) for b in model.bindings.values())
+        ):
             raise NotImplementedError('Bargmann hardware loss requires den_mat=True')
         gates = [gate for op in self.operators for gate in (op.gates if isinstance(op, Delay) else [op])]
         for op in gates:
@@ -3244,7 +3248,7 @@ class QumodeCircuit(Operation):
             wires = [measurement.wires[0] for measurement in self.measurements]
             phi = torch.cat([measurement.phi for measurement in self.measurements])
         selected = moment_wires(self.wires if wires is None else wires, self.nmode)
-        if self._with_delay and self.backend == 'bargmann' and self._submode_circuit is None:
+        if self._with_delay and self._submode_circuit is None:
             selected = [self._unroll_dict[w][-1] for w in selected]
         return selected, phi
 
@@ -3323,7 +3327,7 @@ class QumodeCircuit(Operation):
             return quadrature_mean_fock(
                 state, self.nmode, self.cutoff, wires, self.den_mat, phi=phi, normalize=bool(normalize)
             )
-        indices = wires + [w + self.nmode for w in wires]
+        indices = wires + [w + self._nmode_tdm for w in wires]
         first = state[1][..., indices, :]
         if self.backend == 'bosonic':
             weight = state[2]
@@ -3378,7 +3382,7 @@ class QumodeCircuit(Operation):
 
         The covariance and mean are available on Fock state tensors, Gaussian, Bosonic and Bargmann
         states. With orthogonal basis modes, each selected spatial wire contributes one LO mode.
-        Bargmann delay circuits read the current spatial outputs. MPS and Gaussian/Bosonic TDM are unsupported.
+        Delay circuits read the current spatial outputs. MPS and Fock delay circuits are unsupported.
 
         At zero transmitted or reflected field, reverse-mode power gradients use the one-sided
         limit of the requested moment. A nonzero term linear in the field gives an infinite slope.
@@ -3405,8 +3409,8 @@ class QumodeCircuit(Operation):
             With ``normalize=False``, an all-zero row returns the state weight. Raw unnormalized
             moments add over mutually exclusive events. Units follow ``hbar`` and ``kappa``.
         """
-        if self.mps or (self._with_delay and self.backend != 'bargmann'):
-            raise NotImplementedError('quadrature_moments does not support MPS or Gaussian/Bosonic TDM')
+        if self.mps or (self._with_delay and self.backend == 'fock'):
+            raise NotImplementedError('quadrature_moments does not support MPS or Fock delay circuits')
         if self.backend == 'fock' and self.basis:
             raise NotImplementedError('Fock quadrature moments require basis=False')
         if powers is not None and self.backend not in ('gaussian', 'bargmann'):
@@ -3431,7 +3435,7 @@ class QumodeCircuit(Operation):
                 state, self.nmode, self.cutoff, wires, self.den_mat, centered=centered, normalize=normalize
             )
         else:
-            indices = wires + [wire + self.nmode for wire in wires]
+            indices = wires + [wire + self._nmode_tdm for wire in wires]
             mean = state[1][..., indices, :]
             if powers is not None:
                 terms = moment_powers(powers, len(wires))
@@ -3456,6 +3460,65 @@ class QumodeCircuit(Operation):
             else:
                 second, first = (cov if centered else cov + mean @ mean.mT), mean
         return (second, first) if phi is None else project_quadrature_moments(second, first, phi)
+
+    def _homodyne_settings(self, wires: int | list[int] | None, phi: Any) -> tuple[list[int], _HomodyneSettings]:
+        """Resolve spatial detector bindings before mapping ports to concurrent or orthogonal modes."""
+        state = self._get_output_state()
+        if isinstance(state, dqp.SubmodeResult):
+            state = state._factors()[0][1]
+        if isinstance(state, BargmannState):
+            reference = state.mat_a.real
+        elif self.backend == 'fock':
+            if self.basis or self.mps or not isinstance(state, torch.Tensor):
+                raise NotImplementedError('Homodyne readout requires a dense Fock state tensor (basis=False).')
+            reference = state.real
+        else:
+            reference = state[0].real
+        registered = wires is None and phi is None and len(self.measurements) > 0
+        if registered:
+            wires = [measurement.wires[0] for measurement in self.measurements]
+            phi = torch.cat([measurement.phi for measurement in self.measurements])
+        selected = moment_wires(wires, self.nmode)
+        angles = quadrature_angles(phi, len(selected), reference)
+        model = self.hardware_model
+        if model is None:
+            return selected, _HomodyneSettings(
+                angles, torch.ones_like(angles), torch.zeros_like(angles), torch.zeros_like(angles)
+            )
+        self._validate_hardware_model(model)
+        sources = (
+            self.measurements
+            if registered
+            else [Homodyne(angle, self.nmode, wire) for wire, angle in zip(selected, angles, strict=True)]
+        )
+        return selected, model._homodyne_settings(sources, model._new_run(self.backend, self.wires), reference)
+
+    @partial(_loss_readout, detector=True)
+    def homodyne_moments(
+        self, wires: int | list[int] | None = None, phi: Any = None, *, lo: Any = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        r"""Get the covariance and mean of the calibrated Homodyne records.
+
+        For field quadrature :math:`q_i` at the calibrated angle, the detector returns
+        :math:`y_i=g_i\sqrt{\eta_i}q_i+b_i+e_i`. Independent noise has variance
+        :math:`g_i^2(1-\eta_i)\hbar/(4\kappa^2)+\sigma_i^2`, including vacuum loss and electronics.
+        The moments use the normalized output of the last forward pass. Each call resolves phase
+        noise once per detector, without sampling the electronic noise or changing the field.
+        Use ``quadrature_moments`` for field moments before detection.
+
+        Args:
+            wires: Distinct spatial ports, in record order. Omit both wires and phi to use registered
+                Homodyne operations in registration order. Explicit queries default to all ports.
+            phi: Shared nominal angle or one angle per selected port. Default for explicit queries: zero
+            lo: One local-oscillator profile or one row per selected port. Default: first basis mode
+
+        Returns:
+            Record covariance and mean with shapes ``(batch, nwire, nwire)`` and ``(batch, nwire, 1)``.
+        """
+        wires, settings = self._homodyne_settings(wires, phi)
+        cov, mean = self.quadrature_moments(wires, settings.phi, lo=lo)
+        scale = settings.scale[:, None]
+        return cov * scale * scale.mT + settings.variance.diag(), scale * mean + settings.bias[:, None]
 
     def _get_local_covs_means(
         self, cov: torch.Tensor, mean: torch.Tensor, wires: list[int]
