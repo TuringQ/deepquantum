@@ -673,19 +673,12 @@ def test_batched_encoding_matches_single_samples():
         torch.testing.assert_close(batched[i], cir(data=data[i]).to_fock()[0])
 
 
-@pytest.mark.parametrize(
-    'method,args',
-    [
-        ('get_amplitude', ([1],)),
-        ('measure_homodyne', ()),
-    ],
-)
-def test_unsupported_bargmann_readout_raises_explicitly(method, args):
+def test_unsupported_bargmann_amplitude_raises_explicitly():
     circuit = dq.QumodeCircuit(1, [1], cutoff=3, backend='bargmann')
     state = circuit()
     torch.testing.assert_close(state.to_fock(3)[0], torch.tensor([0, 1, 0], dtype=torch.complex64))
-    with pytest.raises(NotImplementedError, match=rf'{method}.*to_fock'):
-        getattr(circuit, method)(*args)
+    with pytest.raises(NotImplementedError, match='get_amplitude.*to_fock'):
+        circuit.get_amplitude([1])
 
 
 def test_unsupported_operations():

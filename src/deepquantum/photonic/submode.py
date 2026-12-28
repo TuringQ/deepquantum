@@ -285,17 +285,13 @@ def _join_states(
 
 
 def _profile_rotations(coefficients: torch.Tensor) -> list[tuple[list[int], torch.Tensor]]:
-    """Complete the specified orthogonal basis and decompose its unitary into two-mode rotations."""
-    columns = coefficients.mT
-    n, p = columns.shape
-    remaining = columns
-    if n > p:
-        complement = torch.linalg.qr(columns.detach(), mode='complete').Q[:, p:]
-        for vector in complement.unbind(-1):
-            vector = vector - remaining @ (remaining.mH @ vector)
-            remaining = torch.cat([remaining, (vector / vector.norm()).unsqueeze(-1)], -1)
+    """Reduce the supplied orthonormal columns to basis vectors by two-mode rotations."""
+    remaining = coefficients.mT
+    n, p = remaining.shape
+    # The inverse rotations already define a unitary on all n modes. Unaddressed
+    # columns need no explicit completion (complex QR is unavailable on MPS).
     rotations = []
-    for col in range(n):
+    for col in range(p):
         for row in range(n - 1, col, -1):
             a, b = remaining[col, col], remaining[row, col]
             norm = (a.abs().square() + b.abs().square()).sqrt()

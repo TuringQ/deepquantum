@@ -322,17 +322,19 @@ class BargmannPolyExp:
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
         )
 
-    def _substitute_last(self, value: torch.Tensor) -> 'BargmannPolyExp':
+    def _substitute_last(self, value: torch.Tensor, rows: torch.Tensor | None = None) -> 'BargmannPolyExp':
         """Fix the last free variable to one value per batch row, before taking auxiliary derivatives."""
         index = self.nfree - 1
         keep = [i for i in range(self.nvar) if i != index]
-        x = value.reshape(self.batch_size, 1)
-        a, b = self.mat_a, self.vec_b
+        x = value.reshape(-1, 1)
+        a, b, c = self.mat_a, self.vec_b, self.coeff_c
+        if rows is not None:
+            a, b, c = a[rows], b[rows], c[rows]
         factor = ((a[..., index, index] * x / 2 + b[..., index]) * x).exp()
         return self._from_tensors(
             a[..., keep, :][..., keep],
             b[..., keep] + a[..., keep, index] * x[..., None],
-            self.coeff_c * factor.reshape(self.batch_size, self.nlin, *([1] * len(self.aux_sizes))),
+            c * factor.reshape(len(x), self.nlin, *([1] * len(self.aux_sizes))),
             self.aux_sizes,
         )
 
@@ -1541,7 +1543,6 @@ def gaussian_contract(
     remaining = list(range(nvar))
     factor = mat_a.new_ones(mat_a.shape[0])
     omega = mat_a.new_tensor([[0, 1], [1, 0]])
-    eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
     for first, second in pairs:
         pair_idx = [remaining.index(first), remaining.index(second)]
         keep_positions = [k for k in range(len(remaining)) if k not in pair_idx]
@@ -1553,8 +1554,9 @@ def gaussian_contract(
         vec_b_i = vec_b[:, idx]
         vec_b_o = vec_b[:, keep_idx]
         rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
+        system = omega - mat_a_ii
         try:
-            sol = torch.linalg.solve(omega - mat_a_ii, rhs)
+            sol = torch.linalg.solve(system, rhs)
         except RuntimeError as exc:
             if 'singular' not in str(exc).lower():
                 raise
@@ -1562,7 +1564,9 @@ def gaussian_contract(
         mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
-        det = torch.linalg.det(eye - omega @ mat_a_ii)
+        # det(I - Omega A) = -det(Omega - A). The two-by-two formula also keeps
+        # complex64 gradients in the input dtype when the default dtype is double.
+        det = system[:, 0, 1] * system[:, 1, 0] - system[:, 0, 0] * system[:, 1, 1]
         factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
     return mat_a, vec_b, factor, remaining

@@ -169,3 +169,154 @@ def test_record_validation_and_zero_density():
         cir.post_select_homodyne(0, 0.3, keep=0)
     with pytest.raises(ValueError, match='orthogonal'):
         cir.post_select_homodyne(0, 0.3, lo=[1])
+
+
+def test_calibrated_mzis_to_heralded_feedback_with_fresh_inputs():
+    """The third mode becomes local wire 0, and the surviving wire feeds the first loop bin."""
+    theta, angle, amplitude = (torch.tensor(x, requires_grad=True) for x in (0.41, -0.36, 0.28))
+    cir = dqp.QumodeCircuit(3, [1, 1, 0], backend='bargmann')
+    cir.mzi([0, 1], [0.36, 0.17])
+    cir.mzi([0, 1], [theta, 0.68])
+    cir.d(2, 0.21, 0.5)
+    cir.bs([1, 2], [0.46, 0.13])
+    cir.set_hardware_model(dqp.HardwareModel().on(cir.operators[0]).theta.quantize(step=0.1))
+    cir.double()()
+    selected, prob, info = cir.post_select(0, 1, keep=[2, 1], return_info=True)
+    assert info['remaining_wires'] == (2, 1)
+    reader = dqp.QumodeCircuit(2, selected)
+    reader()
+    memory, density = reader.post_select_homodyne(0, 0.48, phi=angle)
+    prepare = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    prepare.d(0, amplitude, 0.2)
+    fresh = prepare.double()()
+    records = torch.tensor([-0.1, 0.6])
+    auto = dqp.QumodeCircuitTDM(1, fresh, backend='bargmann', den_mat=False)
+    auto.delay(0, inputs=[0.57, 0.34])
+    auto.homodyne(0, 0.37)
+    auto.double()
+    result = auto(samples=records, memory=memory)
+    final = auto.tdm_memory(result)
+    assert not final.den_mat
+    torch.testing.assert_close(auto.samples, records)
+    torch.testing.assert_close(auto.get_samples(0), records[None])
+    joint = prob * density * auto.densities.prod(-1)
+
+    full = auto.global_circuit(2)
+    full(state=memory.tensor_product(fresh).tensor_product(fresh))
+    expected, both = full.post_select_homodyne(samples=records, keep=0)
+    torch.testing.assert_close(auto.densities.prod(-1), both, atol=1e-12, rtol=1e-10)
+    torch.testing.assert_close(final.to_fock(7), expected.to_fock(7), atol=1e-11, rtol=1e-10)
+    first = auto.tdm_memory(auto(samples=records[:1], memory=memory))
+    second = auto.tdm_memory(auto(samples=records[1:], memory=first))
+    torch.testing.assert_close(second.to_fock(7), final.to_fock(7))
+    torch.testing.assert_close(final.norm(), torch.ones(1))
+    variables = (theta, angle, amplitude)
+    actual = torch.autograd.grad(joint.sum() + final.quadrature_mean(0).sum(), variables, retain_graph=True)
+    oracle = torch.autograd.grad((prob * density * both).sum() + expected.quadrature_mean(0).sum(), variables)
+    assert all(x.abs() > 1e-5 for x in actual)
+    torch.testing.assert_close(actual, oracle, atol=1e-10, rtol=1e-9)
+
+
+def _submode_feedback(backend, device, dtype):
+    cir = dqp.QumodeCircuitTDM(2, 'vac', backend=backend)
+    cir.s(0, 0.3, 0.2)
+    cir.s2([0, 1], 0.27, -0.19)
+    cir.qp(1, encode=True)
+    cir.delay(0, ntau=2, inputs=[0.57, 0.2])
+    cir.bs([1, 0], [0.35, 0.18])
+    cir.homodyne(1, 0.41)
+    cir.homodyne(0, -0.3)
+    model = dqp.HardwareModel().s(0).submodes(relative_r=[1.0, 0.35])
+    model.s2().submodes([0.8, -0.6j])
+    model.homodyne(1).efficiency(0.78)
+    model.homodyne(0).readout(-1.2, 0.27, 0.14)
+    model.on(cir.measurements[0]).phi.gaussian(mu=0.2, sigma=0.0)
+    cir.set_hardware_model(model)
+    cir.to(dtype).to(device)
+    data = torch.linspace(0.2, 0.4, 6, dtype=dtype, device=device).reshape(2, 3, 1).requires_grad_()
+    records = torch.linspace(-0.6, 0.5, 12, dtype=dtype, device=device).reshape(2, 2, 3)
+    lo = torch.tensor(
+        [[0.7, 0.3j], [0.6j, 0.8]], dtype=torch.cdouble if dtype == torch.double else torch.cfloat, device=device
+    )
+    final = cir(data, samples=records, lo=lo)
+    assert isinstance(final, dqp.SubmodeResult) and final.nsubmode == 2
+    torch.testing.assert_close(cir.get_samples([0, 1]), records.flip(1))
+    memory = cir.tdm_memory(final)
+    cov, mean = memory.quadrature_moments() if backend == 'bargmann' else memory
+    densities = cir.densities.prod(-1)
+    (grad,) = torch.autograd.grad(densities.log().sum() + cov.sum() + mean.sum(), data)
+    if device == 'cpu' and dtype == torch.double:
+        full = cir.global_circuit(3)
+        full(data.flatten(1))
+        # The two-bin delay has rotated once after three steps.
+        expected, density = full.post_select_homodyne(
+            samples=records.transpose(1, 2).flatten(1), lo=lo.repeat(3, 1), keep=[1, 0]
+        )
+        var, mu = expected.quadrature_moments()
+        torch.testing.assert_close(densities, density, atol=1e-13, rtol=1e-9)
+        torch.testing.assert_close((cov, mean), (var, mu), atol=1e-10, rtol=1e-9)
+        ref = torch.autograd.grad(density.log().sum() + var.sum() + mu.sum(), data)[0]
+        torch.testing.assert_close(grad, ref, atol=1e-9, rtol=1e-8)
+    return tuple(x.detach().cpu().double() for x in (cov, mean, densities.log(), grad))
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+@pytest.mark.parametrize(
+    'device',
+    [
+        'cpu',
+        pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')),
+        pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')),
+    ],
+)
+def test_submode_fixed_records_and_gradients(backend, device):
+    reference = _submode_feedback(backend, 'cpu', torch.double)
+    actual = _submode_feedback(backend, device, torch.float)
+    torch.testing.assert_close(actual, reference, atol=4e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+def test_submode_sampling_replays_the_same_instrument_records(backend):
+    cir = dqp.QumodeCircuitTDM(1, 'vac', backend=backend)
+    cir.s(0, 0.41, -0.3)
+    cir.delay(0, inputs=[0.46, -0.1])
+    cir.homodyne(0, 0.5)
+    model = dqp.HardwareModel().s(0).submodes(relative_r=[1.0, 0.3])
+    model.homodyne().efficiency(0.83)
+    model.homodyne().readout(-0.7, 0.3, 0.15)
+    cir.set_hardware_model(model)
+    cir.double()
+    lo = [0.6, 0.8j]
+    torch.manual_seed(94)
+    drawn = cir.tdm_memory(cir(nstep=3, lo=lo))
+    assert cir.densities is None
+    records = cir.samples
+    replay = cir.tdm_memory(cir(samples=records, lo=lo))
+    assert cir.densities.shape == (1, 3)
+    if backend == 'bargmann':
+        torch.testing.assert_close(drawn.to_fock(3), replay.to_fock(3))
+    else:
+        torch.testing.assert_close(drawn, replay)
+
+
+def test_bargmann_sampled_single_photon_and_saved_collapse():
+    cir = dqp.QumodeCircuit(2, [1, 0], backend='bargmann', cutoff=1)
+    cir.double()()
+    torch.manual_seed(11)
+    samples = cir.measure_homodyne(4096, wires=0)
+    assert cir.state_measured is None and samples.shape == (4096,)
+    assert abs(samples.var() - 3) < 0.16
+    assert abs(samples.pow(4).mean() - 15) < 1.5
+    cir.bs([0, 1], [0.61, 0.2])
+    cir.homodyne(0, 0.3)
+    model = dqp.HardwareModel().homodyne(0).efficiency(0.75)
+    model.homodyne().readout(-1.1, 0.4, 0.18)
+    cir.set_hardware_model(model)
+    cir.double()()
+    samples = cir.measure_homodyne(5)
+    saved = cir.state_measured.to_fock(2)
+    assert 'state_measured' not in cir._modules
+    for current, y in zip(saved, samples, strict=True):
+        expected, _ = cir.post_select_homodyne(samples=y)
+        torch.testing.assert_close(current[0, :, 0, :], expected.to_fock(2)[0])
+        torch.testing.assert_close(current[1], torch.zeros_like(current[1]))
