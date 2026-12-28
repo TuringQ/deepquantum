@@ -3520,6 +3520,77 @@ class QumodeCircuit(Operation):
         scale = settings.scale[:, None]
         return cov * scale * scale.mT + settings.variance.diag(), scale * mean + settings.bias[:, None]
 
+    @partial(_loss_readout, detector=True)
+    def post_select_homodyne(
+        self,
+        wires: int | list[int] | None = None,
+        samples: Any = None,
+        phi: Any = None,
+        *,
+        keep: int | list[int] | None = None,
+        lo: Any = None,
+        normalize: bool = True,
+        return_info: bool = False,
+    ) -> tuple[BargmannState | None, torch.Tensor] | tuple[BargmannState | None, torch.Tensor, dict[str, Any]]:
+        """Condition a Gaussian or Bargmann output on specified Homodyne records.
+
+        Records use the instrument units of ``homodyne_moments``, including detection loss, gain,
+        bias and electronic noise. The saved circuit output is unchanged. The remaining state
+        is a native Bargmann kernel, including all orthogonal modes of each retained port.
+
+        Args:
+            wires: Distinct spatial ports, in record order. Omit both wires and phi to use registered
+                Homodyne operations in registration order. Explicit queries default to all ports.
+            samples: Real records of shape ``(batch, len(wires))``. Singleton axes may be omitted.
+            phi: Shared nominal angle or one per selected port. Default for explicit queries: zero
+            keep: Unmeasured ports in desired order. On a delay circuit use concurrent indices.
+                Default: all remaining ports, including loop modes
+            lo: One local-oscillator profile or one row per measured port. Default: first basis mode
+            normalize: Normalize the conditional state. A zero density requires ``normalize=False``.
+            return_info: Also return the original retained wire labels, input weight and density
+                conditional on that input.
+
+        Returns:
+            ``(state, density)`` or ``(state, density, info)``. With no ports left, state is ``None``.
+            The density has shape ``(batch,)`` and can exceed one. For a weighted input, e.g. the
+            result of ``post_select(..., normalize=False)``, it includes that input weight.
+            ``info['conditional_density']`` divides it out.
+        """
+        from .submode import _basis_wires, _lo_coefficients
+
+        if self.backend not in ('gaussian', 'bargmann'):
+            raise NotImplementedError('post_select_homodyne supports Gaussian and Bargmann outputs.')
+        if samples is None:
+            raise ValueError('Specify the observed Homodyne records in samples.')
+        if lo is not None and self._submode_circuit is None:
+            raise ValueError('Configure orthogonal basis modes before specifying local-oscillator coefficients.')
+        wires, settings = self._homodyne_settings(wires, phi)
+        if self._with_delay:
+            wires = [self._unroll_dict[w][-1] for w in wires]
+        source = self._bargmann_ports('pnrd')
+        remaining = [w for w in range(source.nmode) if w not in wires]
+        keep = remaining if keep is None else moment_wires(keep, source.nmode)
+        if set(keep) & set(wires):
+            raise ValueError('Only unmeasured ports can be retained.')
+        state = source.to_joint()
+        samples = Generaldyne._format_samples(samples, state.mat_a, len(wires))
+        if not bool(torch.isfinite(samples).all()):
+            raise ValueError('samples must contain finite quadrature outcomes.')
+        coefficients = _lo_coefficients(lo, len(wires), source.nsubmode, state.mat_a)
+        state = settings.condition_bargmann(state, wires, coefficients, samples)
+        state = state._marginal(_basis_wires([remaining.index(w) for w in keep], source.nsubmode))
+        density = self._event_weight(state.norm())
+        if normalize and keep:
+            if bool((density <= 0).any()):
+                raise ValueError('Cannot normalize a zero-density record.')
+            state = state._normalize(density)
+        output = state if keep else None
+        if not return_info:
+            return output, density
+        weight, conditional = self._conditional_weight(density)
+        info = {'remaining_wires': tuple(keep), 'input_weight': weight, 'conditional_density': conditional}
+        return output, density, info
+
     def _get_local_covs_means(
         self, cov: torch.Tensor, mean: torch.Tensor, wires: list[int]
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3746,11 +3817,22 @@ class QumodeCircuit(Operation):
 
     @staticmethod
     def _event_weight(probability: torch.Tensor) -> torch.Tensor:
-        """Validate photon-count weights and discard negative roundoff."""
+        """Validate event weights or densities and discard negative roundoff."""
         tolerance = 100 * torch.finfo(probability.dtype).eps
         if bool((probability < -tolerance).any()) or not bool(torch.isfinite(probability).all()):
-            raise ValueError('Invalid post-selection probability; check the input state or use higher precision')
+            raise ValueError('Invalid post-selection weight. Check the input state or use higher precision.')
         return probability.clamp_min(0)
+
+    def _conditional_weight(self, value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Report the input mass and the probability or density conditional on that input."""
+        if self.backend == 'gaussian':
+            weight = torch.ones_like(value)
+        elif self._submode_circuit is None:
+            weight = self._get_output_state().norm()
+        else:
+            weight = math.prod(block.norm() for _, block in self._get_output_state()._factors())
+        safe = torch.where(weight > 0, weight, torch.ones_like(weight))
+        return weight, torch.where(weight > 0, value / safe, torch.full_like(weight, float('nan')))
 
     def _finish_post_select(
         self,
@@ -3795,17 +3877,7 @@ class QumodeCircuit(Operation):
             'source_cutoff': self.cutoff if self.backend == 'fock' else None,
         }
         if native:
-            if self.backend == 'gaussian':
-                input_weight = torch.ones_like(probability)
-            elif self._submode_circuit is None:
-                input_weight = self._get_output_state().norm()
-            else:
-                input_weight = math.prod(block.norm() for _, block in self._get_output_state()._factors())
-            safe_weight = torch.where(input_weight > 0, input_weight, torch.ones_like(input_weight))
-            info['input_weight'] = input_weight
-            info['conditional_probability'] = torch.where(
-                input_weight > 0, probability / safe_weight, torch.full_like(input_weight, float('nan'))
-            )
+            info['input_weight'], info['conditional_probability'] = self._conditional_weight(probability)
         return state, probability, info
 
     def _post_select_spatial(

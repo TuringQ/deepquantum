@@ -460,6 +460,16 @@ class BargmannState(nn.Module):
         return state
 
     @property
+    def device(self) -> torch.device:
+        """Device of the Bargmann coefficients."""
+        return self.mat_a.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Complex dtype of the Bargmann coefficients."""
+        return self.mat_a.dtype
+
+    @property
     def polyexp(self) -> BargmannPolyExp:
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes)

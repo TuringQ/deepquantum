@@ -12,11 +12,12 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 import deepquantum.photonic as dqp
 
 from ..utils import _as_real_tensor, _default_complex_dtype
+from .bargmann import _project_homodyne
 from .channel import PhotonLoss
 from .gate import Displacement, PhaseShift
 from .operation import Operation, evolve_den_mat, evolve_state
 from .qmath import sample_homodyne_fock, sample_reject_bosonic
-from .state import FockStateBosonic
+from .state import BargmannState, FockStateBosonic
 
 
 class Generaldyne(Operation):
@@ -59,7 +60,8 @@ class Generaldyne(Operation):
         self.register_buffer('cov_m', cov_m)
         self.samples = None
 
-    def _format_samples(self, samples: Any, reference: torch.Tensor, nobs: int) -> torch.Tensor:
+    @staticmethod
+    def _format_samples(samples: Any, reference: torch.Tensor, nobs: int) -> torch.Tensor:
         """Validate one row of real quadrature outcomes per batch item."""
         values = torch.as_tensor(samples)
         if values.is_complex():
@@ -157,6 +159,25 @@ class _HomodyneSettings:
     scale: torch.Tensor
     bias: torch.Tensor
     variance: torch.Tensor
+
+    def condition_bargmann(
+        self, state: BargmannState, wires: list[int], coefficients: torch.Tensor, samples: torch.Tensor
+    ) -> BargmannState:
+        """Condition on calibrated records, removing each measured port and all of its basis modes."""
+        d = coefficients.shape[1]
+        vacuum = dqp.hbar / (4 * dqp.kappa**2)
+        std = (self.scale.square() * vacuum + self.variance).sqrt()
+        phase = torch.complex(self.phi.cos(), -self.phi.sin())
+        u = coefficients.conj() * (phase * self.scale * vacuum**0.5 / std)[:, None]
+        if d > 1 or self.variance.requires_grad or bool((self.variance != 0).any()):
+            state = state.to_dm()
+        remaining = list(range(state.nmode // d))
+        for i, wire in enumerate(wires):
+            offset = remaining.index(wire) * d
+            remaining.remove(wire)
+            projected = _project_homodyne(state.polyexp, list(range(offset, offset + d)), u[i], std[i], state.den_mat)
+            state = state._new(projected._substitute_last((samples[:, i] - self.bias[i]) / std[i]))
+        return state
 
 
 class Homodyne(Generaldyne):

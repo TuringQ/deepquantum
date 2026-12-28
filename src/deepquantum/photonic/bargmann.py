@@ -322,6 +322,20 @@ class BargmannPolyExp:
             mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
         )
 
+    def _substitute_last(self, value: torch.Tensor) -> 'BargmannPolyExp':
+        """Fix the last free variable to one value per batch row, before taking auxiliary derivatives."""
+        index = self.nfree - 1
+        keep = [i for i in range(self.nvar) if i != index]
+        x = value.reshape(self.batch_size, 1)
+        a, b = self.mat_a, self.vec_b
+        factor = ((a[..., index, index] * x / 2 + b[..., index]) * x).exp()
+        return self._from_tensors(
+            a[..., keep, :][..., keep],
+            b[..., keep] + a[..., keep, index] * x[..., None],
+            self.coeff_c * factor.reshape(self.batch_size, self.nlin, *([1] * len(self.aux_sizes))),
+            self.aux_sizes,
+        )
+
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
         for j in range(0, self.nlin, width):
@@ -554,6 +568,30 @@ def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.
     return BargmannPolyExp._from_tensors(
         mat_a.to(dtype).reshape(1, 1, nvar, nvar), vec_b.to(dtype).reshape(1, 1, nvar), coeff_c.to(dtype).reshape(1, 1)
     )
+
+
+def _project_homodyne(
+    state: BargmannPolyExp, modes: list[int], u: torch.Tensor, std: torch.Tensor, den_mat: bool
+) -> BargmannPolyExp:
+    r"""Leave the centered record in vacuum standard deviations as the last free variable.
+
+    For a density operator, the POVM kernel in the measured ket and bra variables z is
+    exp(z^T J z / 2 - (x - u^T z)^2 / 2) / (sqrt(2 pi) std). The exchange term traces
+    every orthogonal mode, including the part of the LO lost to detector noise. For an
+    ideal single-mode ket use the quadrature wavefunction, with vacuum factor exp(-x^2/4).
+    Keeping x symbolic during the Gaussian integral avoids separate large exponentials.
+    """
+    if den_mat:
+        modes = modes + [m + state.nfree // 2 for m in modes]
+        u = torch.cat((u, u.conj()))
+    block = -torch.outer(u, u)
+    if den_mat:
+        block = block + torch.eye(len(u), dtype=u.dtype, device=u.device).roll(len(u) // 2, -1)
+    row = torch.cat((u.new_tensor([-1.0 if den_mat else -0.5]), u))
+    mat_a = torch.cat((row[None], torch.cat((u[:, None], block), dim=1)))
+    coeff_c = (math.sqrt(2 * math.pi) * std).reciprocal()
+    kernel = _gaussian_bargmann(mat_a, torch.zeros_like(row), coeff_c if den_mat else coeff_c.sqrt())
+    return state.tensor_product(kernel).contract([(m, state.nfree + 1 + i) for i, m in enumerate(modes)])
 
 
 def gaussian_channel_to_bargmann(
