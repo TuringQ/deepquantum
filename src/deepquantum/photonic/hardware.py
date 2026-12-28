@@ -34,29 +34,6 @@ from .measurement import Homodyne
 from .operation import Delay, Operation
 from .source import Submodes
 
-_PARAMETERS = {
-    PhaseShift: ('theta',),
-    BeamSplitter: ('theta', 'phi'),
-    MZI: ('theta', 'phi'),
-    BeamSplitterTheta: ('theta',),
-    BeamSplitterPhi: ('phi',),
-    BeamSplitterSingle: ('theta',),
-    Squeezing: ('r', 'theta'),
-    OPA: ('r', 'theta', 'loss_theta'),
-    Squeezing2: ('r', 'theta'),
-    Displacement: ('r', 'theta'),
-    DisplacementChannel: ('amplitude', 'phase', 'loss_theta'),
-    DisplacementPosition: ('r',),
-    DisplacementMomentum: ('r',),
-    QuadraticPhase: ('s',),
-    ControlledX: ('s',),
-    ControlledZ: ('s',),
-    CubicPhase: ('gamma',),
-    Kerr: ('kappa',),
-    CrossKerr: ('kappa',),
-    Homodyne: ('phi',),
-}
-
 
 def _register_scalar(module: nn.Module, name: str, value: float | torch.Tensor) -> None:
     if not isinstance(value, torch.Tensor):
@@ -324,7 +301,7 @@ class _PluginBinding(nn.Module):
         self.where, self.parameter = where, parameter
         self.bound_ops = bound_ops  # Identity references; do not register the circuit's operations again.
         self.delay = delay  # (spatial wire, zero-based delay occurrence)
-        self.index = index  # Zero-based occurrence of the selected gate type within each delay.
+        self.index = index  # Occurrence among matches at the top level or within each selected delay.
         self.required = required
 
     def matches(self, op: Operation) -> bool:
@@ -360,7 +337,8 @@ class _PluginBinding(nn.Module):
                     locations.append((i,))
             return locations
         if self.delay is None:
-            return [(i,) for i, op in enumerate(operators) if self.matches(op)]
+            locations = [(i,) for i, op in enumerate(operators) if self.matches(op)]
+            return locations if self.index is None else locations[self.index : self.index + 1]
         wire, index = self.delay
         delays = [
             (i, op) for i, op in enumerate(operators) if isinstance(op, Delay) and (wire is None or wire in op.wires)
@@ -494,12 +472,13 @@ class _OperationConfig:
     index: int | None = None
     bound_ops: frozenset[Operation] | None = None
 
+    def _parameter(self, name: str) -> _ParameterConfig:
+        return _ParameterConfig(self.model, self.op_type, self.wires, name, self.delay, self.index, self.bound_ops)
+
     def gaussian(self, mu: float | torch.Tensor = 0, sigma: float | torch.Tensor = 0.1) -> 'HardwareModel':
         """Perturb all scalar controls of the selected gate type independently."""
         for parameter in _PARAMETERS[self.op_type]:
-            _ParameterConfig(
-                self.model, self.op_type, self.wires, parameter, self.delay, self.index, self.bound_ops
-            ).gaussian(mu, sigma)
+            self._parameter(parameter).gaussian(mu, sigma)
         return self.model
 
     @property
@@ -517,14 +496,39 @@ class _PhaseConfig(_OperationConfig):
     @property
     def theta(self) -> _ParameterConfig:
         """Select theta."""
-        return _ParameterConfig(self.model, self.op_type, self.wires, 'theta', self.delay, self.index, self.bound_ops)
+        return self._parameter('theta')
 
 
-class _BeamSplitterConfig(_PhaseConfig):
+class _PhiConfig(_OperationConfig):
     @property
     def phi(self) -> _ParameterConfig:
         """Select phi."""
-        return _ParameterConfig(self.model, self.op_type, self.wires, 'phi', self.delay, self.index, self.bound_ops)
+        return self._parameter('phi')
+
+
+class _BeamSplitterConfig(_PhaseConfig, _PhiConfig):
+    pass
+
+
+class _StrengthConfig(_OperationConfig):
+    @property
+    def s(self) -> _ParameterConfig:
+        """Select the quadratic phase or controlled gate strength."""
+        return self._parameter('s')
+
+
+class _CubicConfig(_OperationConfig):
+    @property
+    def gamma(self) -> _ParameterConfig:
+        """Select the cubic phase strength."""
+        return self._parameter('gamma')
+
+
+class _KerrConfig(_OperationConfig):
+    @property
+    def kappa(self) -> _ParameterConfig:
+        """Select the Kerr or cross-Kerr strength."""
+        return self._parameter('kappa')
 
 
 class _ModeConfig(_OperationConfig):
@@ -544,11 +548,15 @@ class _ModeConfig(_OperationConfig):
         )
 
 
-class _AmplitudePhaseConfig(_PhaseConfig, _ModeConfig):
+class _MagnitudeConfig(_OperationConfig):
     @property
     def r(self) -> _ParameterConfig:
         """Select squeezing or displacement magnitude."""
-        return _ParameterConfig(self.model, self.op_type, self.wires, 'r', self.delay, self.index, self.bound_ops)
+        return self._parameter('r')
+
+
+class _AmplitudePhaseConfig(_MagnitudeConfig, _PhaseConfig, _ModeConfig):
+    pass
 
 
 class _SqueezingConfig(_AmplitudePhaseConfig):
@@ -596,33 +604,27 @@ class _OPAConfig(_SqueezingConfig):
     @property
     def loss_theta(self) -> _ParameterConfig:
         """Select the internal loss angle."""
-        return _ParameterConfig(
-            self.model, self.op_type, self.wires, 'loss_theta', self.delay, self.index, self.bound_ops
-        )
+        return self._parameter('loss_theta')
 
 
 class _DisplacementChannelConfig(_ModeConfig):
     @property
     def amplitude(self) -> _ParameterConfig:
         """Select the auxiliary amplitude."""
-        return _ParameterConfig(
-            self.model, self.op_type, self.wires, 'amplitude', self.delay, self.index, self.bound_ops
-        )
+        return self._parameter('amplitude')
 
     @property
     def phase(self) -> _ParameterConfig:
         """Select the auxiliary phase."""
-        return _ParameterConfig(self.model, self.op_type, self.wires, 'phase', self.delay, self.index, self.bound_ops)
+        return self._parameter('phase')
 
     @property
     def loss_theta(self) -> _ParameterConfig:
         """Select the internal loss angle."""
-        return _ParameterConfig(
-            self.model, self.op_type, self.wires, 'loss_theta', self.delay, self.index, self.bound_ops
-        )
+        return self._parameter('loss_theta')
 
 
-class _HomodyneConfig(_OperationConfig):
+class _HomodyneConfig(_PhiConfig):
     def efficiency(
         self, eta: float | torch.Tensor, *, requires_grad: bool = False, name: str | None = None
     ) -> 'HardwareModel':
@@ -663,10 +665,30 @@ class _HomodyneConfig(_OperationConfig):
             name,
         )
 
-    @property
-    def phi(self) -> _ParameterConfig:
-        """Select the local-oscillator phase."""
-        return _ParameterConfig(self.model, self.op_type, self.wires, 'phi', bound_ops=self.bound_ops)
+
+_CONTROLS = {
+    PhaseShift: (_PhaseConfig, ('theta',)),
+    BeamSplitter: (_BeamSplitterConfig, ('theta', 'phi')),
+    MZI: (_BeamSplitterConfig, ('theta', 'phi')),
+    BeamSplitterTheta: (_PhaseConfig, ('theta',)),
+    BeamSplitterPhi: (_PhiConfig, ('phi',)),
+    BeamSplitterSingle: (_PhaseConfig, ('theta',)),
+    Squeezing: (_SqueezingConfig, ('r', 'theta')),
+    OPA: (_OPAConfig, ('r', 'theta', 'loss_theta')),
+    Squeezing2: (_SqueezingConfig, ('r', 'theta')),
+    Displacement: (_AmplitudePhaseConfig, ('r', 'theta')),
+    DisplacementChannel: (_DisplacementChannelConfig, ('amplitude', 'phase', 'loss_theta')),
+    DisplacementPosition: (_MagnitudeConfig, ('r',)),
+    DisplacementMomentum: (_MagnitudeConfig, ('r',)),
+    QuadraticPhase: (_StrengthConfig, ('s',)),
+    ControlledX: (_StrengthConfig, ('s',)),
+    ControlledZ: (_StrengthConfig, ('s',)),
+    CubicPhase: (_CubicConfig, ('gamma',)),
+    Kerr: (_KerrConfig, ('kappa',)),
+    CrossKerr: (_KerrConfig, ('kappa',)),
+    Homodyne: (_HomodyneConfig, ('phi',)),
+}
+_PARAMETERS = {gate: names for gate, (_, names) in _CONTROLS.items()}
 
 
 @dataclass
@@ -752,6 +774,10 @@ class HardwareModel(nn.Module):
 
     Selectors bind control quantization, noise, loss and mode profiles to circuit operations.
     Later bindings of the same type replace earlier ones at the same location.
+    Gate selectors match the exact type and unordered wires at the top level.
+    An optional zero-based ``index`` selects one occurrence among those matches
+    in the current circuit. Use ``delay()`` for gates inside loops, or ``on(op)``
+    to follow a specific object across position changes.
     Unrolled circuits retain bindings to their operation objects.
 
     Args:
@@ -814,14 +840,19 @@ class HardwareModel(nn.Module):
         return self
 
     def on(self, op: Operation) -> _OperationConfig:
-        """Select one operation by identity, independent of its position in the circuit."""
+        """Select one operation by identity, including a gate inside a delay.
+
+        The available controls depend on the operation type. For example,
+        ``model.on(mzi).theta.quantize(step=0.1)`` leaves its ``phi`` unchanged.
+        """
         if isinstance(op, Delay):
             raise TypeError('Select an inner gate with on(), or select the delay with delay().')
-        return _OperationConfig(self, type(op), None, bound_ops=frozenset([op]))
+        config = _CONTROLS.get(type(op), (_OperationConfig, ()))[0]
+        return config(self, type(op), None, bound_ops=frozenset([op]))
 
-    def ps(self, wires: int | None = None) -> _PhaseConfig:
+    def ps(self, wires: int | None = None, *, index: int | None = None) -> _PhaseConfig:
         """Select phase shifters."""
-        return _PhaseConfig(self, PhaseShift, wires)
+        return _PhaseConfig(self, PhaseShift, wires, index=index)
 
     def homodyne(self, wires: int | None = None) -> _HomodyneConfig:
         """Select homodyne measurements by spatial mode."""
@@ -829,33 +860,45 @@ class HardwareModel(nn.Module):
             raise ValueError('Select one homodyne spatial port or use wires=None for all ports.')
         return _HomodyneConfig(self, Homodyne, wires)
 
-    def bs(self, wires: list[int] | None = None) -> _BeamSplitterConfig:
+    def bs(self, wires: list[int] | None = None, *, index: int | None = None) -> _BeamSplitterConfig:
         """Select beam splitters."""
-        return _BeamSplitterConfig(self, BeamSplitter, wires)
+        return _BeamSplitterConfig(self, BeamSplitter, wires, index=index)
 
-    def mzi(self, wires: list[int] | None = None) -> _BeamSplitterConfig:
+    def bs_theta(self, wires: list[int] | None = None, *, index: int | None = None) -> _PhaseConfig:
+        """Select theta-only beam splitters with fixed phi."""
+        return _PhaseConfig(self, BeamSplitterTheta, wires, index=index)
+
+    def bs_phi(self, wires: list[int] | None = None, *, index: int | None = None) -> _PhiConfig:
+        """Select phi-only beam splitters with fixed theta."""
+        return _PhiConfig(self, BeamSplitterPhi, wires, index=index)
+
+    def bs_single(self, wires: list[int] | None = None, *, index: int | None = None) -> _PhaseConfig:
+        """Select single-parameter Rx, Ry and H beam splitters in circuit order."""
+        return _PhaseConfig(self, BeamSplitterSingle, wires, index=index)
+
+    def mzi(self, wires: list[int] | None = None, *, index: int | None = None) -> _BeamSplitterConfig:
         """Select MZIs."""
-        return _BeamSplitterConfig(self, MZI, wires)
+        return _BeamSplitterConfig(self, MZI, wires, index=index)
 
-    def s(self, wires: int | None = None) -> _SqueezingConfig:
+    def s(self, wires: int | None = None, *, index: int | None = None) -> _SqueezingConfig:
         """Select single-mode squeezers."""
-        return _SqueezingConfig(self, Squeezing, wires)
+        return _SqueezingConfig(self, Squeezing, wires, index=index)
 
-    def opa(self, wires: int | None = None) -> _OPAConfig:
+    def opa(self, wires: int | None = None, *, index: int | None = None) -> _OPAConfig:
         """Select OPA channels."""
-        return _OPAConfig(self, OPA, wires)
+        return _OPAConfig(self, OPA, wires, index=index)
 
-    def s2(self, wires: list[int] | None = None) -> _SqueezingConfig:
+    def s2(self, wires: list[int] | None = None, *, index: int | None = None) -> _SqueezingConfig:
         """Select two-mode squeezers."""
-        return _SqueezingConfig(self, Squeezing2, wires)
+        return _SqueezingConfig(self, Squeezing2, wires, index=index)
 
-    def d_channel(self, wires: int | None = None) -> _DisplacementChannelConfig:
+    def d_channel(self, wires: int | None = None, *, index: int | None = None) -> _DisplacementChannelConfig:
         """Select displacement channels."""
-        return _DisplacementChannelConfig(self, DisplacementChannel, wires)
+        return _DisplacementChannelConfig(self, DisplacementChannel, wires, index=index)
 
-    def d(self, wires: int | None = None) -> _AmplitudePhaseConfig:
+    def d(self, wires: int | None = None, *, index: int | None = None) -> _AmplitudePhaseConfig:
         """Select displacements."""
-        return _AmplitudePhaseConfig(self, Displacement, wires)
+        return _AmplitudePhaseConfig(self, Displacement, wires, index=index)
 
     def delay(self, wires: int | None = None, index: int | None = None) -> _DelayConfig:
         """Select delay loops by their zero-based occurrence on the selected wire."""
