@@ -371,3 +371,62 @@ def test_terminal_delay_homodyne_samples_only_spatial_outputs(backend, calibrate
         torch.manual_seed(7)
         reference = spatial.measure_homodyne(16, [1, 0], phi=phi)
         torch.testing.assert_close(samples, reference)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+def test_zero_efficiency_gradient_survives_tensor_product_and_feedback(backend):
+    power = torch.tensor(0.0, requires_grad=True)
+    r = 0.4
+    cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+    cir.s2([0, 1], r, 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().homodyne(0).efficiency(power))
+    cir.double()()
+    memory, _ = cir.post_select_homodyne(0, 0.35)
+    joint = dqp.BargmannState('vac').tensor_product(memory)
+    var = joint.quadrature_moments([1], 0.0)[0]
+    # V_1|y = cosh(2r) - eta * sinh(2r)^2 / [1 + eta * (cosh(2r) - 1)].
+    slope = power.new_tensor(-(math.sinh(2 * r) ** 2))
+    torch.testing.assert_close(torch.autograd.grad(var.sum(), power, retain_graph=True)[0], slope)
+
+    loop = dqp.QumodeCircuitTDM(1, 'vac', backend='bargmann')
+    loop.delay(0, inputs=[0.52, 0.0])
+    loop.homodyne(0, 0.0)
+    loop.double()
+    final = loop.tdm_memory(loop(memory=memory, samples=[0.0]))
+    expanded = loop.global_circuit(1)
+    expanded(state=memory.tensor_product(dqp.BargmannState('vac')))
+    expected, density = expanded.post_select_homodyne(samples=0.0)
+    actual = final.quadrature_moments([0], 0.0)[0].sum() + loop.densities.sum()
+    reference = expected.quadrature_moments([0], 0.0)[0].sum() + density.sum()
+    grad = torch.autograd.grad(actual, power, retain_graph=True)[0]
+    assert grad.abs() > 0.1
+    torch.testing.assert_close(grad, torch.autograd.grad(reference, power)[0])
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+@pytest.mark.parametrize('submodes', [False, True])
+def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
+    power = torch.tensor(0.0, requires_grad=True)
+    cir = dqp.QumodeCircuitTDM(1, 'vac', backend=backend)
+    cir.s(0, 0.4, 0.0)
+    cir.delay(0, inputs=[0.52, 0.01])
+    cir.homodyne(0, 0.02)
+    model = dqp.HardwareModel().homodyne(0).efficiency(power)
+    if submodes:
+        model.s(0).submodes(relative_r=[1.0, 0.3])
+    cir.set_hardware_model(model)
+    cir.double()
+    records = torch.tensor([0.35, 0.3])
+    lo = [0.8, 0.6j] if submodes else None
+    cir(samples=records, lo=lo)
+    density = cir.densities.prod()
+    full = cir.global_circuit(2)
+    full()
+    cov, _ = full.quadrature_moments(full.wires_homodyne, 0.02, lo=lo)
+    # The instrument covariance is I + eta * (cov - I), including the off-diagonal term.
+    change = cov[0] - torch.eye(2)
+    assert change[0, 1].abs() > 1e-3
+    slope = (records @ change @ records - change.trace()) / 2
+    _, joint = full.post_select_homodyne(samples=records, lo=lo)
+    torch.testing.assert_close(torch.autograd.grad(density.log(), power)[0], slope)
+    torch.testing.assert_close(torch.autograd.grad(joint.log().sum(), power)[0], slope)

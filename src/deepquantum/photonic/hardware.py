@@ -1068,7 +1068,9 @@ class HardwareModel(nn.Module):
                         )
                     is_power = plugin.convention != 'theta'
                     control = plugin.t if is_power else plugin.theta
-                    field, loss = _vacuum_loss_coefficients(control.to(reference).reshape(()), is_power=is_power)
+                    field, loss = _vacuum_loss_coefficients(
+                        control.to(reference).reshape(()), is_power=is_power, detector=control
+                    )
                 elif binding.where == 'readout':
                     gain, bias, noise = (
                         x.to(reference).reshape(()) for x in (plugin.gain, plugin.bias, plugin.noise_var)

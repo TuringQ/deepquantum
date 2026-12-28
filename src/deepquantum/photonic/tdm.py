@@ -7,6 +7,7 @@ import torch
 
 from ..utils import _tensor_from_values
 from .circuit import QumodeCircuit
+from .gradient import _record_loss_fields
 from .state import BargmannState, GaussianState
 from .submode import SubmodeResult
 
@@ -122,6 +123,14 @@ class QumodeCircuitTDM(QumodeCircuit):
             raise ValueError('nstep must be a positive integer.')
         if lo is not None and not self._uses_submodes:
             raise ValueError('Configure orthogonal basis modes before specifying local-oscillator coefficients.')
+        result, self.densities = self._run_steps(data, state, nstep, memory, samples, lo)
+        return result
+
+    @_record_loss_fields
+    def _run_steps(
+        self, data: torch.Tensor | None, state: Any, nstep: int, memory: Any, samples: torch.Tensor | None, lo: Any
+    ) -> tuple[list[torch.Tensor] | BargmannState | SubmodeResult, torch.Tensor | None]:
+        """Collect detector derivatives across the whole trajectory before attaching them to outputs."""
         fresh_each_step = memory is not None or bool(self.sources)
         records, densities = [], []
         for i in range(nstep):
@@ -142,8 +151,7 @@ class QumodeCircuitTDM(QumodeCircuit):
                 state = None if fresh_each_step else self.state
                 memory = self.tdm_memory(self.state) if fresh_each_step else None
         self.samples = torch.stack(records, dim=-1)
-        self.densities = torch.stack(densities, dim=-1) if densities else None
-        return self.state
+        return self.state, torch.stack(densities, dim=-1) if densities else None
 
     def get_samples(self, wires: int | list[int] | None = None) -> torch.Tensor:
         """Get the measured samples in increasing spatial wire order, retaining the wire axis."""

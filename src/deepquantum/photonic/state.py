@@ -32,7 +32,7 @@ from .bargmann import (
     vacuum_bargmann,
 )
 from .draw import GaussianGraphVisualizer
-from .gradient import _loss_readout
+from .gradient import _loss_readout, _merge_fields
 from .moments import (
     first_order_indices,
     moment_powers,
@@ -606,7 +606,10 @@ class BargmannState(nn.Module):
             order = ket + bra
         if order is not None:
             polyexp = polyexp.reorder(order)
-        return self._new(polyexp, den_mat=first.den_mat)
+        result = self._new(polyexp, den_mat=first.den_mat)
+        if fields := getattr(other, '_loss_fields', None):
+            result._loss_fields = _merge_fields(getattr(self, '_loss_fields', ()), fields)
+        return result
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
         """Permute modes so new mode :math:`i` is old mode ``wires[i]``, reordering both ket and bra variables."""
