@@ -87,6 +87,9 @@ def _check_photonic_moments():
     reference = dq.QumodeCircuit(3, initial, cutoff=2, basis=False).double()
     state = circuit()
     local = state.amps.requires_grad_()
+    # An empty circuit must leave a caller's differentiable shard intact.
+    assert not circuit(state=state).amps.requires_grad
+    assert circuit(state=state, with_grad=True).amps is local
     dense = reference().requires_grad_()
     before = local.detach().clone()
 
@@ -98,6 +101,7 @@ def _check_photonic_moments():
             *cir.photon_number_moments(wires),
             *cir.photon_number_moments(centered=False, normalize=False),
             *cir.photon_number_moments(wires, normal_ordered=True),
+            cir.photon_number_moments([0], powers=[(1,)], centered=True, normalize=False),
             cir.photon_number_moments(wires, powers=rows),
             cir.photon_number_moments(wires, powers=rows, centered=True, normalize=False),
             cir.photon_number_moments(wires, powers=rows, normal_ordered=True),
@@ -127,21 +131,23 @@ def _check_photonic_moments():
     circuit = dq.DistributedQumodeCircuit(3, terms, cutoff=2)
     reference = dq.QumodeCircuit(3, terms, cutoff=2, basis=False)
 
-    def loss(cir):
+    for cir in (circuit, reference):
         cir.bs([0, 2], encode=True)
         cir.bs([1, 2], encode=True)
         cir.bs([0, 1], [0.29, -0.13])
         cir.double()
-        with torch.inference_mode():
-            cir(data)
-            assert not cir.photon_number_moments()[0].requires_grad
-        cir(data)
+
+    def loss(cir, **kwargs):
+        cir(data, **kwargs)
         total = sum(value.sum() for value in readout(cir))
-        # A second forward must not overwrite the first graph.
-        cir(-data)
+        cir(-data, **kwargs)
         return total + cir.photon_number_moments([2, 0], powers=[(2, 1)], centered=True).sum()
 
-    actual, expected = loss(circuit), loss(reference)
+    with torch.inference_mode():
+        assert not circuit(data, with_grad=True).amps.requires_grad
+    actual, expected = loss(circuit, with_grad=True), loss(reference)
+    # The opt-in is per call. Inference must preserve both pending graphs.
+    assert not circuit(data).amps.requires_grad
     torch.testing.assert_close(actual, expected)
     grad = torch.autograd.grad(actual, (amplitudes, data))
     grad_ref = torch.autograd.grad(expected, (amplitudes, data))

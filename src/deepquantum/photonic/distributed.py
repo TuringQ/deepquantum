@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import FunctionCtx
 
-from ..communication import _share_with_shards, comm_exchange_arrays
+from ..communication import _needs_shard_grad, _share_with_shards, comm_exchange_arrays
 from ..distributed import _promote_distributed, get_local_targets
 from ..qmath import block_sample, decimal_to_list, evolve_state, inverse_permutation, list_to_decimal
 from .state import DistributedFockState, FockState
@@ -57,7 +57,11 @@ def local_gate(state: torch.Tensor, targets: list[int], matrix: torch.Tensor) ->
     nmode = len(shape)
     cutoff = shape[0]
     wires = [nmode - target - 1 for target in targets]
-    return evolve_state(state.unsqueeze(0), matrix, nmode, wires, cutoff).squeeze(0).contiguous()
+    out = evolve_state(state.unsqueeze(0), matrix, nmode, wires, cutoff).squeeze(0)
+    # Inference can write back directly unless the input belongs to an existing graph.
+    if not state.requires_grad and not _needs_shard_grad(out):
+        return state.copy_(out)
+    return out.contiguous()
 
 
 def local_swap_gate(state: torch.Tensor, target1: int, target2: int) -> torch.Tensor:
@@ -100,7 +104,7 @@ def dist_swap_gate(state: DistributedFockState, target1: int, target2: int) -> D
             pair_rank = get_pair_rank(state.rank, target2_rank, i, state.cutoff, state.nmode_global)
             io_sizes[pair_rank] = 1
         inverse = inverse_permutation(pm_shape)
-        if state.amps.requires_grad or torch.autograd.forward_ad.unpack_dual(state.amps).tangent is not None:
+        if _needs_shard_grad(state.amps):
             exchanged = _SwapShards.apply(state.amps, io_sizes)
             state.amps = exchanged.permute(inverse).contiguous()
         else:
@@ -115,7 +119,7 @@ def dist_gate(state: DistributedFockState, targets: list[int], matrix: torch.Ten
     nt = len(targets)
     assert nt <= state.nmode_local
     matrix = _promote_distributed(state, matrix)
-    if state.world_size > 1 and matrix.requires_grad:
+    if state.world_size > 1 and _needs_shard_grad(matrix):
         matrix = _share_with_shards(matrix)
     if max(targets) < state.nmode_local:
         state.amps = local_gate(state.amps, targets, matrix)

@@ -3012,7 +3012,8 @@ class QumodeCircuit(Operation):
         Fock readout uses the first and second moments without dividing by the
         retained state weight, then computes variance as second minus first squared.
         On distributed Fock circuits, all ranks must call this method with the
-        same wires. Each rank receives the global mean and variance.
+        same wires. For gradients, run the distributed circuit with ``with_grad=True``
+        and differentiate the same loss on every rank.
         Bargmann readout divides by the state weight. The stored state is not modified.
 
         Args:
@@ -3140,9 +3141,9 @@ class QumodeCircuit(Operation):
             cutoff. Only Bargmann supports delay loops, on the current spatial outputs.
             Matrix product states and orthogonal submodes are unsupported.
 
-            On distributed Fock circuits, all ranks must request the same moments and
-            differentiate the same loss. Each rank receives the global result, with
-            normalization and centering based on the full state.
+            On distributed Fock circuits, all ranks must request the same moments.
+            Normalization and centering use the full state. For gradients, run the circuit
+            with ``with_grad=True`` and differentiate the same loss on every rank.
 
             With ``normalize=False``, raw and factorial moments add over exclusive branches. At zero
             weight, central moments of order two and above vanish. Forward mode gives the right
@@ -4919,8 +4920,9 @@ class DistributedQumodeCircuit(QumodeCircuit):
             chi=None,
         )
 
+    @torch.no_grad()
     def set_init_state(self, init_state: Any = None) -> None:
-        """Set the initial state of the circuit."""
+        """Set the initial state. Each forward pass rebuilds the shard in its own gradient mode."""
         self._invalidate_state()
         if isinstance(init_state, DistributedFockState):
             assert self.nmode == init_state.nmode
@@ -4930,34 +4932,43 @@ class DistributedQumodeCircuit(QumodeCircuit):
         self.cutoff = self.init_state.cutoff
 
     def forward(
-        self, data: torch.Tensor | None = None, state: DistributedFockState | None = None
+        self, data: torch.Tensor | None = None, state: DistributedFockState | None = None, *, with_grad: bool = False
     ) -> DistributedFockState:
-        """Perform a forward pass of the photonic quantum circuit and return the final state.
+        """Evolve the local Fock shard, reusing its storage by default.
 
-        This method applies the ``operators`` of the photonic quantum circuit to the initial state or the given state
-        and returns the resulting state. If ``data`` is given, it is used as the input for the ``encoders``.
-        The ``data`` must be a 1D tensor. Use the same gate parameters and input list on
-        every rank. Differentiating the same photon-number loss on all ranks gives
+        Use the same gradient setting, gate parameters and input list on every rank.
+        With ``with_grad=True``, differentiating the same photon-number loss on all ranks gives
         global gradients for these shared inputs and local gradients for ``state.amps``.
-        Use ``torch.no_grad()`` for inference with trainable inputs.
 
         Args:
-            data: The input data for the ``encoders``. Default: ``None``
+            data: The 1D input tensor for the ``encoders``. Default: ``None``
             state: The initial state for the photonic quantum circuit. Default: ``None``
+            with_grad: Record this forward pass for backpropagation when PyTorch gradient
+                recording is enabled. Saved intermediate states can grow with circuit depth.
+                Default: ``False``
         """
-        if state is None:
-            self.init_state.reset()
-        else:
-            self.init_state = state
-        self.encode(data)
-        if self.hardware_model is None:
-            self.state = self.operators(self.init_state)
-        else:
-            self._validate_hardware_model(self.hardware_model)
-            if self.init_state.world_size > 1 and self.hardware_model._generator is None:
-                raise ValueError('Distributed hardware simulation requires the same HardwareModel seed on every rank.')
-            self.state = self.hardware_model(self.init_state, self.operators, self.backend, self.wires)
-        return self.state
+        with torch.set_grad_enabled(with_grad and torch.is_grad_enabled()):
+            if state is None:
+                self.init_state.reset()
+            else:
+                self.init_state = state
+            self.encode(data)
+            if self.hardware_model is None:
+                out = self.operators(self.init_state)
+            else:
+                self._validate_hardware_model(self.hardware_model)
+                if self.init_state.world_size > 1 and self.hardware_model._generator is None:
+                    raise ValueError(
+                        'Distributed hardware simulation requires the same HardwareModel seed on every rank.'
+                    )
+                out = self.hardware_model(self.init_state, self.operators, self.backend, self.wires)
+            if not torch.is_grad_enabled() and out.amps.requires_grad:
+                # An empty circuit can pass a caller's leaf through no_grad unchanged.
+                out = copy(out)
+                out._buffers = out._buffers.copy()
+                out.amps = out.amps.detach()
+            self.state = out
+            return out
 
     def measure(
         self, shots: int = 1024, with_prob: bool = False, wires: int | list[int] | None = None, block_size: int = 2**24

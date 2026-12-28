@@ -7,6 +7,13 @@ import torch.distributed as dist
 from torch.autograd.function import FunctionCtx
 
 
+def _needs_shard_grad(value: torch.Tensor) -> bool:
+    """Check both reverse-mode recording and explicit forward-mode tangents."""
+    if torch.is_grad_enabled() and value.requires_grad:
+        return True
+    return torch.autograd.forward_ad.unpack_dual(value).tangent is not None
+
+
 class _RankSum(torch.autograd.Function):
     """Sum shard contributions to a replicated output, or apply its adjoint.
 

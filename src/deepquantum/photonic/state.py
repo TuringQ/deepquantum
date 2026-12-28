@@ -11,7 +11,7 @@ from torch import nn, vmap
 
 import deepquantum.photonic as dqp
 
-from ..communication import _share_with_shards, comm_get_rank, comm_get_world_size
+from ..communication import _needs_shard_grad, _share_with_shards, comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
 from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
 from .bargmann import (
@@ -1358,21 +1358,26 @@ class DistributedFockState(nn.Module):
             self.buffer = torch.zeros_like(self.buffer)
         else:
             self.buffer.zero_()
-        amplitudes = [amp for amp, _ in self.state]
-        if self.world_size > 1 and any(isinstance(amp, torch.Tensor) for amp in amplitudes):
+        shared = None
+        if self.world_size > 1 and any(
+            isinstance(amp, torch.Tensor) and _needs_shard_grad(amp) for amp, _ in self.state
+        ):
             values = torch.stack(
-                [torch.as_tensor(amp, device=self.amps.device, dtype=self.amps.dtype).reshape(()) for amp in amplitudes]
+                [
+                    torch.as_tensor(amp, device=self.amps.device, dtype=self.amps.dtype).reshape(())
+                    for amp, _ in self.state
+                ]
             )
-            amplitudes = _share_with_shards(values)
+            shared = _share_with_shards(values)
             # Even an empty shard must contribute a zero gradient to the shared input.
-            self.amps.fill_(amplitudes[:0].sum())
+            self.amps.fill_(shared[:0].sum())
         else:
             self.amps.zero_()
-        for amp, (_, occupation) in zip(amplitudes, self.state, strict=True):
+        for i, (amp, occupation) in enumerate(self.state):
             rank = list_to_decimal(occupation[: self.nmode_global], self.cutoff)
             if self.rank == rank:
                 fock_basis = tuple(occupation[self.nmode_global :])
-                self.amps[fock_basis] = amp
+                self.amps[fock_basis] = amp if shared is None else shared[i]
 
 
 def _allocate_fock_tensor(terms: list, shape: list[int]) -> torch.Tensor:

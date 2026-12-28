@@ -637,7 +637,12 @@ def test_distributed_moments_without_process_group():
     """A single shard retains the Fock weight and the cutoff of the supplied state."""
     state = dq.DistributedFockState([(0.5, [2, 1]), (0.5j, [0, 0])], cutoff=3)
     cir = dq.DistributedQumodeCircuit(2, state)
-    cir()
+    # The trainable phase leaves photon counts unchanged. Inference reuses the local storage.
+    cir.ps(0, torch.tensor(0.35, requires_grad=True))
+    amps = state.amps
+    assert cir().amps is amps and not amps.requires_grad
+    with torch.no_grad():
+        assert not cir(with_grad=True).amps.requires_grad
     cov, mean = cir.photon_number_moments([1, 0])
     torch.testing.assert_close(mean, torch.tensor([[0.5, 1.0]]))
     torch.testing.assert_close(cov, torch.tensor([[[0.25, 0.5], [0.5, 1.0]]]))
