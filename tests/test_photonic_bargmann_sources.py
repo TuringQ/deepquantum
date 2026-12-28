@@ -221,3 +221,26 @@ def test_invalid_or_unrepresentable_native_peaks():
     with pytest.raises(ValueError, match='precision'):
         cir.float()()
     torch.testing.assert_close(cir.double()().norm(), torch.ones(1))
+
+
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_joint_source_range_and_weak_cat_cancellation(den_mat):
+    cat = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat)
+    cat.cat(0, 0.001, 0.2, p=1)
+    with pytest.raises(ValueError, match='cancellation'):
+        cat.float()()
+    state = cat.double()()
+    torch.testing.assert_close(state.norm(), torch.ones(1))
+    torch.testing.assert_close(state.to_dm().to_fock(2)[0, 1, 1].real, torch.tensor(1.0), atol=1e-10, rtol=0)
+
+    pair = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
+    theta, phi, eps = torch.tensor([1.07, 0.63, 0.05], dtype=torch.float32).double()
+    pair.gkp(0, theta, phi, epsilon=eps)
+    pair.gkp(1, 0.71, 0.48)
+    with pytest.raises(ValueError, match='joint Cat/GKP'):
+        pair.float()()
+    state = pair.double()()
+    torch.testing.assert_close(state.norm(), torch.ones(1))
+    _, density = pair.post_select_homodyne(0, 0.35)
+    reference = _comb_density(torch.tensor(0.35), theta, phi, eps, 5)
+    torch.testing.assert_close(density[0], reference, atol=1e-12, rtol=1e-10)

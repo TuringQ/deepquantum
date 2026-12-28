@@ -4375,6 +4375,8 @@ class QumodeCircuit(Operation):
 
         The Bargmann backend uses two ket terms or their four density components.
         The Bosonic backend uses four phase-space Gaussians including the coherences.
+        Use double precision for a weak odd cat. Bargmann rejects a superposition when
+        cancellation in its squared norm would cost more than half the precision.
 
         Args:
             wires: Input spatial wire
@@ -4406,7 +4408,9 @@ class QumodeCircuit(Operation):
         Bargmann uses a normalized ket of damped position peaks, or its projector. It retains
         peaks with envelope :math:`\exp[-\pi k^2\tanh(\epsilon)/2]` above the threshold, including
         at least the nearest peaks of both logical states. Gradients apply at fixed peak count.
-        Use double precision for narrow peaks. Bosonic thresholds the signed phase-space sum.
+        Use double precision for narrow peaks or multiple input combs. The joint Cat/GKP
+        preparation checks that the Gaussian factors in the trace fit the kernel precision.
+        Bosonic thresholds the signed phase-space sum.
         Use ``GKPState(...).to_bargmann()`` to preserve that specific finite expansion.
 
         Args:
