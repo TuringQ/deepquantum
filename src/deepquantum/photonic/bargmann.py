@@ -24,10 +24,10 @@ from .moments import (
     combine_factorial_moments,
     component_centered_moments,
     component_second_moments,
+    component_wick_moments,
     ladder_photon_second_moments,
     required_factorial_orders,
     single_gaussian_moments,
-    weighted_photon_wick,
     wick_moments,
 )
 from .qmath import quadrature_to_ladder
@@ -1102,10 +1102,6 @@ def _photon_number_moments(
     def eval_factorial(
         gen: BargmannPolyExp, w_eval: torch.Tensor, orders: list[tuple[int, ...]]
     ) -> dict[tuple[int, ...], torch.Tensor]:
-        if not gen.naux:
-            paired = [order + order for order in orders]
-            vals = weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
-            return {order: vals[..., idx] for idx, order in enumerate(orders)}
         result: dict[tuple[int, ...], torch.Tensor] = {}
         for order in orders:
             positions = tuple(i for i, k in enumerate(order) for _ in range(k)) + tuple(
@@ -1183,6 +1179,16 @@ def _photon_number_moments(
     # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
     # precision as the factorial moments instead of upcasting the lower-precision state weight.
     w_eval = _generating_weight(gen_eval)
+    if not gen_eval.naux:
+        return component_wick_moments(
+            gen_eval.mat_a,
+            gen_eval.vec_b,
+            gen_eval.coeff_c,
+            w_eval,
+            powers,
+            normal_ordered=normal_ordered,
+            normalize=normalize,
+        ).to(out_dtype)
     factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
     fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
     return combine_factorial_moments(

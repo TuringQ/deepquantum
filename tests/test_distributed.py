@@ -80,6 +80,80 @@ def _check_photonic_gates():
     _assert_state_matches(circuit(), reference())
 
 
+def _check_photonic_moments():
+    # The two shards have unequal weights and their sum is not one.
+    initial = [(0.25j, [0, 0, 1]), (0.5, [0, 1, 1]), (0.75, [1, 0, 0]), (0.125j, [1, 1, 1])]
+    circuit = dq.DistributedQumodeCircuit(3, initial, cutoff=2).double()
+    reference = dq.QumodeCircuit(3, initial, cutoff=2, basis=False).double()
+    state = circuit()
+    local = state.amps.requires_grad_()
+    # An empty circuit must leave a caller's differentiable shard intact.
+    assert not circuit(state=state).amps.requires_grad
+    assert circuit(state=state, with_grad=True).amps is local
+    dense = reference().requires_grad_()
+    before = local.detach().clone()
+
+    def readout(cir):
+        wires = [2, 0]
+        rows = [(0, 0), (1, 2), (3, 0), (2, 2), (0, 1), (1, 2)]
+        return (
+            *cir.photon_number_mean_var(wires),
+            *cir.photon_number_moments(wires),
+            *cir.photon_number_moments(centered=False, normalize=False),
+            *cir.photon_number_moments(wires, normal_ordered=True),
+            cir.photon_number_moments([0], powers=[(1,)], centered=True, normalize=False),
+            cir.photon_number_moments(wires, powers=rows),
+            cir.photon_number_moments(wires, powers=rows, centered=True, normalize=False),
+            cir.photon_number_moments(wires, powers=rows, normal_ordered=True),
+        )
+
+    for actual, expected in zip(readout(circuit), readout(reference), strict=True):
+        torch.testing.assert_close(actual, expected)
+        grad = torch.autograd.grad(actual.sum(), local, retain_graph=True)[0]
+        grad_ref = torch.autograd.grad(expected.sum(), dense, retain_graph=True)[0]
+        torch.testing.assert_close(grad, grad_ref.reshape(state.world_size, *local.shape)[state.rank])
+    torch.testing.assert_close(local, before)
+
+    # Empty shards take part in every reduction. Only a globally zero weight is invalid.
+    vacuum = dq.DistributedQumodeCircuit(1, 'vac', cutoff=2)
+    shard = vacuum()
+    cov, mean = vacuum.photon_number_moments()
+    assert mean.item() == cov.item() == 0
+    shard.amps.zero_()
+    with pytest.raises(ValueError, match='positive state weight'):
+        vacuum.photon_number_moments()
+    assert vacuum.photon_number_moments(powers=[(3,)], centered=True, normalize=False).item() == 0
+
+    # Initially only rank zero has support. Both ranks contribute after the first beam splitter.
+    amplitudes = torch.tensor([0.7, -0.3j, 0.15], dtype=torch.cdouble, requires_grad=True)
+    data = torch.tensor([0.37, 0.21, -0.48, 0.26], dtype=torch.double, requires_grad=True)
+    terms = [(amplitudes[0], [0, 0, 1]), (amplitudes[1], [0, 1, 0]), (amplitudes[2], [0, 1, 1])]
+    circuit = dq.DistributedQumodeCircuit(3, terms, cutoff=2)
+    reference = dq.QumodeCircuit(3, terms, cutoff=2, basis=False)
+
+    for cir in (circuit, reference):
+        cir.bs([0, 2], encode=True)
+        cir.bs([1, 2], encode=True)
+        cir.bs([0, 1], [0.29, -0.13])
+        cir.double()
+
+    def loss(cir, **kwargs):
+        cir(data, **kwargs)
+        total = sum(value.sum() for value in readout(cir))
+        cir(-data, **kwargs)
+        return total + cir.photon_number_moments([2, 0], powers=[(2, 1)], centered=True).sum()
+
+    with torch.inference_mode():
+        assert not circuit(data, with_grad=True).amps.requires_grad
+    actual, expected = loss(circuit, with_grad=True), loss(reference)
+    # The opt-in is per call. Inference must preserve both pending graphs.
+    assert not circuit(data).amps.requires_grad
+    torch.testing.assert_close(actual, expected)
+    grad = torch.autograd.grad(actual, (amplitudes, data))
+    grad_ref = torch.autograd.grad(expected, (amplitudes, data))
+    torch.testing.assert_close(grad, grad_ref)
+
+
 def _check_photonic_swaps():
     # Infer one dtype on every rank, including ranks without an occupied basis state.
     a = torch.tensor(0.6, dtype=torch.float32)
@@ -171,6 +245,10 @@ def _run_distributed(tmp_path, world_size, check):
 )
 def test_distributed(tmp_path, world_size, check):
     _run_distributed(tmp_path, world_size, check)
+
+
+def test_distributed_photonic_moments(tmp_path):
+    _run_distributed(tmp_path, 2, _check_photonic_moments)
 
 
 @pytest.mark.parametrize('world_size', [2, 4, 8])

@@ -4,11 +4,34 @@ from collections import Counter
 
 import torch
 import torch.distributed as dist
+from torch.autograd.function import FunctionCtx
 
-from ..communication import comm_exchange_arrays
+from ..communication import _needs_shard_grad, _share_with_shards, comm_exchange_arrays
 from ..distributed import _promote_distributed, get_local_targets
 from ..qmath import block_sample, decimal_to_list, evolve_state, inverse_permutation, list_to_decimal
 from .state import DistributedFockState, FockState
+
+
+class _SwapShards(torch.autograd.Function):
+    """Exchange one local mode with a rank digit. The permutation is its own adjoint."""
+
+    @staticmethod
+    def forward(amps: torch.Tensor, sizes: list[int]) -> torch.Tensor:
+        result = torch.empty_like(amps, memory_format=torch.contiguous_format)
+        dist.all_to_all_single(result, amps.contiguous(), sizes, sizes)
+        return result
+
+    @staticmethod
+    def setup_context(ctx: FunctionCtx, inputs: tuple, output: torch.Tensor) -> None:
+        ctx.sizes = inputs[1]
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return _SwapShards.apply(grad, ctx.sizes), None
+
+    @staticmethod
+    def jvp(ctx: FunctionCtx, tangent: torch.Tensor, _sizes: None) -> torch.Tensor:
+        return _SwapShards.apply(tangent, ctx.sizes)
 
 
 # The 0-th mode is the rightmost for the `target`
@@ -34,8 +57,11 @@ def local_gate(state: torch.Tensor, targets: list[int], matrix: torch.Tensor) ->
     nmode = len(shape)
     cutoff = shape[0]
     wires = [nmode - target - 1 for target in targets]
-    state[:] = evolve_state(state.unsqueeze(0), matrix, nmode, wires, cutoff).squeeze(0)
-    return state
+    out = evolve_state(state.unsqueeze(0), matrix, nmode, wires, cutoff).squeeze(0)
+    # Inference can write back directly unless the input belongs to an existing graph.
+    if not state.requires_grad and not _needs_shard_grad(out):
+        return state.copy_(out)
+    return out.contiguous()
 
 
 def local_swap_gate(state: torch.Tensor, target1: int, target2: int) -> torch.Tensor:
@@ -77,9 +103,14 @@ def dist_swap_gate(state: DistributedFockState, target1: int, target2: int) -> D
         for i in qudits:
             pair_rank = get_pair_rank(state.rank, target2_rank, i, state.cutoff, state.nmode_global)
             io_sizes[pair_rank] = 1
-        dist.all_to_all_single(state.buffer, state.amps, io_sizes, io_sizes)
-        # contiguous() may return a view of buffer; the next receive must not overwrite its own input.
-        state.amps = state.buffer.permute(inverse_permutation(pm_shape)).clone(memory_format=torch.contiguous_format)
+        inverse = inverse_permutation(pm_shape)
+        if _needs_shard_grad(state.amps):
+            exchanged = _SwapShards.apply(state.amps, io_sizes)
+            state.amps = exchanged.permute(inverse).contiguous()
+        else:
+            dist.all_to_all_single(state.buffer, state.amps, io_sizes, io_sizes)
+            # contiguous() may alias the receive buffer and let the next exchange overwrite its own input.
+            state.amps = state.buffer.permute(inverse).clone(memory_format=torch.contiguous_format)
     return state
 
 
@@ -88,6 +119,8 @@ def dist_gate(state: DistributedFockState, targets: list[int], matrix: torch.Ten
     nt = len(targets)
     assert nt <= state.nmode_local
     matrix = _promote_distributed(state, matrix)
+    if state.world_size > 1 and _needs_shard_grad(matrix):
+        matrix = _share_with_shards(matrix)
     if max(targets) < state.nmode_local:
         state.amps = local_gate(state.amps, targets, matrix)
     else:

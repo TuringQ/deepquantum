@@ -965,8 +965,9 @@ class Squeezing(SingleGate):
         r, theta = self.inputs_to_tensor([r, theta])
         sqrt = torch.sqrt(torch.arange(self.cutoff, dtype=r.dtype, device=r.device))
         sech = 1 / torch.cosh(r)
-        e_it_tanh = torch.exp(1j * theta) * torch.tanh(r)
-        e_m_it_tanh = torch.exp(-1j * theta) * torch.tanh(r)
+        phase = _times_i(theta)
+        e_it_tanh = torch.exp(phase) * torch.tanh(r)
+        e_m_it_tanh = torch.exp(-phase) * torch.tanh(r)
         tran_mat = e_it_tanh.new_zeros([self.cutoff] * 2)
         tran_mat[0, 0] = torch.sqrt(sech)
         # rank 1
@@ -1135,8 +1136,9 @@ class Squeezing2(DoubleGate):
         r, theta = self.inputs_to_tensor([r, theta])
         sqrt = torch.sqrt(torch.arange(self.cutoff, dtype=r.dtype, device=r.device))
         sech = 1 / torch.cosh(r)
-        e_it_tanh = torch.exp(1j * theta) * torch.tanh(r)
-        e_m_it_tanh = torch.exp(-1j * theta) * torch.tanh(r)
+        phase = _times_i(theta)
+        e_it_tanh = torch.exp(phase) * torch.tanh(r)
+        e_m_it_tanh = torch.exp(-phase) * torch.tanh(r)
         tran_mat = e_it_tanh.new_zeros([self.cutoff] * 4)
         tran_mat[0, 0, 0, 0] = sech
         # rank 2
