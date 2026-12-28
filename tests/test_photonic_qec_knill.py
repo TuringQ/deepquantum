@@ -199,12 +199,16 @@ def test_squeezed_spectator_across_rounds(recovery, spectator):
 @pytest.mark.parametrize('device', DEVICES)
 def test_mixed_precision_after_mode_swap(device, spectator):
     joint = join_modes(dqp.BosonicState('vac', nmode=3).double(), spectator).to(device)
+    joint.load_state_dict({'mean': joint.mean.clone()}, strict=False)
+    ec = qec.KnillGKP(0, 1, 2)
     prep = dqp.QumodeCircuit(4, joint)
     prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
     dtypes = (torch.double, torch.double, torch.float, torch.double)
     with torch.random.fork_rng(devices=[joint.cov.device] if joint.cov.is_cuda else []):
-        out, _ = qec.KnillGKP(0, 1, 2)(prep(), covariance_dtypes=dtypes)
-    torch.testing.assert_close(out.cov[..., ::2, ::2], spectator.cov.to(out.cov))
+        before, _ = ec(joint)
+        out, _ = ec(prep(), covariance_dtypes=dtypes)
+    torch.testing.assert_close(before.cov[..., 1::2, 1::2], spectator.cov.to(out.cov))
+    torch.testing.assert_close(out.cov[..., ::2, ::2], before.cov[..., 1::2, 1::2])
 
 
 def test_conditional_moments_under_displacement_and_squeezing():
@@ -231,13 +235,13 @@ def test_conditional_moments_under_displacement_and_squeezing():
 def test_zero_weight_outlier_preserves_conditional_state():
     torch.set_default_dtype(torch.float32)
     state = prepare_gkp('0', epsilon=1.2)
-    mean = torch.cat([torch.full_like(state.mean[:, :1], 1e4), state.mean], dim=1)
+    mean = torch.cat([torch.full_like(state.mean[:, :1], 1e20), state.mean], dim=1)
     weight = torch.cat([torch.zeros_like(state.weight[:, :1]), state.weight], dim=1)
     for shift in (0, -1):
         padded = dqp.BosonicState([state.cov, mean.roll(shift, 1), weight.roll(shift, 1)])
         joint = join_modes(dqp.BosonicState('vac', nmode=2), padded)
-        out, _ = qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.zeros(2))
-        _check_state(out, (padded.cov, padded.mean, padded.weight), torch.float32)
+        out, _ = qec.KnillGKP(0, 1, 2, recovery='active')._run(joint, samples=torch.ones(2))
+        _check_state(out, (padded.cov, padded.mean + SPACING, padded.weight), torch.float32)
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -482,6 +486,8 @@ def test_knill_output_uncertainty():
 @pytest.mark.parametrize(
     'dtype,qq,pp,qp,skew',
     [
+        (torch.float16, 0.49, 0.5, 0.0, 0),
+        (torch.bfloat16, 0.49, 0.5, 0.0, 0),
         (torch.float32, 1000.0, 1000.0, 1000.0, 0),
         (torch.float32, 1457.0, 1802.0, 1620.34375, 0),
         *((torch.float64, 2**25 + 0.59375, 2**25 - 0.59375, 2**25 - 2**-27, d) for d in (0, 2**-27, -(2**-27))),
@@ -499,7 +505,7 @@ def test_knill_correlated_output_uncertainty(dtype, qq, pp, qp, skew):
         ec._run(state, samples=cov.new_zeros(2))
     cov[2, 2] += 1 / pp  # Raise the determinant by one without removing the strong correlation.
     out, _ = ec._run(state, samples=cov.new_zeros(2))
-    torch.testing.assert_close(out.cov[0, 0], cov[2::3, 2::3])
+    torch.testing.assert_close(out.cov[0, 0], cov[2::3, 2::3].to(torch.promote_types(dtype, torch.float32)))
 
 
 def test_fp64_covariance_is_independent_of_reused_weights():

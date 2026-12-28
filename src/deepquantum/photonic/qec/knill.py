@@ -14,7 +14,7 @@ from ..measurement import Homodyne
 from ..moments import gaussian_marginal
 from ..qmath import align_shape
 from ..state import BosonicState
-from .gkp import _check_calibration, _nearest_grid, gkp_decode
+from .gkp import _check_calibration, _decode_grid
 from .resources.product import (
     _check_size,
     _covariance_dtypes,
@@ -91,22 +91,21 @@ def _condition_bell(
     n = cov.shape[-1] // 2
     cir = QumodeCircuit(n, 'vac', backend='bosonic')
     cir.bs([data, a1], inputs=cov.new_tensor([math.pi / 4, 0.0]))
-    angles = (cov.new_tensor(0.0), cov.new_tensor(math.pi / 2))
-    if samples is None:
-        cir.homodyne(data, phi=angles[0])
-        cir.homodyne(a1, phi=angles[1])
-        state = cir(state=joint)
-        raw = cir.measure_homodyne(shots=1)
-        _check_bell_density(state, data, a1, raw)
-        return raw.clone(), cir.state_measured
-    if samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all():
+    if samples is not None and (samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all()):
         raise ValueError('Expected two finite real Bell samples')
-    raw = samples.to(cov)
-    state = cir(state=joint)
+    state = conditioned = cir(state=joint)
+    readings = []
+    for i, (wire, angle) in enumerate(((data, 0.0), (a1, math.pi / 2))):
+        homodyne = Homodyne(cov.new_tensor(angle), nmode=n, wires=wire)
+        sample = None if samples is None else samples[i]
+        conditioned = homodyne(align_shape(*conditioned), samples=sample)
+        if cov.shape[1] == 1 and conditioned[0].shape[1] > 1:
+            # Conditioning preserves a shared covariance. Release the expanded storage.
+            conditioned[0] = conditioned[0][:, :1].clone()
+        readings.append(homodyne.samples)
+    raw = torch.cat(readings, dim=-1)[0]
     _check_bell_density(state, data, a1, raw)
-    after_q = Homodyne(angles[0], nmode=n, wires=data)(align_shape(*state), samples=raw[0])
-    conditioned = Homodyne(angles[1], nmode=n, wires=a1)(after_q, samples=raw[1])
-    return raw.clone(), conditioned
+    return raw, conditioned
 
 
 def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -117,12 +116,10 @@ def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch
         if raw.dtype == torch.double or raw.device.type == 'mps' or scale * eps >= spacing / 2:
             raise ValueError('Bell peak parity cannot be resolved at this precision')
         raw = raw.double()
-    decoded = gkp_decode(raw * math.sqrt(2), spacing)
-    peak, _, resolved = _nearest_grid(decoded.samples, decoded.samples.new_tensor(spacing))
-    if not resolved.all():
-        raise ValueError('Bell peak parity cannot be resolved at this precision')
+    values = raw * math.sqrt(2)
+    peak, syndrome = _decode_grid(values, values.new_tensor(spacing), require_peak=True)
     idx = peak.long()
-    return decoded.samples, decoded.syndrome, idx, idx.remainder(2)
+    return values, syndrome, idx, idx.remainder(2)
 
 
 class KnillGKP(nn.Module):
@@ -206,10 +203,11 @@ class KnillGKP(nn.Module):
                 with batch size one.
             covariance_dtypes: Source precision per input wire for covariance checks only.
                 Unmodified QEC states retain this through products and conditioning.
-                Tensor lists and states restored via ``load_state_dict`` default to the
-                current covariance dtype. After promotion, mode mixing or manual edits,
-                pass the least precise contributing dtype (``torch.float32`` or
-                ``torch.float64``) for each wire in the resulting order.
+                Tensor lists and covariances loaded via ``load_state_dict`` default to the
+                current covariance dtype. Checks use at least float32 precision.
+                After promotion, mode mixing or manual edits, pass the least precise
+                contributing dtype (``torch.float32`` or ``torch.float64``) for each
+                wire in the resulting order.
 
         Returns:
             The surviving ``BosonicState`` and ``KnillRecord`` (importable from
@@ -283,8 +281,6 @@ class KnillGKP(nn.Module):
 
         keep = [w for w in range(n) if w not in (data, a1)]
         cov, mean, weight = conditioned
-        if state.cov.shape[1] == 1:
-            cov = cov[:, :1]
         cov, mean = gaussian_marginal([cov, mean], keep)
         out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
         variances = state.cov.detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n))
@@ -299,11 +295,12 @@ class KnillGKP(nn.Module):
             axes = slice(new_wire, None, out.nmode)
             shift[axes, 0] = displacement
             mean = out.mean + shift
-            # Check the realized q and p shifts on every component of the output arm.
+            # Only components with nonzero posterior weight contribute to recovery.
             applied = mean[..., axes, 0].real - out.mean[..., axes, 0].real
-            if not torch.allclose(applied, displacement, rtol=math.sqrt(torch.finfo(out.cov.dtype).eps), atol=0):
+            accurate = torch.isclose(applied, displacement, rtol=math.sqrt(torch.finfo(out.cov.dtype).eps), atol=0)
+            if not (accurate | (out.weight[..., None] == 0)).all():
                 raise ValueError('Active displacement cannot be represented at this precision')
-            out = BosonicState([out.cov, mean, out.weight], cutoff=out.cutoff)
+            out.mean = mean
             delta = torch.zeros_like(parity)
         else:
             displacement = out.cov.new_zeros(2)

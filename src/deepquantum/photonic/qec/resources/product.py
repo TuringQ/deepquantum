@@ -85,20 +85,21 @@ def _covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...] | No
         or any(dt not in (torch.float32, torch.float64) for dt in dtypes)
     ):
         raise ValueError('Expected one float32 or float64 covariance dtype per input wire')
-    if dtypes is None or state.cov.dtype != torch.float64:
-        return (state.cov.dtype,) * state.nmode
-    return dtypes
+    if dtypes is not None and state.cov.dtype == torch.float64:
+        return dtypes
+    # Half precision would allow percent-level violations of the uncertainty bound.
+    return (torch.promote_types(state.cov.dtype, torch.float32),) * state.nmode
 
 
-def _clear_covariance_dtypes(state: BosonicState, _keys) -> None:
-    # A native state dict supplies new tensors without their preparation history.
-    state._qec_covariance_dtypes = None
+def _clear_covariance_dtypes(state: BosonicState, state_dict: dict, prefix: str, *_) -> None:
+    if prefix + 'cov' in state_dict:
+        state._qec_covariance_dtypes = None
 
 
 def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...]) -> None:
     if any(dtype != torch.float64 for dtype in dtypes):
         state._qec_covariance_dtypes = dtypes
-        state.register_load_state_dict_post_hook(_clear_covariance_dtypes)
+        state.register_load_state_dict_pre_hook(_clear_covariance_dtypes)
 
 
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:

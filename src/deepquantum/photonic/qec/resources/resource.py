@@ -29,7 +29,8 @@ def _check_moments(
     delta = mean - center
     # Keep a shared covariance out of the cancelling signed sum.
     base = cov[0] if len(cov) == 1 else (weights[:, None, None] * cov).sum(0)
-    moment = base + (weights[:, None, None] * (delta[:, :, None] * delta[:, None, :])).sum(0)
+    # Weight first so a distant zero-weight component cannot overflow on squaring.
+    moment = base + (weights[:, None, None] * delta[:, :, None] * delta[:, None, :]).sum(0)
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
