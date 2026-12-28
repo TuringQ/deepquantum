@@ -1259,6 +1259,28 @@ def test_double_thermal_overflow_preserves_reverse_and_forward_derivatives(backe
     torch.testing.assert_close(torch.autograd.grad(slope, x)[0], 36 * x + 12)
 
 
+def test_thermal_moment_with_stirling_coefficients_larger_than_double():
+    # S(250, 60) exceeds float64. The dim sample's moment and the bright
+    # sample's second-moment derivative both fit.
+    n = torch.tensor([0.001, 1e307], dtype=torch.double, requires_grad=True)
+    occupation = torch.stack([n, torch.zeros_like(n)], -1)
+    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    cov = vacuum * (1 + 2 * occupation[..., None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 2, 2, 1, dtype=torch.cdouble)
+    weights = n.new_full((2, 2), 0.5)
+    values = photon_number_moments_bosonic(cov, mean, weights, [0], powers=[(250,), (2,)])
+
+    # Sum the geometric photon-count law in log space to avoid constructing m**250.
+    m = torch.arange(1, 257, dtype=n.dtype)
+    log_terms = 250 * m.log() + m * (n[0].log() - n[0].log1p())
+    expected = 0.5 * log_terms.exp().sum() / (1 + n[0])
+    torch.testing.assert_close(values[0, 0], expected, rtol=1e-10, atol=0)
+    assert values[1].isposinf().all()
+    grad = torch.autograd.grad(values[0, 0], n, retain_graph=True)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(expected.sum(), n)[0], rtol=1e-10, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(values[:, 1].sum(), n)[0], 2 * n + 0.5)
+
+
 @pytest.mark.parametrize('device', _cpu_mps)
 def test_thermal_second_moment_with_extreme_component_weights(device):
     """The second moment can fit even if a component overflows before weighting."""

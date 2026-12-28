@@ -388,6 +388,7 @@ def _moment_shifts(
     *,
     balance: bool = False,
     centered: bool = False,
+    ladder_shift: int = 0,
 ) -> torch.Tensor | None:
     """Choose a power of two per mode when even a double precision recurrence could overflow.
 
@@ -400,7 +401,7 @@ def _moment_shifts(
     pair = mat_a.detach().abs().amax(-1).sqrt() * math.sqrt(2 * order - 1)
     bound = vec_b.detach().abs() + pair
     limit = 320 / order
-    risk = bound.amax() > 2.0**limit
+    risk = bound.amax() > 2.0 ** (limit - ladder_shift)
     if weight is not None:
         risk = risk | (weight.detach().abs().amax() > 2.0**256)
     with _validation_values(risk) as (values, _):
@@ -410,6 +411,8 @@ def _moment_shifts(
     # In a joint factorial moment one mode can compensate another. Bound
     # growth and attenuation separately before forming their product.
     logs = per_mode.masked_fill(per_mode == 0, 1).log2()
+    if ladder_shift:
+        logs = (logs + ladder_shift).masked_fill(per_mode == 0, 0)
     if centered:
         # A connected cumulant contains at most two displacement factors.
         # For a coherent state the variance grows as |alpha|**2, not |alpha|**4.
@@ -719,16 +722,58 @@ def photon_number_moments_bosonic(
 
 
 @lru_cache(maxsize=32)
-def _stirling_rows(degrees: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-    """Build the requested positive-order rows without caching device tensors."""
-    if not min(degrees):
-        return ()
+def _stirling_rows(degrees: tuple[int, ...]) -> tuple[tuple[tuple[int, ...], ...], bool]:
+    """Cache the requested integer rows and flag coefficients that need scaling."""
     order = max(degrees)
     table = stirling_second(order)
-    if max(table[order]) > torch.finfo(torch.double).max:
-        # The scalar path can skip unrepresentable coefficients on zero terms.
-        return ()
-    return tuple(tuple(table[k][1:]) + (0,) * (order - k) for k in degrees)
+    # A large coefficient and a large Wick adjoint may overflow together.
+    if max(table[order]) > 2**512:
+        return tuple(tuple(table[k]) for k in degrees), True
+    if not min(degrees):
+        return (), False
+    return tuple(tuple(table[k][1:]) + (0,) * (order - k) for k in degrees), False
+
+
+def _scaled_stirling_marginal(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    coeff: torch.Tensor,
+    normalizer: torch.Tensor | None,
+    rows: tuple[tuple[int, ...], ...],
+    with_reference: bool,
+) -> torch.Tensor:
+    """Move excess bits of a Stirling coefficient into the corresponding Wick factors."""
+    # F_j(s² A, s b) = s**(2j) F_j(A, b). Split before converting the
+    # integer to double, which would overflow starting at order 220.
+    groups = {}
+    for i, row in enumerate(rows):
+        for j, c in enumerate(row):
+            if c:
+                # Reserve 24 exponent bits for accumulation and derivatives.
+                excess = max(0, c.bit_length() - 1000)
+                shift = math.ceil(excess / (2 * j)) if excess else 0
+                factor = c / (1 << (2 * j * shift))
+                groups.setdefault(shift, {}).setdefault(j, []).append((i, factor))
+    # Keep the coefficient independent of the normalizer in the local VJP.
+    coeff = coeff.view_as(coeff)
+    terms = [[] for _ in rows]
+    for shift, columns in groups.items():
+        values = weighted_photon_wick(
+            mat_a,
+            vec_b,
+            [(j, j) for j in columns],
+            coeff,
+            normal_ordered=False,
+            with_reference=with_reference,
+            normalizer=normalizer,
+            ladder_shift=shift,
+        )
+        factors = values[:, -1] if with_reference else values.sum(1)
+        for value, entries in zip(factors.real.unbind(-1), columns.values(), strict=True):
+            for i, factor in entries:
+                terms[i].append(value * factor)
+    result = torch.stack([torch.stack(row, -1).sum(-1) for row in terms], -1)
+    return _large_moment_grad(result, mat_a, vec_b, coeff, normalizer)
 
 
 def component_wick_moments(
@@ -750,7 +795,12 @@ def component_wick_moments(
         degrees = tuple(row[0] for row in powers)
         # For a handful of terms the transfer to MPS costs more than the scalar sums.
         if mat_a.device.type != 'mps' or sum(degrees) > 5:
-            rows = _stirling_rows(degrees)
+            rows, scaled = _stirling_rows(degrees)
+            if scaled:
+                check_moment_weight(weight, normalize)
+                return _scaled_stirling_marginal(
+                    mat_a, vec_b, coeff, weight if normalize else None, rows, with_reference
+                ).to(weight.real.dtype)
     if rows:
         orders = [(j,) for j in range(1, len(rows[0]) + 1)]
     else:
@@ -1740,6 +1790,7 @@ def weighted_photon_wick(
     normal_ordered: bool = True,
     with_reference: bool = False,
     normalizer: torch.Tensor | None = None,
+    ladder_shift: int = 0,
 ) -> torch.Tensor:
     """Compute weighted photon-number factorial moments by Wick recursion.
 
@@ -1747,25 +1798,55 @@ def weighted_photon_wick(
     operators. Set ``normal_ordered=False`` when preparing a table for ordinary moments.
     For a double-precision component table, apply ``normalizer`` before restoring the
     scale of each term. A late division can introduce a zero times an overflowing numerator
-    in the derivative of the normalizer.
+    in the derivative of the normalizer. For very large Stirling coefficients,
+    ``ladder_shift`` moves a power of two into each ladder variable before the recurrence.
     """
     degree = max(map(sum, paired))
     if mat_a.device.type != 'mps':
         mat_a, vec_b = mat_a.cdouble(), vec_b.cdouble()
         batch = vec_b.shape[0] if with_reference else math.prod(vec_b.shape[:-1])
-        shifts = _moment_shifts(mat_a, vec_b, degree // 2, batch, weight, balance=True)
+        shifts = _moment_shifts(mat_a, vec_b, degree // 2, batch, weight, balance=True, ladder_shift=ladder_shift)
         if shifts is not None:
+            # A shift chosen for a high order can put the second moment's
+            # adjoint outside double even when its derivative is finite.
+            if len(paired[0]) == 2 and degree > 4 and min(paired)[0] <= 2:
+                with _validation_values(shifts) as (values, _):
+                    separate = bool((values > 1000).any())
+                if separate:
+                    columns = {}
+                    for low in (True, False):
+                        orders = [row for row in paired if (row[0] <= 2) == low]
+                        part = weighted_photon_wick(
+                            mat_a,
+                            vec_b,
+                            orders,
+                            weight,
+                            with_reference=with_reference,
+                            normalizer=normalizer,
+                            ladder_shift=ladder_shift,
+                        )
+                        columns.update(zip(orders, part.unbind(-1), strict=True))
+                    return torch.stack([columns[row] for row in paired], -1)
             # The normalizer may depend on the original weight. Give the local
             # derivative distinct inputs so this dependency is traversed once.
             if weight is not None:
                 weight = weight.view_as(weight)
             sources = mat_a, vec_b, weight, normalizer
             shifts = shifts[:, None] if with_reference else shifts.reshape(*vec_b.shape[:-1], -1)
-            scale = torch.exp2(-0.5 * shifts)
+            # Combine the shifts before multiplication so even an extremely
+            # bright component cannot overflow while rescaling the ladder variables.
+            scale = torch.exp2(ladder_shift - 0.5 * shifts) if ladder_shift else torch.exp2(-0.5 * shifts)
             scale = torch.cat([scale, scale], -1)
             mat_a = mat_a * scale.unsqueeze(-1) * scale.unsqueeze(-2)
             vec_b = vec_b * scale
-        seed = weight if shifts is None or with_reference else None
+        elif ladder_shift:
+            scale = 2.0**ladder_shift
+            mat_a, vec_b = mat_a * scale * scale, vec_b * scale
+        seed = weight
+        if shifts is not None and not with_reference and weight is not None:
+            # Restore the original weight later, but retain the balanced
+            # single-mode recursion (linear rather than triangular storage).
+            seed = vec_b.new_ones(vec_b.shape[:-1])
         values = wick_moments(mat_a, vec_b, paired, weight=seed, with_reference=with_reference)
         if shifts is None:
             return values if normalizer is None else values / normalizer[:, None, None]
