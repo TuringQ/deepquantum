@@ -23,9 +23,7 @@ from .resources.product import (
     _uses_tf32,
     _validate_budget,
 )
-from .resources.resource import _MAX_AMP_CUTOFF, _check_moments, _weight_roundoff
-
-_BLOCK_SIZE = 65_536
+from .resources.resource import _BLOCK_SIZE, _MAX_AMP_CUTOFF, _check_moments, _weight_roundoff
 
 
 class KnillMeasurementError(ValueError):
@@ -99,7 +97,7 @@ def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tens
 
 def _index_centers(mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Group identical centers without sorting a whole repeated product grid on CPU."""
-    if mean.device.type == 'cpu':
+    if mean.device.type == 'cpu' and len(mean) > _BLOCK_SIZE:
         centers = torch.unique(mean[:_BLOCK_SIZE])
         index = torch.searchsorted(centers, mean.contiguous()).clamp_max_(len(centers) - 1)
         if torch.equal(centers[index], mean):
@@ -120,8 +118,29 @@ def _merge_grid(q: torch.Tensor, p: torch.Tensor, weight: torch.Tensor) -> tuple
     return x[rows], y[cols], grid[rows, cols]
 
 
+def _interval_mass(edges: torch.Tensor, mean: torch.Tensor, sigma: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Integrate each Gaussian before summing, with a bounded CDF workspace."""
+    mass = edges.new_zeros(len(edges) - 1)
+    scale = torch.zeros_like(mass)
+    block_size = 2**20 // len(edges)
+    sigma = sigma * math.sqrt(2)
+    for start in range(0, len(weight), block_size):
+        block = slice(start, start + block_size)
+        std = sigma if len(sigma) == 1 else sigma[block]
+        z = (edges[:, None] - mean[block]).div_(std)
+        # The constant term in the normal CDF cancels between endpoints.
+        terms = z.erf_().diff(dim=0).mul_(weight[block] * 0.5)
+        mass += terms.sum(1)
+        scale += terms.abs_().sum(1)
+    # The largest decrease of the cumulative mass covers every contiguous interval.
+    cdf = nn.functional.pad((mass - _weight_roundoff(scale)).cumsum(0), (1, 0))
+    if not (cdf.cummax(0).values - cdf).amax() <= _MAX_AMP_CUTOFF:
+        raise ValueError('Negative or unresolved quadrature probability. Reduce amp_cutoff or increase precision')
+    return mass
+
+
 def _check_marginal(mean: torch.Tensor, variance: torch.Tensor, weight: torch.Tensor, center: torch.Tensor) -> None:
-    """Integrate signed Gaussian bins where negative components have appreciable support."""
+    """Check the negative components' support and refine local probability minima."""
     dtype = weight.dtype
     if len(variance) == 1:
         mean, index = torch.unique(mean, return_inverse=True)
@@ -137,35 +156,35 @@ def _check_marginal(mean: torch.Tensor, variance: torch.Tensor, weight: torch.Te
     widths = sigma if len(sigma) == 1 else sigma[negative]
     # Each one-sided Gaussian tail beyond eight standard deviations is below 1e-15.
     lo, hi = (centers - 8 * widths).amin(), (centers + 8 * widths).amax()
-    # Include midpoints to resolve narrow negative lobes near bin boundaries.
+    # Start with the Gaussian widths and refine the troughs separately.
     quarter = math.sqrt(dqp.hbar / (4 * dqp.kappa**2)) / 4
     step = (widths.amin() / 2).clamp_max(quarter)
-    bins = 2 * int(((hi - lo) / step).ceil().clamp(2, 256))
+    bins = int(((hi - lo) / step).ceil().clamp(2, 256))
     edges = torch.linspace(0, 1, bins + 1, dtype=dtype, device=mean.device) * (hi - lo) + lo
-    if bins == 512:
+    if bins == 256:
         # Keep central resolution even for widely separated peaks.
         inner = torch.arange(-40, 41, device=mean.device, dtype=dtype) * (quarter / 2)
         edges = torch.cat([edges, inner]).sort().values
-    mass = edges.new_zeros(len(edges) - 1)
-    scale = torch.zeros_like(mass)
-    # Bound the CDF workspace for grids with distinct centers or different variances.
-    block_size = 2**20 // len(edges)
-    for start in range(0, len(weight), block_size):
-        block = slice(start, start + block_size)
-        std = sigma if len(sigma) == 1 else sigma[block]
-        z = (edges[:, None] - mean[block]) / std
-        z.masked_fill_(weight[block] == 0, 0)
-        terms = torch.special.ndtr(z).diff(dim=0) * weight[block]
-        mass += terms.sum(1)
-        scale += terms.abs().sum(1)
-    # A negative interval can straddle bin boundaries. Check all contiguous runs in linear time.
-    cdf = nn.functional.pad((mass - _weight_roundoff(scale)).cumsum(0), (1, 0))
-    if not (cdf.cummax(0).values - cdf).amax() <= _MAX_AMP_CUTOFF:
-        raise ValueError('Negative or unresolved quadrature probability. Reduce amp_cutoff or increase precision')
+    mass = _interval_mass(edges, mean, sigma, weight)
+    # Adjacent positive bins can hide a narrow negative lobe across their common edge.
+    widths = edges.diff().clamp_min(torch.finfo(dtype).tiny)
+    density = mass / widths
+    minima = (density[1:-1] <= density[:-2]) & (density[1:-1] < density[2:])
+    # Use the local curvature to skip flat tails and well-resolved positive valleys.
+    curvature = density[:-2] + density[2:] - 2 * density[1:-1]
+    minima &= (curvature > 4 * density[1:-1]) & (curvature * widths[1:-1] > _MAX_AMP_CUTOFF)
+    idx = minima.nonzero().flatten()
+    if len(idx):
+        mid = (edges[1:] + edges[:-1]) / 2
+        grid = torch.linspace(0, 1, 65, dtype=dtype, device=mean.device)
+        fine = torch.lerp(mid[idx, None], mid[idx + 2, None], grid)
+        _interval_mass(fine.flatten().sort().values, mean, sigma, weight)
 
 
 @torch.no_grad()
-def _check_logical_output(state: BosonicState, wire: int, spacing: float, center: torch.Tensor | None) -> None:
+def _check_logical_output(
+    state: BosonicState, wire: int, spacing: float, moments: tuple[torch.Tensor, torch.Tensor], high_risk: bool
+) -> None:
     """Check logical characteristics and, when needed, real quadrature probabilities."""
     axes = slice(wire, None, state.nmode)
     cov = state.cov[0, :, axes, axes]
@@ -195,24 +214,36 @@ def _check_logical_output(state: BosonicState, wire: int, spacing: float, center
     if not bound <= (1 + 64 * torch.finfo(weight.dtype).eps) ** 2:
         raise ValueError('Unphysical logical characteristic function. Reduce amp_cutoff')
     # Real Gaussian CDFs apply only when all contributing centers are real.
-    if center is not None and (weight.real < 0).any() and not ((weight != 0) & mean.imag.any(-1)).any():
-        dtype = torch.float64 if mean.device.type != 'mps' else cov.dtype
-        q, p = mean.real.unbind(-1)
-        w = weight.real.to(dtype)
-        if len(cov) > 1 and torch.equal(cov, cov[:1].expand_as(cov)):
-            cov = cov[:1]
-        if len(cov) == 1 and len(w) > _BLOCK_SIZE:
-            q, p, w = _merge_grid(q, p, w)
-        _check_marginal(q, cov[:, 0, 0], w, center[0])
-        _check_marginal(p, cov[:, 1, 1], w, center[1])
-        cov, center = cov.to(dtype), center.to(dtype)
-        trace = cov[:, 0, 0] + cov[:, 1, 1]
-        cross = cov[:, 0, 1] + cov[:, 1, 0]
-        q = q.to(dtype)
-        for sign in (-1, 1):
-            mu = torch.add(q, p, alpha=sign) / math.sqrt(2)
-            offset = (center[0] + sign * center[1]) / math.sqrt(2)
-            _check_marginal(mu, (trace + sign * cross) / 2, w, offset)
+    if not (weight.real < 0).any() or ((weight != 0) & mean.imag.any(-1)).any():
+        return
+    dtype = torch.float64 if mean.device.type != 'mps' else cov.dtype
+    center, moment = moments
+    q, p = mean.real.unbind(-1)
+    w = weight.real.to(dtype)
+    if len(cov) > 1 and torch.equal(cov, cov[:1].expand_as(cov)):
+        cov = cov[:1]
+    if len(cov) == 1:
+        q, p, w = _merge_grid(q, p, w)
+    else:
+        keep = w != 0
+        q, p, cov, w = q[keep], p[keep], cov[keep], w[keep]
+    _check_marginal(q, cov[:, 0, 0], w, center[0])
+    _check_marginal(p, cov[:, 1, 1], w, center[1])
+    cov, center = cov.to(dtype), center.to(dtype)
+    diagonal = math.sqrt(0.5)
+    directions = [(diagonal, diagonal), (diagonal, -diagonal)]
+    if high_risk:
+        # Probe both principal axes of the full mixture and subdivide each 45-degree sector.
+        (a, b), (c, d) = moment.tolist()
+        principal = 0.5 * math.atan2(b + c, a - d)
+        angles = [principal, principal + math.pi / 2]
+        angles.extend((i + f) * math.pi / 4 for i in range(4) for f in (1 / 3, 1 / 2, 2 / 3))
+        directions.extend((math.cos(t), math.sin(t)) for t in angles)
+    q, p = q.to(dtype), p.to(dtype)
+    cross = cov[:, 0, 1] + cov[:, 1, 0]
+    for x, y in directions:
+        var = x * x * cov[:, 0, 0] + y * y * cov[:, 1, 1] + x * y * cross
+        _check_marginal(x * q + y * p, var, w, x * center[0] + y * center[1])
 
 
 def _condition_bell(
@@ -267,12 +298,11 @@ class KnillGKP(nn.Module):
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes
     and either diagonal must sum to at most one. Other spacings use individual
-    bounds only. When cancellation or low likelihood can amplify truncation,
-    signed grids with real centers are also checked for negative probabilities
-    along q, p and both 45-degree diagonals. The check integrates adjacent
-    bins over the negative components' Gaussian tails and tests for decreases
-    in the cumulative probability across any number of bins.
-    These checks cannot certify positivity.
+    bounds only. Signed grids with real centers are checked along q, p and
+    both diagonals. When conditioning can amplify truncation, the check also
+    probes the output covariance's principal axes and intermediate angles.
+    It refines local minima and tests cumulative probability drops against
+    1e-5 on the sampled intervals. These finite checks cannot certify positivity.
     Discarding failures and resampling biases the distribution of outcomes.
 
     Args:
@@ -441,14 +471,14 @@ class KnillGKP(nn.Module):
                 mass = weight.detach().abs()
                 variances *= (mass / mass.sum())[..., None]
             input_scales = variances.sum((0, 1)).tolist()
-            centers = [
+            moments = [
                 _check_moments(out, wire, source_dtypes[original], input_scales[original])
                 for wire, original in enumerate(keep)
             ]
             new_wire = keep.index(a2)
             # Use absolute input mass to account for cancellation as well as rare readings.
-            check_marginals = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum
-            _check_logical_output(out, new_wire, spacing, centers[new_wire] if check_marginals else None)
+            high_risk = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum
+            _check_logical_output(out, new_wire, spacing, moments[new_wire], bool(high_risk))
             active = recovery == 'active'
             if active:
                 displacement = parity.to(out.cov) * spacing

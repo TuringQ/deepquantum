@@ -37,8 +37,10 @@ def bell_dtype(request):
     return request.param
 
 
-def _input(label, method, epsilon=0.5):
-    return join_modes(prepare_gkp(label, epsilon=epsilon), gkp_bell(method=method, epsilon=epsilon))
+def _input(label, method, epsilon=0.5, *, bell_epsilon=None, **options):
+    data = prepare_gkp(label, epsilon=epsilon, **options)
+    bell = gkp_bell(method=method, epsilon=epsilon if bell_epsilon is None else bell_epsilon, **options)
+    return join_modes(data, bell)
 
 
 def _coarse_input(label, epsilon, threshold):
@@ -495,27 +497,28 @@ def test_knill_rare_reading_under_truncation(bell_dtype):
         with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
             ec._run(joint, samples=raw)
         torch.testing.assert_close(exc.value.raw_samples, raw)
-        opts = dict(epsilon=0.5, amp_cutoff=cutoff)
-        fine = join_modes(prepare_gkp('0', **opts), gkp_bell(**opts))
+        fine = _input('0', 'qunaught_bs', amp_cutoff=cutoff)
         out, _ = ec._run(fine, samples=raw)
         assert _bin_mass(out, axis, edges).item() > 0
 
 
 @pytest.mark.parametrize(
-    'method,data_eps,bell_eps,cutoff,readings,axis,edges',
+    'method,label,data_eps,bell_eps,cutoff,readings,axis,edges',
     [
-        ('qunaught_bs', 0.5, 0.5, 1e-7, [3.4, 5.0], (1, 0), [5.06, 6.16]),  # Spans several bins.
-        ('qunaught_bs', 0.8, 0.8, 1e-5, [3.85, 3.55], (0, 1), [1.44, 1.63]),
-        ('controlled', 0.5, 0.5, 1e-5, [2.1, 3.3], (1, 1), [0.75, 1.0]),
-        ('controlled', 0.5, 0.8, 1e-5, [4.125, 5.25], (1, -1), [-1.0, -0.5]),
+        ('qunaught_bs', '0', 0.5, 0.5, 1e-7, [3.4, 5.0], (1, 0), [5.06, 6.16]),  # Spans several bins.
+        ('qunaught_bs', '0', 0.8, 0.8, 1e-5, [3.85, 3.55], (0, 1), [1.44, 1.63]),
+        ('qunaught_bs', '0', 0.32, 0.65, 1e-5, [2.75, 0.0], (0, 1), [2.73, 3.43]),
+        ('qunaught_bs', '0', 0.5, 0.8, 1e-5, [5.125, 4.625], (math.sqrt(2) - 1, 1), [-0.73, 0.73]),
+        ('qunaught_bs', '0', 0.32, 0.65, 1e-5, [-3.01907, 2.23794], (1, math.sqrt(3)), [3.74, 4.31]),
+        ('qunaught_bs', (1.14, 0.7), 0.65, 0.65, 1e-5, [2.0, 2.5], (1, 1), [1.19, 1.29]),
+        ('qunaught_bs', (1.14, 0.7), 0.65, 0.65, 1e-5, [3.050003, -1.81813], (math.sqrt(2) - 1, 1), [-1.54, -1.48]),
+        ('controlled', '0', 0.5, 0.5, 1e-5, [2.1, 3.3], (1, 1), [0.75, 1.0]),
+        ('controlled', '0', 0.5, 0.8, 1e-5, [4.125, 5.25], (1, -1), [-1.0, -0.5]),
     ],
 )
-def test_knill_negative_intervals(method, data_eps, bell_eps, cutoff, readings, axis, edges):
+def test_knill_negative_intervals(method, label, data_eps, bell_eps, cutoff, readings, axis, edges):
     dqp.set_hbar(2.0)
-    state = join_modes(
-        prepare_gkp('0', epsilon=data_eps, amp_cutoff=cutoff),
-        gkp_bell(method=method, epsilon=bell_eps, amp_cutoff=cutoff),
-    )
+    state = _input(label, method, data_eps, bell_epsilon=bell_eps, amp_cutoff=cutoff)
     raw = torch.tensor(readings)
     expected, _ = _conditional_reference(state, 0, 1, [2], raw)
     assert _bin_mass(dqp.BosonicState(list(expected)), axis, edges).item() < -1e-5
@@ -536,27 +539,43 @@ def test_knill_negative_tail_and_cancellation():
         ec._run(_input('1', 'qunaught_bs', 0.22), samples=torch.tensor([6.8, 2.7]))
     torch.set_default_dtype(torch.float32)
     raw = torch.tensor([0.0, 4.56])
-    joint = join_modes(prepare_gkp('1', epsilon=1.4), gkp_bell(epsilon=0.8))
+    joint = _input('1', 'qunaught_bs', 1.4, bell_epsilon=0.8)
     with pytest.raises(qec.KnillMeasurementError, match='probability'):
         ec._run(joint, samples=raw)
-    fine = join_modes(prepare_gkp('1', epsilon=1.4, amp_cutoff=1e-9), gkp_bell(epsilon=0.8, amp_cutoff=1e-9))
+    fine = _input('1', 'qunaught_bs', 1.4, bell_epsilon=0.8, amp_cutoff=1e-9)
     out, _ = ec._run(fine, samples=raw)
     assert _bin_mass(out, (1, 0), [-1.0, -0.5]).item() == pytest.approx(0.01152, abs=1e-4)
 
 
-def test_knill_correlated_spectator():
+def test_knill_squeezed_spectator_covariance():
+    torch.set_default_dtype(torch.float32)
+    circuit = dqp.QumodeCircuit(4, 'vac', backend='bosonic')
+    circuit.s(3, r=2.31, theta=math.pi / 2)
+    cov, mean, weight = circuit()
+    # Seven identical components represent the same squeezed vacuum.
+    for v in (cov, cov.expand(1, 7, 8, 8).clone()):
+        out, _ = qec.KnillGKP(0, 1, 2)._run([v, mean, weight.expand(1, 7) / 7], samples=cov.new_zeros(2))
+        spectator = out.cov[..., 1::2, 1::2]
+        torch.testing.assert_close(spectator, cov[..., 3::4, 3::4].expand_as(spectator))
+
+
+@pytest.mark.parametrize(
+    'count,amplitude,slope',
+    [(20, 4400, 1), (20, 8800, 1), (20, 5500, 1.5), (3, 11590, 1.5), (3, 1.2e8, 1.5), (5, 2.2e8, 1.5)],
+)
+def test_knill_correlated_spectator(count, amplitude, slope):
     dqp.set_hbar(2.0)
     cov = torch.eye(8, dtype=torch.float32)
-    mean, weight = cov.new_zeros(20, 8), cov.new_full((20,), 0.05)
-    for amplitude, slope in [(4400, 1), (8800, 1), (5500, 1.5)]:
-        mean[:, 3] = torch.linspace(-amplitude, amplitude, 20, dtype=cov.dtype)
-        mean[:, 7] = slope * mean[:, 3]
-        out, _ = qec.KnillGKP(0, 1, 2)._run([cov, mean, weight], samples=cov.new_zeros(2))
-        torch.testing.assert_close(out.mean[0, :, 1::2, 0].real, mean[:, 3::4])
+    mean, weight = cov.new_zeros(count, 8), cov.new_full((count,), 1 / count)
+    direction = cov.new_tensor([1.0, slope])
+    mean[:, 3::4] = torch.linspace(-amplitude, amplitude, count, dtype=cov.dtype)[:, None] * direction
+    ec = qec.KnillGKP(0, 1, 2)
+    out, _ = ec._run([cov, mean, weight], samples=cov.new_zeros(2))
+    torch.testing.assert_close(out.mean[0, :, 1::2, 0].real, mean[:, 3::4])
     # The same displacements cannot make a singular covariance physical.
-    cov[3::4, 3::4] = cov.new_tensor([[1.0, 1.5], [1.5, 2.25]])
+    cov[3::4, 3::4] = torch.outer(direction, direction)
     with pytest.raises(qec.KnillMeasurementError, match='covariance'):
-        qec.KnillGKP(0, 1, 2)._run([cov, mean, weight], samples=cov.new_zeros(2))
+        ec._run([cov, mean, weight], samples=cov.new_zeros(2))
 
 
 def test_knill_coarse_grid_at_10db():
@@ -570,6 +589,7 @@ def test_knill_coarse_grid_at_10db():
         ([0.7, -1.1], 'characteristic'),  # q + p
         ([4.7, -2.0], 'characteristic'),  # All individual magnitudes pass, but their joint bound fails.
         ([0.0, 0.71], 'covariance'),
+        ([0.0, 0.0], 'probability'),
     ]:
         raw = torch.tensor(readings)
         with pytest.raises(qec.KnillMeasurementError, match=reason) as exc:
@@ -579,8 +599,9 @@ def test_knill_coarse_grid_at_10db():
     # With explicit physical spacing, only the joint bound using q + p fails here.
     with pytest.raises(qec.KnillMeasurementError, match='characteristic'):
         qec.KnillGKP(0, 1, 2, spacing=ec.spacing)._run(joint, samples=torch.tensor([4.8, -2.1]))
-    # The same grid passes the checks at the origin.
-    ec._run(joint, samples=torch.zeros(2))
+    # Even a zero reading leaves negative q mass on this manually pruned grid.
+    expected, _ = _conditional_reference(dqp.BosonicState(joint), 0, 1, [2], torch.zeros(2))
+    assert _bin_mass(dqp.BosonicState(list(expected)), (1, 0), [-1.33, -1.19]).item() < -1e-5
 
 
 def test_knill_output_uncertainty():
