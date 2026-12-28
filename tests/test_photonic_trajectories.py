@@ -604,3 +604,54 @@ def test_sampled_unresolved_single_photon_feeds_joint_loop_memory():
     _, joint = full.post_select(loop.tdm_output_wires(2).flatten(), [1, 0], normalize=False)
     torch.testing.assert_close(probability[0, row] * p0, joint, atol=2e-13, rtol=0)
     torch.testing.assert_close(p0, p0.new_tensor([0.75739548]), atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_large_joint_pnr_at_default_memory_limit(device):
+    r = torch.tensor(0.7, dtype=torch.double, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(3, 'vac', backend='bargmann', den_mat=True, cutoff=2)
+    cir.s2([0, 1], r, 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
+    cir.double().to(device)()
+    state, prob = cir.post_select([0, 1], [40, 40], keep=2)
+    assert state.nmode == 4 and state.polyexp.aux_shape == (41, 41)
+    q = r.tanh().square()
+    expected = math.comb(43, 3) * (1 - q) ** 4 * q**40
+    torch.testing.assert_close(prob.squeeze(), expected, atol=0, rtol=1e-11)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
+    torch.testing.assert_close(torch.autograd.grad(prob, r), torch.autograd.grad(expected, r), atol=0, rtol=1e-11)
+    with torch.no_grad():
+        _, impossible = cir.post_select([1, 0], [40, 39], keep=2, normalize=False)
+        assert impossible.item() == 0
+
+
+def test_large_joint_pnr_lossy_conditional_coherences_and_followup():
+    # For two equal pairs conditioned on 17 photons, the other port is uniform over
+    # all splits of 17. Tap off 14 photons. The remaining three are again uniform.
+    r, angle, t, phase = torch.tensor([0.71, 0.42, 0.63, -0.23], dtype=torch.double, requires_grad=True).unbind()
+    cir = dq.QumodeCircuit(3, 'vac', backend='bargmann', den_mat=True, cutoff=2)
+    cir.s2([0, 1], r, 0.0)
+    cir.bs([1, 2], [angle, 0.0])
+    cir.loss_t(2, t)
+    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0, 1.0]))
+    cir.double()()
+    state, prob = cir.post_select([1, 0], [14, 17], keep=2, submode=0)
+    q, transmitted = r.tanh().square(), angle.cos().square()
+    expected = 18 * (1 - q).square() * q**17 * math.comb(17, 14) * transmitted**14 * (1 - transmitted) ** 3
+    torch.testing.assert_close(prob.squeeze(), expected, atol=0, rtol=2e-11)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
+    follow = dq.QumodeCircuit(1, state, backend='bargmann')
+    follow.d(0, 0.25, phase)
+    actual = follow.double()().to_fock(4)[0]
+    # Independent binomial thinning of the first retained basis mode, then Fock displacement.
+    weights = torch.stack([sum(math.comb(n, m) * t**m * (1 - t) ** (n - m) for n in range(m, 4)) / 4 for m in range(4)])
+    matrix = dqp.Displacement([0.25, phase], cutoff=4).double().update_matrix_state()
+    reference = (matrix * weights) @ matrix.mH
+    torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-11)
+    params = (r, angle, t, phase)
+    torch.testing.assert_close(
+        torch.autograd.grad(prob * actual[0, 1].imag, params),
+        torch.autograd.grad(expected * reference[0, 1].imag, params),
+        atol=0,
+        rtol=2e-10,
+    )

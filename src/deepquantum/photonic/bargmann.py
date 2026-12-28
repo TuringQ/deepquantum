@@ -773,6 +773,23 @@ def _coefficient_capacity(bounds: tuple[int, ...], sizes: tuple[int, ...], a: to
     return _count_capacity(fock, counts, sum(sizes), a)
 
 
+def _count_rows(counts: tuple[int, ...]) -> int:
+    """Keep small grids in one solve and split larger ones along their widest count axis."""
+    return max(counts) if len(counts) > 1 and math.prod(counts) >= 256 else 1
+
+
+def _count_layer(fock: tuple[int, ...], rows: int, width: int, dim: int) -> tuple[int, int]:
+    """Bound the number of Fock targets evaluated together and the workspace per target and order."""
+    grid = math.prod(fock)
+    layer = grid // max(fock)
+    inputs = len(fock) + 1
+    # With several rows, gather a convolution matrix per Fock input before pairing row indices.
+    workspace = 3 * width if rows == 1 else 2 * width * inputs + 3 * rows
+    workspace += 4 * inputs
+    # Keep these temporaries comparable in size to the resolvent and the output grid.
+    return min(layer, max(1, 4 * (dim**2 + grid) // workspace)), workspace
+
+
 def _count_capacity(fock: tuple[int, ...], counts: tuple[int, ...], dim: int, a: torch.Tensor) -> int:
     """Budget for matrix powers, the triangular solve and products of truncated series."""
     if not fock and len(counts) == 1:
@@ -781,12 +798,16 @@ def _count_capacity(fock: tuple[int, ...], counts: tuple[int, ...], dim: int, a:
         elements = 3 * steps * (dim**2 + steps)
     else:
         size, grid = math.prod(counts), math.prod(fock)
-        shared = 8 * (4 * size**2 + 6 * size * dim) + 80 * grid * len(fock)
-        elements = 4 * size * (dim**2 + size)
+        rows = _count_rows(counts)
+        width = size // rows
+        # Only indices within a row are needed to solve the exponential series.
+        shared = 8 * (4 * width**2 + 6 * size * dim) + 80 * grid * len(fock)
+        elements = 4 * size * (dim**2 + width)
         if fock:
-            # For each target in the widest possible layer we form products of two count series.
-            layer = grid // max(fock)
-            elements += 4 * grid * size + layer * size * (3 * size + 4 * (len(fock) + 1))
+            layer, workspace = _count_layer(fock, rows, width, dim)
+            if rows > 1:
+                shared += 8 * 4 * rows**2
+            elements += 4 * grid * size + layer * size * workspace
     return _kernel_capacity(a, shared, elements * a.element_size())
 
 
@@ -798,6 +819,11 @@ def _grouped_coefficients(
         return _single_count_series(a, b, a.new_ones(len(a)), bounds[0])
     axes = sorted(range(len(sizes)), key=lambda i: sizes[i] > 1)
     n = sizes.count(1)
+    if _count_rows(tuple(bounds[i] for i in axes[n:])) > 1:
+        # Use the widest axis for the row recurrence, preserving the other axes.
+        widest = max(axes[n:], key=bounds.__getitem__)
+        axes.remove(widest)
+        axes.insert(n, widest)
     if axes != list(range(len(sizes))):
         offsets = [sum(sizes[:i]) for i in range(len(sizes))]
         order = [offsets[i] + k for i in axes for k in range(sizes[i])]
@@ -858,6 +884,54 @@ def _count_resolvent(
     return torch.cat(layers, dim=1).index_select(1, torch.cat(targets).argsort().to(a.device))
 
 
+def _count_exponential(g: torch.Tensor, degrees: torch.Tensor, differences: torch.Tensor, rows: int) -> torch.Tensor:
+    r"""Exponentiate the log series, solving only the first row as a triangular system.
+
+    Write the count generating function as :math:`P(x,z)=\sum_i p_i(z)x^i` and
+    :math:`L=\log P`. The Euler derivative supplies :math:`g_t=|t| L_t`.
+    The row at x=0 uses the Euler recurrence in z alone. Differentiating only
+    in x then gives :math:`i p_i=\sum_{j=1}^i j L_j p_{i-j}`, with truncated
+    multiplication in z. All rows share one convolution matrix per positive j.
+    """
+    width = len(differences)
+    first = g if rows == 1 else g[:, : width - 1]
+    # Indices 0 and -1 denote the missing constant term and out-of-grid differences.
+    lower = functional.pad(first, (1, 1))[:, differences[1:, 1:]]
+    system = degrees[: width - 1].diag() - lower
+    p = torch.linalg.solve_triangular(system, first.unsqueeze(-1), upper=False).squeeze(-1)
+    p = functional.pad(p, (1, 0), value=1)
+    if rows == 1:
+        return p
+    # Reverse the positive rows so that a suffix multiplies p_0, ..., p_{i-1} in order.
+    j = torch.arange(1, rows, device=g.device)
+    factors = j[:, None] / degrees[width - 1 :].reshape(-1, width).to(g.real.dtype)
+    log_rows = g[:, width - 1 :].reshape(len(g), -1, width) * factors
+    blocks = functional.pad(log_rows.flip(1), (0, 1))[:, :, differences].transpose(1, 2).flatten(-2)
+    for i in range(1, rows):
+        value = (blocks[:, :, -i * width :] @ p.unsqueeze(-1)).squeeze(-1)
+        p = torch.cat([p, value / i], dim=-1)
+    return p
+
+
+def _count_products(
+    left: torch.Tensor, right: torch.Tensor, pairs: torch.Tensor, differences: torch.Tensor | None
+) -> torch.Tensor:
+    """Sum truncated series products over the contracted Fock index."""
+    if differences is None:
+        products = left @ right
+        return functional.pad(products.flatten(-2), (0, 1))[..., pairs].sum(-1)
+    # Convolve trailing axes before summing pairs of row indices. Flatten the two
+    # contracted dimensions (trailing count, Fock input) into one matrix product.
+    rows, width = len(pairs), len(differences)
+    left = left.unflatten(-2, (rows, width))
+    left = functional.pad(left, (0, 0, 0, 1))[..., differences, :]  # (..., row, target, count, input)
+    left = left.transpose(-3, -4).flatten(-2).flatten(-3, -2)
+    right = right.unflatten(-1, (rows, width)).movedim(-1, -3).flatten(-3, -2)
+    products = (left @ right).unflatten(-2, (width, rows))
+    terms = functional.pad(products.flatten(-2), (0, 1))[..., pairs].sum(-1)
+    return terms.transpose(-1, -2).flatten(-2)
+
+
 def _count_series(
     a: torch.Tensor, b: torch.Tensor, bounds: tuple[int, ...], sizes: tuple[int, ...], counts: tuple[int, ...]
 ) -> torch.Tensor:
@@ -879,16 +953,16 @@ def _count_series(
     trace = (r * ap.mT[:, None]).sum((-1, -2))
     linear = (r @ bp[:, None, :, None]).squeeze(-1)
     g = (trace + degrees * (linear * bp[:, None]).sum(-1)) / 2
-    # Multiplication of two series uses u and t-u for every u <= t, component by component.
-    indices = torch.arange(size, device=a.device)
+    rows = _count_rows(counts)
+    width = size // rows
+    indices = torch.arange(width, device=a.device)
     diff = indices[:, None] - indices
     valid = diff >= 0
     if len(counts) > 1:
-        for column in orders.to(a.device).T:
+        for column in orders[:width].to(a.device).T:
             valid = valid & (column[:, None] >= column)
-    lower = functional.pad(g, (1, 0))[:, diff[1:, 1:].masked_fill(~valid[1:, 1:], 0)]
-    p = torch.linalg.solve_triangular(degrees.diag() - lower, g.unsqueeze(-1), upper=False).squeeze(-1)
-    p = functional.pad(p, (1, 0), value=1)
+    differences = diff.masked_fill(~valid, -1)
+    p = _count_exponential(g, degrees, differences, rows)
     if not n:
         return p.reshape(batch, *counts)
     # The same normalized Fock recurrence now multiplies series. Stack [A | b] so one matrix
@@ -897,16 +971,26 @@ def _count_series(
     coeff = a[:, None, :n, n:] @ r @ cross[:, None].mT
     initial = torch.cat([a[:, :n, :n], b[:, :n, None]], dim=-1)
     coeff = torch.cat([initial[:, None], coeff], dim=1).transpose(1, 2)
-    convolution = (diff * size + indices).masked_fill(~valid, -1)
+    if rows == 1:
+        differences = None
+    else:
+        indices = torch.arange(rows, device=a.device)
+        diff = indices[:, None] - indices
+        valid = diff >= 0
+    pairs = (diff * len(indices) + indices).masked_fill(~valid, -1)
     levels, targets = [p[:, None]], [indices[:1]]
     two_back = levels[0]
+    layer, _ = _count_layer(bounds, rows, width, a.shape[-1])
     for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, a):
-        quadratic = two_back[:, lower] * weights[..., None]
-        linear = levels[-1][:, previous] * inverse_sqrt[:, None]
-        products = coeff[:, mode] @ torch.cat([quadratic, linear.unsqueeze(-2)], dim=-2)
-        terms = functional.pad(products.flatten(-2), (0, 1))[..., convolution].sum(-1)
+        blocks = []
+        for start in range(0, len(ids), layer):
+            block = slice(start, start + layer)
+            quadratic = two_back[:, lower[block]] * weights[block, :, None]
+            linear = levels[-1][:, previous[block]] * inverse_sqrt[block, None]
+            values = torch.cat([quadratic, linear.unsqueeze(-2)], dim=-2)
+            blocks.append(_count_products(coeff[:, mode[block]], values, pairs, differences))
         two_back = levels[-1]
-        levels.append(terms)
+        levels.append(blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=1))
         targets.append(ids)
     order = torch.cat(targets).argsort()
     return torch.cat(levels, dim=1).index_select(1, order).reshape(batch, *bounds, *counts)
