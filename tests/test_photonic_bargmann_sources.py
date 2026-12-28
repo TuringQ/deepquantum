@@ -65,6 +65,19 @@ def test_batched_gaussians_and_weighted_roundtrip():
     torch.testing.assert_close(native.to_bosonic().weight.real, weighted.weight)
 
 
+def test_bosonic_covariance_precision_and_validation():
+    mean = torch.tensor([[0.2], [0.4]], dtype=torch.float32)
+    weight = torch.tensor([0.8], dtype=torch.float32)
+    real = torch.tensor([[1.6, 0.2], [0.2, 1.2]])
+    kernel = dqp.BosonicState([real.cdouble(), mean, weight]).to_bargmann()
+    assert kernel.dtype == torch.cdouble
+    torch.testing.assert_close(kernel.to_bosonic().cov[0, 0], real, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(kernel.norm(), weight.double())
+    for invalid in (real + 0.1j, real.tril(), -real, real * torch.inf):
+        with pytest.raises(ValueError, match='real positive-definite'):
+            dqp.BosonicState([invalid, mean, weight]).to_bargmann()
+
+
 def test_conversion_preserves_the_truncated_gkp_expansion():
     source = dqp.GKPState(1.07, 0.63, amp_cutoff=0.025, epsilon=0.3)
     kernel = source.to_bargmann()

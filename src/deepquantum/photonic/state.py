@@ -573,14 +573,11 @@ class BargmannState(nn.Module):
             + torch.eye(2 * self.nmode, device=self.device, dtype=self.dtype)
         )
         weight = generating.coeff_c
-        if not bool(torch.isfinite(weight).all() & torch.isfinite(mean).all() & torch.isfinite(cov).all()):
+        if not bool(torch.isfinite(weight).all() & torch.isfinite(mean).all()):
             raise ValueError('Bosonic components must be finite. Check the input kernel and precision.')
-        tolerance = 100 * torch.finfo(cov.real.dtype).eps * (vacuum + cov.real.abs())
-        if bool((cov.imag.abs() > tolerance).any()) or bool(torch.linalg.cholesky_ex(cov.real).info.any()):
-            raise ValueError('Bosonic conversion requires real positive-definite component covariances.')
         if bool(((weight == 0) & (density.coeff_c != 0)).any()):
             raise ValueError('A coherence underflowed in Bosonic conversion. Use higher precision.')
-        return BosonicState([cov.real, mean, weight], cutoff=self.cutoff)
+        return BosonicState([_bosonic_covariance(cov), mean, weight], cutoff=self.cutoff)
 
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
@@ -997,6 +994,20 @@ class BargmannState(nn.Module):
         )
 
 
+def _bosonic_covariance(cov: torch.Tensor) -> torch.Tensor:
+    """Allow roundoff in real symmetric Gaussian components without discarding complex covariances."""
+    real = cov.real
+    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    tolerance = 100 * torch.finfo(real.dtype).eps * (vacuum + real.abs())
+    valid = torch.isfinite(cov) & ((real - real.mT).abs() <= tolerance)
+    if cov.is_complex():
+        valid = valid & (cov.imag.abs() <= tolerance)
+    symmetric = (real + real.mT) / 2
+    if not bool(valid.all()) or bool(torch.linalg.cholesky_ex(symmetric).info.any()):
+        raise ValueError('Bosonic conversion requires real positive-definite symmetric component covariances.')
+    return symmetric
+
+
 class BosonicState(nn.Module):
     r"""A Bosoncic state of n modes, representing by a linear combination of Gaussian states.
 
@@ -1074,13 +1085,17 @@ class BosonicState(nn.Module):
         """Convert the stored Gaussian expansion to a Bargmann density kernel without a Fock cutoff.
 
         Each Gaussian contributes one term, including signed or complex coherences.
+        Covariances must be real, symmetric and positive definite. Means and weights can be complex.
         This preserves the supplied weights and any approximation already made in the
         expansion, e.g. the amplitude threshold of a finite GKP sum.
         """
-        dtype = torch.promote_types(self.cov.dtype, torch.promote_types(self.mean.real.dtype, self.weight.real.dtype))
+        dtype = torch.promote_types(
+            self.cov.real.dtype, torch.promote_types(self.mean.real.dtype, self.weight.real.dtype)
+        )
         dtype = torch.float64 if dtype == torch.float64 else torch.float32
         cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
-        cov, mean, weight = self.cov.to(dtype), self.mean.to(cdtype), self.weight.to(cdtype)
+        cov = _bosonic_covariance(self.cov.to(cdtype if self.cov.is_complex() else dtype))
+        mean, weight = self.mean.to(cdtype), self.weight.to(cdtype)
         batch, nlin = torch.broadcast_shapes(cov.shape[:2], mean.shape[:2], weight.shape)
         a, b, c = _gaussian_density_kernel(cov, mean)
         coeff = c * weight
