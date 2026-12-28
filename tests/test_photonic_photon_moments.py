@@ -533,6 +533,10 @@ def test_photon_number_moments_device_dtype_and_grad(device, dtype, backend):
             # Parameter gradient without vmap avoids upstream PyTorch MPS scatter/vmap limitations while
             # verifying full forward + backward parity of photon_number_moments on Apple GPUs.
             params = torch.tensor([0.35, 0.2], device=target_device, dtype=dtype, requires_grad=True)
+            if backend == 'fock':
+                # Exercise both squeezing phase derivatives in the same CPU/MPS comparison.
+                cir.s(0, params[0], params[1])
+                cir.s2([0, 1], params[1], params[0])
             cir.bs([0, 1], [params[0], params[1]])
             cir.loss_db(0, 0.5)
             cir.to(device=target_device, dtype=dtype)
@@ -1571,10 +1575,11 @@ def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
             assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
 
 
-@pytest.mark.parametrize('backend', ['fock', 'gaussian', 'bosonic', 'bargmann'])
-def test_first_central_moment_gradient(backend):
+@pytest.mark.parametrize('backend, alpha', [('fock', 0.4), ('gaussian', 1e170), ('bosonic', 0.4), ('bargmann', 0.4)])
+def test_first_central_moment_gradient(backend, alpha):
     """A higher-order column in the same query would hide a detached zero."""
-    r = torch.tensor(0.4, requires_grad=True)
+    # The Gaussian raw mean overflows, but the first central moment remains exactly zero.
+    r = torch.tensor(alpha, dtype=torch.double, requires_grad=True)
     cir = dq.QumodeCircuit(1, 'vac', backend=backend, cutoff=3, basis=False)
     cir.d(0, r, 0.0)
     cir()

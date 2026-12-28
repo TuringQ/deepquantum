@@ -187,7 +187,7 @@ def photon_number_moments_fock(
                 continue
             if resolved_centered and sum(row) == 1:
                 # Keep the zero connected to the state even when no other order is requested.
-                cols.append(w_in.to(acc_dtype) * 0)
+                cols.append(torch.fill(w_in.to(acc_dtype), 0))
                 continue
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
@@ -227,7 +227,7 @@ def photon_number_moments_fock(
             if deg == 0:
                 cols_out.append(weight.to(acc_dtype))
             elif deg == 1:
-                cols_out.append(weight.to(acc_dtype) * 0)
+                cols_out.append(torch.fill(weight.to(acc_dtype), 0))
             else:
                 assert high_result is not None
                 cols_out.append(high_result[:, high_pos])
@@ -1144,9 +1144,11 @@ def _moments_from_factorial_cumulants(
                 residual = local - local.real.gather(1, anchor)
                 shift = (residual * coeff).sum(1).real / divisor
                 cum[r] = (residual - shift[:, None]).reshape(-1)
+            elif r in reduced_powers:
+                # Keep both zero derivatives even if the raw mean overflows (0 * inf would give NaN).
+                cum[r] = torch.fill(fac_cum[r] + base, 0)
             else:
-                # A directly requested first central moment has zero derivatives in both the mean and weight.
-                cum[r] = fac_cum[r] * 0 + base * 0 if r in reduced_powers else torch.zeros_like(base)
+                cum[r] = torch.zeros_like(base)
             continue
         ranges = [range(1, c + 1) if c else (0,) for c in r]
         acc = None
@@ -1233,7 +1235,9 @@ def _moments_from_factorial_cumulants(
             result = torch.stack(columns, -1)
         if any(sum(r) == 1 for r in reduced_powers):
             # The centered first moment is identically zero. Preserve its zero gradient.
-            columns = [0 * result[:, i] if sum(r) == 1 else result[:, i] for i, r in enumerate(reduced_powers)]
+            columns = [
+                torch.fill(result[:, i], 0) if sum(r) == 1 else result[:, i] for i, r in enumerate(reduced_powers)
+            ]
             result = torch.stack(columns, -1)
     if offset:
         result = result * torch.tensor(
@@ -1571,7 +1575,7 @@ def combine_factorial_moments(
         if deg == 0:
             centered_values.append(w_acc)
         elif deg == 1:
-            centered_values.append(f_acc[row] * 0 + w_acc * 0)
+            centered_values.append(torch.fill(f_acc[row] + w_acc, 0))
         else:
             assert high_result is not None
             centered_values.append(high_result[:, high_pos])
