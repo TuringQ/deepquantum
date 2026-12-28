@@ -1,6 +1,7 @@
 """Distributed operations"""
 
 from collections import Counter
+from copy import copy
 
 import torch
 import torch.distributed as dist
@@ -86,7 +87,8 @@ def dist_swap_gate(state: DistributedFockState, target1: int, target2: int) -> D
         if digit1 != digit2:
             new_rank = get_pair_rank(state.rank, target1_rank, digit2, state.cutoff, state.nmode_global)
             pair_rank = get_pair_rank(new_rank, target2_rank, digit1, state.cutoff, state.nmode_global)
-            comm_exchange_arrays(state.amps, state.buffer, pair_rank)
+            # When every mode is a rank digit each shard is a scalar.
+            comm_exchange_arrays(torch.atleast_1d(state.amps), torch.atleast_1d(state.buffer), pair_rank)
             state.amps = state.buffer.clone()
         else:
             # Unchanged ranks must still participate in the collective exchange.
@@ -142,63 +144,48 @@ def measure_dist(
     wires: int | list[int] | None = None,
     block_size: int = 2**24,
 ) -> dict:
-    """Measure a distributed Fock state tensor."""
+    """Sample a distributed Fock state without modifying its amplitudes or gradient graph."""
     if isinstance(wires, int):
         wires = [wires]
-    nwires = len(wires) if wires else state.nmode
-    if wires is not None:
-        wires = sorted(wires)
-        targets = [state.nmode - wire - 1 for wire in wires]
-        pm_shape = list(range(state.nmode_local))
-        swaps = []
-        if nwires <= state.nmode_local:  # All targets move to local modes
-            if max(targets) >= state.nmode_local:
-                targets_new = get_local_targets(targets, state.nmode_local)
-                for i in range(nwires):
-                    if targets_new[i] != targets[i]:
-                        dist_swap_gate(state, targets_new[i], targets[i])
-                        swaps.append((targets_new[i], targets[i]))
-                wires_local = [state.nmode_local - target - 1 for target in targets_new]
-            else:
-                wires_local = [state.nmode_local - target - 1 for target in targets]
-            for w in wires_local:
-                pm_shape.remove(w)
-            pm_shape = wires_local + pm_shape
-            probs = torch.abs(state.amps) ** 2
-            probs = probs.permute(pm_shape).reshape([state.cutoff] * nwires + [-1]).sum(-1).reshape(-1)
-            # Sampling must leave the state's original mode ordering intact.
-            for target1, target2 in reversed(swaps):
-                dist_swap_gate(state, target1, target2)
-            dist.all_reduce(probs, dist.ReduceOp.SUM)
-            if state.rank == 0:
-                samples = Counter(block_sample(probs, shots, block_size))
-                results = {FockState(decimal_to_list(k, state.cutoff, nwires)): v for k, v in samples.items()}
-                if with_prob:
-                    for k in results:
-                        index = list_to_decimal(k.state, state.cutoff)
-                        results[k] = results[k], probs[index]
-                return results
-            return {}
-        else:  # All targets are sorted, then move to global modes
-            targets_sort = sorted(targets, reverse=True)
-            wires_local = []
-            for i, target in enumerate(targets_sort):
-                if i < state.nmode_global:
-                    target_new = state.nmode - i - 1
-                    if target_new != target:
-                        dist_swap_gate(state, target, target_new)
-                        swaps.append((target, target_new))
-                else:
-                    wires_local.append(state.nmode_local - target - 1)
-            for w in wires_local:
-                pm_shape.remove(w)
-            pm_shape = wires_local + pm_shape
-            probs = torch.abs(state.amps) ** 2
-            probs = probs.permute(pm_shape).reshape([state.cutoff] * len(wires_local) + [-1]).sum(-1).reshape(-1)
-            for target1, target2 in reversed(swaps):
-                dist_swap_gate(state, target1, target2)
+    wires = sorted(wires) if wires else list(range(state.nmode))
+    nwires = len(wires)
+    targets = [state.nmode - wire - 1 for wire in wires]
+    if nwires <= state.nmode_local:
+        # Move all measured modes into the local shard, then sum over ranks.
+        mapped = get_local_targets(targets, state.nmode_local)
+        local = mapped
     else:
-        probs = (torch.abs(state.amps) ** 2).reshape(-1)
+        # Put the leading measured modes in the rank digits, in wire order.
+        prefix = min(state.nmode_global, nwires)
+        local = targets[prefix:]
+        mapped = [state.nmode - i - 1 for i in range(prefix)] + local
+
+    # Swaps rebind amps and write into the receive buffer. Give sampling its own
+    # buffer registry and workspace only when an exchange is actually needed.
+    amps = state.amps.detach()
+    if targets != mapped:
+        sample = copy(state)
+        sample._buffers = state._buffers.copy()
+        sample.amps = amps
+        sample.buffer = torch.empty_like(amps, memory_format=torch.contiguous_format)
+        for target, dest in zip(targets, mapped, strict=True):
+            if target != dest:
+                dist_swap_gate(sample, target, dest)
+        amps = sample.amps
+    axes = [state.nmode_local - target - 1 for target in local]
+    perm = axes + [i for i in range(state.nmode_local) if i not in axes]
+    probs = amps.abs().square().permute(perm).reshape(state.cutoff ** len(local), -1).sum(-1)
+    if nwires <= state.nmode_local:
+        dist.all_reduce(probs, dist.ReduceOp.SUM)
+        if state.rank == 0:
+            samples = Counter(block_sample(probs, shots, block_size))
+            results = {FockState(decimal_to_list(k, state.cutoff, nwires)): v for k, v in samples.items()}
+            if with_prob:
+                for k in results:
+                    index = list_to_decimal(k.state, state.cutoff)
+                    results[k] = results[k], probs[index]
+            return results
+        return {}
     probs_rank = probs.new_empty(state.world_size)
     dist.all_gather_into_tensor(probs_rank, probs.sum().unsqueeze(0))
     if nwires < state.nmode_global:

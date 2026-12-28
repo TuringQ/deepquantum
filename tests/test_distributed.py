@@ -202,6 +202,43 @@ def _check_measurements():
                 else:
                     assert result == {}
 
+    nglobal = photonic.init_state.nmode_global
+    if nglobal > 1:
+        # No local modes. Measuring only the last wire swaps two rank digits on scalar shards.
+        scalar = dq.DistributedQumodeCircuit(nglobal, [0] * (nglobal - 1) + [1], cutoff=2)
+        scalar()
+        assert scalar.measure(shots=8, wires=nglobal - 1) == ({dq.FockState([1]): 8} if dist.get_rank() == 0 else {})
+    _check_photonic_sampling_grad(nglobal + 2)
+
+
+def _check_photonic_sampling_grad(nmode):
+    # With four or more ranks, omitting wire 0 swaps two rank digits before a local exchange.
+    circuit = dq.DistributedQumodeCircuit(nmode, [1] + [0] * (nmode - 1), cutoff=2)
+    circuit.bs([0, nmode - 1], encode=True)
+    x = torch.tensor([0.37, 0.21], dtype=torch.double, requires_grad=True)
+    state = circuit(x, with_grad=True)
+    amps = state.amps
+    original = amps.detach().clone()
+    buffer = state.buffer.clone()
+    prob = x[0].detach().sin().square()
+    for wires in (None, [nmode - 1], [0], list(range(1, nmode))):
+        with torch.set_grad_enabled(wires is None):
+            result = circuit.measure(shots=32, wires=wires, with_prob=True)
+        assert state.amps is amps
+        torch.testing.assert_close(state.amps, original)
+        torch.testing.assert_close(state.buffer, buffer)
+        if state.rank == 0:
+            assert sum(count for count, _ in result.values()) == 32
+            for key, (_, p) in result.items():
+                assert not p.requires_grad
+                at_last = key.state[0] == 0 if wires == [0] else key.state[-1] == 1
+                torch.testing.assert_close(p, prob if at_last else 1 - prob)
+        else:
+            assert result == {}
+    moment = circuit.photon_number_moments([nmode - 1], powers=[(1,)]).sum()
+    torch.testing.assert_close(moment, prob)
+    torch.testing.assert_close(torch.autograd.grad(moment, x)[0], torch.stack([(2 * x[0]).sin(), x[1] * 0]))
+
 
 def _distributed_worker(rank, world_size, init_method, check):
     torch.set_num_threads(1)

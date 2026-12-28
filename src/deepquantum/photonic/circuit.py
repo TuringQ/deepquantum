@@ -4975,6 +4975,9 @@ class DistributedQumodeCircuit(QumodeCircuit):
     ) -> dict | None:
         """Measure the final state.
 
+        On multiple ranks, sampling and the returned probabilities are detached from
+        autograd. The state remains available for differentiable photon-number readout.
+
         Args:
             shots: The number of times to sample from the quantum state. Default: 1024
             with_prob: A flag that indicates whether to return the probabilities along with the number of occurrences.
