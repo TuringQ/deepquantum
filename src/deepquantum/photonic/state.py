@@ -23,7 +23,6 @@ from .bargmann import (
     _bargmann_derivative,
     _coefficient_capacity,
     _homodyne_moments,
-    _min_exponent,
     _moment_generating,
     _photon_number_moments,
     _project_pnr,
@@ -359,11 +358,13 @@ class BargmannState(nn.Module):
         den_mat: Whether to use density matrix representation. Default: ``False`` (a ket)
 
     Note:
-        When moving a double-precision state to MPS, the buffers use complex64. For Gaussian
-        superpositions with very small coefficients, the real exponent is kept separately in
-        ``state.polyexp.log_scale``. Wigner evaluation of these states prepares Gaussian factors
-        on the CPU in double precision and returns the result on MPS. Differentiable
-        phase-space readouts also use CPU double precision for complex arithmetic.
+        Products and precision changes can store a real exponent per term in ``state.polyexp.log_scale``.
+        When present, it multiplies each stored coefficient by ``exp(log_scale)``. Pass the state or
+        its complete ``polyexp`` to keep this factor separate until contractions cancel the exponent.
+
+        When moving a double-precision state to MPS, the buffers use complex64. Wigner evaluation
+        of scaled states prepares Gaussian factors on the CPU in double precision and returns the
+        result on MPS. Differentiable phase-space readouts also use CPU double precision for complex arithmetic.
 
         Gaussian moments are converted at their input precision. Use float64 moments for
         double-precision conversion. A Gaussian ket requires pure input and fixes the vacuum
@@ -482,8 +483,8 @@ class BargmannState(nn.Module):
                 raise
         dtype = {torch.float: torch.cfloat, torch.double: torch.cdouble}.get(probe.dtype, probe.dtype)
         kernel = self.polyexp
-        if kernel.dtype == torch.cdouble and dtype == torch.cfloat and kernel.log_scale is None:
-            kernel = self._prepare_single_precision(kernel)
+        if kernel.dtype == torch.cdouble and dtype == torch.cfloat:
+            kernel = kernel._for_product(torch.float)
         if probe.device.type == 'mps' and kernel.device.type != 'mps':
             kernel = kernel.to(dtype=dtype)
         kernel = kernel.to(dtype=dtype, device=probe.device)
@@ -495,24 +496,6 @@ class BargmannState(nn.Module):
         self.register_buffer('_log_scale', kernel.log_scale)
         return self
 
-    def _prepare_single_precision(self, kernel: BargmannPolyExp) -> BargmannPolyExp:
-        """Separate small coefficients from their exponent *before* rounding to complex64."""
-        if kernel.naux or kernel.nlin == 1:
-            return kernel
-        if self.den_mat:
-            size = kernel.coeff_c.detach().abs()
-            scale = size.masked_fill(size == 0, 1).clamp_min(torch.finfo(size.dtype).tiny).log()
-            unit = kernel._scale_terms(torch.exp(-scale))
-        else:
-            # Use the Gaussian envelope also at zero amplitude, to keep angle derivatives.
-            unit, scale = kernel._unit_terms()
-        # A projector adds the exponents of two ket terms before contraction.
-        with _validation_values(scale if self.den_mat else 2 * scale) as (values, _):
-            if not bool((values < _min_exponent(torch.float)).any()):
-                return kernel
-        unit.log_scale = scale
-        return unit
-
     def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args: Any) -> None:
         # A checkpoint and its destination can use different coefficient representations.
         keys = [prefix + name for name in ('mat_a', 'vec_b', 'coeff_c')]
@@ -523,13 +506,11 @@ class BargmannState(nn.Module):
                 for key in (*keys, scale_key):
                     if key in state_dict:
                         state_dict[key] = state_dict[key].cpu()
-            if (
-                scale_key not in state_dict
-                and self.mat_a.dtype == torch.cfloat
-                and state_dict[keys[0]].dtype == torch.cdouble
-            ):
-                kernel = BargmannPolyExp._from_tensors(*(state_dict[k] for k in keys), self._aux_sizes)
-                kernel = self._prepare_single_precision(kernel)
+            if self.mat_a.dtype == torch.cfloat and state_dict[keys[0]].dtype == torch.cdouble:
+                kernel = BargmannPolyExp._from_tensors(
+                    *(state_dict[k] for k in keys), self._aux_sizes, state_dict.get(scale_key)
+                )
+                kernel = kernel._for_product(torch.float)
                 if kernel.log_scale is not None:
                     state_dict[keys[2]], state_dict[scale_key] = kernel.coeff_c, kernel.log_scale
             if scale_key in state_dict:
@@ -634,8 +615,7 @@ class BargmannState(nn.Module):
     def to_dm(self) -> 'BargmannState':
         r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket.
 
-        Products of ket coefficients that underflow are dropped if their relative weight in the trace
-        is below 1e-7.
+        Small coefficients retain their Gaussian exponents in ``polyexp.log_scale`` to preserve interference.
         """
         if self.den_mat:
             return self
@@ -660,9 +640,7 @@ class BargmannState(nn.Module):
         first, second = self, other
         if first.den_mat or second.den_mat:
             first, second = first.to_dm(), second.to_dm()
-            polyexp = first.polyexp.tensor_product(second.polyexp)
-        else:
-            polyexp = first.polyexp._joint_ket(second.polyexp)
+        polyexp = first.polyexp._for_product().tensor_product(second.polyexp._for_product())
         if first.den_mat:
             n, m = first.nmode, second.nmode
             ket = list(range(n)) + list(range(2 * n, 2 * n + m))
@@ -1452,7 +1430,16 @@ def _grid_ket(
     vec_b = (2**0.5 * torch.exp(-epsilon) * x + 0j).reshape(1, nterm, 1)
     coeff_c = (amplitudes * torch.exp(-(x**2) / 2)).reshape(1, nterm)
     state = BargmannState(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c), cutoff=cutoff)
-    return state._normalize(state.norm())
+    # Compare the residual with the sum of magnitudes before normalizing a nearly cancelled comb.
+    projector, scale = state.polyexp._projector()
+    overlaps = projector._contract([(0, 1)], scale).coeff_c
+    norm = state._check_trace(overlaps.sum(1), torch.double)
+    # Require at least half the significant digits to survive the sum.
+    tolerance = math.sqrt(torch.finfo(norm.dtype).eps) * overlaps.detach().abs().sum(1)
+    with _validation_values(norm <= tolerance) as (unreliable, _):
+        if bool(unreliable.any()):
+            raise ValueError('Destructive interference prevents reliable normalization in double precision')
+    return state._normalize(norm)
 
 
 # ruff: noqa: E741
@@ -1478,6 +1465,7 @@ class GKPState(BosonicState):
     Note:
         With ``backend='bargmann'``, the call returns a normalized double-precision ``BargmannState`` ket
         instead of a ``GKPState``. The ket keeps the peaks of both logical states, even with zero amplitude.
+        Destructive interference that leaves too few significant digits for normalization raises ``ValueError``.
         With the default truncation, double precision supports one mode up to about 18 dB of squeezing,
         :math:`-10\log_{10}\tanh\epsilon`, and products of several modes up to about 16 dB.
     """
@@ -1627,7 +1615,8 @@ class QunaughtState(BosonicState):
     Args:
         amp_cutoff: The amplitude threshold for keeping the terms. It applies to the Gaussian weights with
             ``backend='bosonic'``, or to the damping envelope of the peaks with ``backend='bargmann'``.
-            Default: ``None`` (which means 1e-3 for ``'bosonic'`` and 1e-4 for ``'bargmann'``)
+            Default: ``None`` uses 1e-9 for single-precision Bosonic inputs, 1e-12 for double-precision
+            Bosonic inputs and 1e-4 for Bargmann inputs. Tighter thresholds retain more Gaussian terms.
         epsilon: The finite energy damping parameter, as in ``GKPState``. Default: 0.05
         cutoff: The Fock space truncation. Default: ``None``
         backend: The representation of the state, ``'bosonic'`` or ``'bargmann'``. Default: ``'bosonic'``
@@ -1659,8 +1648,13 @@ class QunaughtState(BosonicState):
         *,
         backend: str = 'bosonic',
     ) -> None:
-        eps, amp_cutoff = _check_grid_params(epsilon, 1e-3 if amp_cutoff is None else amp_cutoff)
-        tanh = torch.tanh(_as_real_tensor(epsilon))
+        # Near vacuum the signed weights cancel to a small positive photon number.
+        # Choose the truncation at the input precision before forming the lattice.
+        damping = _as_real_tensor(epsilon)
+        if amp_cutoff is None:
+            amp_cutoff = 1e-12 if damping.dtype == torch.double else 1e-9
+        eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff)
+        tanh = torch.tanh(damping)
         kmax = math.ceil(math.sqrt(-2 * math.log(amp_cutoff) / (math.pi * math.tanh(eps))))
         coords = torch.arange(-kmax, kmax + 1, device=tanh.device)
         k, l = (grid.reshape(-1) for grid in torch.meshgrid(coords, coords, indexing='ij'))
@@ -1672,7 +1666,9 @@ class QunaughtState(BosonicState):
         weights = weights[filt] + 0j
         weights = weights / weights.sum()
         # Damping scales the ideal peak positions by 1 / cosh(epsilon).
-        scale = (torch.pi * dqp.hbar) ** 0.5 / (2 * dqp.kappa) * torch.sqrt(1 - tanh**2)
+        # Differentiating sqrt(1 - tanh**2) is singular when tanh rounds to one.
+        decay = torch.exp(-damping)
+        scale = (torch.pi * dqp.hbar) ** 0.5 / dqp.kappa * decay / (1 + decay.square())
         means = points[filt] * scale + 0j
         covs = torch.eye(2, dtype=tanh.dtype, device=tanh.device) * dqp.hbar / (4 * dqp.kappa**2) * tanh
         super().__init__([covs, means, weights], 1, cutoff)

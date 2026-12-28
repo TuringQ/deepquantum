@@ -96,28 +96,20 @@ def test_ket_norm_cancels_large_exponents():
     torch.testing.assert_close(pair.partial_trace(0).norm(), torch.tensor([4.0], dtype=dtype))
 
 
-def test_underflow_drops_only_negligible_terms():
-    weak = coherent_superposition([0, 30], [1, 1e-4])
-    density = weak.to_dm()
-    torch.testing.assert_close(density.norm(), torch.ones(1, dtype=dtype), atol=2e-8, rtol=0)
-    # Losing a branch with a significant weight must not return a finite wrong value.
-    equal = coherent_superposition([0, 30], [1, 1])
-    for state in (equal.to_dm(), equal.tensor_product(equal)):
-        with pytest.raises(ValueError, match='finite'):
-            state.norm()
+@pytest.mark.parametrize('amplitude', [1e-4, 1.0])
+def test_products_preserve_distant_branches(amplitude):
+    state = coherent_superposition([0, 30], [1, amplitude])
+    norm = state.norm()
+    torch.testing.assert_close(state.to_dm().norm(), norm)
+    torch.testing.assert_close(state.tensor_product(state).norm(), norm.square())
 
 
-def test_partial_trace_clears_terms_by_their_weight():
-    # Tracing mode 1 cancels the exponent of the first branch and leaves that of the weak second one.
+def test_partial_trace_preserves_distant_branches():
     state = coherent_superposition([[0, 27], [27, 0], [3, 2]], [1, 1e-4, 0.5])
-    reduced = state.partial_trace(1)
-    torch.testing.assert_close(reduced.norm(), state.norm(), atol=2e-8, rtol=0)
-    # The weak branch carries 729 photons with weight 1e-8.
-    mean = state.photon_number_mean_var(0)[0]
-    torch.testing.assert_close(reduced.photon_number_mean_var()[0], mean, atol=2e-5, rtol=0)
-    # Tracing mode 0 leaves the large displacement in the dominant branch, which cannot be stored.
-    with pytest.raises(ValueError, match='finite'):
-        state.partial_trace(0).norm()
+    for wire in range(2):
+        reduced = state.partial_trace(wire)
+        torch.testing.assert_close(reduced.norm(), state.norm(), atol=1e-12, rtol=0)
+        torch.testing.assert_close(reduced.photon_number_mean_var(), state.photon_number_mean_var(1 - wire))
 
 
 def test_sequential_partial_traces():
@@ -126,8 +118,8 @@ def test_sequential_partial_traces():
     state = single.tensor_product(single).tensor_product(single)
     joint = state.partial_trace([0, 2])
     for reduced in (joint, state.partial_trace(2).partial_trace(0), state.to_dm().partial_trace([0, 2])):
-        torch.testing.assert_close(reduced.norm(), norm**3, atol=1e-7, rtol=0)
-        torch.testing.assert_close(reduced.to_fock(4), joint.to_fock(4), atol=1e-7, rtol=0)
+        torch.testing.assert_close(reduced.norm(), norm**3, atol=1e-12, rtol=0)
+        torch.testing.assert_close(reduced.to_fock(4), joint.to_fock(4), atol=1e-12, rtol=0)
 
 
 def test_density_kernel_keeps_derivatives_at_zero_amplitude():
@@ -141,9 +133,8 @@ def test_density_kernel_keeps_derivatives_at_zero_amplitude():
     # d<psi|psi>/da is twice the overlap with the other branch, although the first term has no weight.
     expected = torch.tensor(6 * math.exp(-0.005), dtype=dtype)
     torch.testing.assert_close(slope(26.3, 26.2), expected)
-    # A zero term that can no longer be stored must not be mistaken for a negligible one.
-    with pytest.raises(ValueError, match='finite'):
-        slope(26.7, 26.6)
+    # Direct products of these coefficients underflow, including the derivative at zero.
+    torch.testing.assert_close(slope(26.7, 26.6), expected)
 
 
 def test_thermal_trace():

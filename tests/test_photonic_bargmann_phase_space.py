@@ -362,12 +362,11 @@ def test_grid_state_structure(name):
 def test_bell_pair_marginals(squeezing_db):
     qunaught = dqp.QunaughtState(epsilon=damping(squeezing_db), backend='bargmann')
     bell = bell_pair(qunaught)
-    lost = math.exp((math.log(torch.finfo(torch.double).tiny) + 20) * 10 ** (-squeezing_db / 10))
     reduced = bell.partial_trace(1)
-    torch.testing.assert_close(readout(bell)[2], readout(reduced)[2], atol=1e-13 + lost, rtol=0)
+    torch.testing.assert_close(readout(bell)[2], readout(reduced)[2], atol=1e-13, rtol=0)
     reduced = bell.partial_trace(0)
     grid, values = density(bell, 0.4, 40.0, 2667, wire=1)
-    torch.testing.assert_close(values, density(reduced, 0.4, 40.0, 2667)[1], atol=1e-13 + lost, rtol=0)
+    torch.testing.assert_close(values, density(reduced, 0.4, 40.0, 2667)[1], atol=1e-13, rtol=0)
     step = grid[1] - grid[0]
     assert values.min() > -1e-14
     torch.testing.assert_close(values.sum() * step, double(1.0), atol=1e-10, rtol=0)
@@ -511,7 +510,7 @@ def test_blocks_do_not_change_values(monkeypatch):
         torch.testing.assert_close(density(x, 0.3)[1], marginal, atol=1e-14, rtol=0)
 
 
-def test_lost_branch_raises():
+def test_distant_branch_survives_projection():
     alphas = torch.tensor([0.0, 30.0], dtype=torch.cdouble)
     kernel = dqp.BargmannPolyExp(
         torch.zeros(1, 2, 1, 1, dtype=torch.cdouble),
@@ -523,10 +522,27 @@ def test_lost_branch_raises():
     grid = torch.linspace(center - 3, center + 3, 31, dtype=torch.double)
     values = state.marginal(0, 0.0, [center - 3, center + 3], 31, plot=False)[0]
     torch.testing.assert_close(values, gaussian(grid, center, vacuum_std() ** 2), atol=1e-12, rtol=0)
-    # The density kernel cannot store exp(-900).
-    for method in ('wigner', 'marginal'):
-        with pytest.raises(ValueError, match='finite'):
-            getattr(state.to_dm(), method)(0, plot=False)
+    # The projector needs exp(-900), outside the double-precision range.
+    projected = state.to_dm().marginal(0, 0.0, [center - 3, center + 3], 31, plot=False)[0]
+    torch.testing.assert_close(projected, values, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize('alpha,dtype', [(8.25, torch.cfloat), (26.25, torch.cdouble)])
+def test_projector_preserves_interference(alpha, dtype):
+    # An even cat has maximum parity even when its off-diagonal terms contribute almost nothing to the trace.
+    kernel = dqp.BargmannPolyExp(
+        torch.zeros(1, 2, 1, 1, dtype=dtype),
+        torch.tensor([[[alpha], [-alpha]]], dtype=dtype),
+        torch.full((1, 2), math.exp(-(alpha**2) / 2) / math.sqrt(2), dtype=dtype),
+    )
+    ket = dqp.BargmannState(kernel)
+    vacuum = dqp.BargmannState().to(ket.mat_a.real.dtype)
+    for state in (ket.to_dm(), ket.tensor_product(vacuum).partial_trace(1)):
+        assert state.norm().item() == pytest.approx(1.0, abs=1e-5)
+        w = state.wigner(0, 1, 1, 3, plot=False, normalize=False)[0, 1, 1]
+        p = state.marginal(0, PI / 2, 1, 3, plot=False)[0, 1]
+        assert w.item() == pytest.approx(1 / (2 * PI * vacuum_std() ** 2), abs=1e-5)
+        assert p.item() == pytest.approx(math.sqrt(2 / PI) / vacuum_std(), abs=1e-5)
 
 
 def test_unreliable_polynomials_raise(monkeypatch):

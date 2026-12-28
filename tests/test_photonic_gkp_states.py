@@ -289,14 +289,11 @@ def test_lossy_bell_pair_at_high_squeezing(squeezing_db):
     for wire in range(2):
         cir.loss_t(wire, torch.tensor(0.9, dtype=torch.double))
     lossy = cir()
-    # Density coefficients below the smallest normal number drop terms with this relative weight.
-    # Their large photon numbers amplify the effect on the moments.
-    lost = math.exp(math.log(torch.finfo(torch.double).tiny) * 10 ** (-squeezing_db / 10))
-    torch.testing.assert_close(lossy.norm(), torch.ones(1, dtype=torch.double), atol=1e-12 + lost, rtol=0)
+    torch.testing.assert_close(lossy.norm(), torch.ones(1, dtype=torch.double), atol=1e-12, rtol=0)
     lossy_mean = lossy.photon_number_mean_var(0)[0]
-    torch.testing.assert_close(lossy_mean, 0.9 * mean, rtol=1e-10 + 20 * lost, atol=0)
+    torch.testing.assert_close(lossy_mean, 0.9 * mean, rtol=1e-10, atol=0)
     (slope,) = torch.autograd.grad(lossy_mean.sum(), epsilon)
-    torch.testing.assert_close(slope, -1.8 * var[0, 0].detach(), rtol=1e-9 + 200 * lost, atol=0)
+    torch.testing.assert_close(slope, -1.8 * var[0, 0].detach(), rtol=1e-9, atol=0)
 
 
 @ket_units
@@ -307,21 +304,18 @@ def test_partial_trace_of_bell_pair(squeezing_db):
     bell = bell_pair(qunaught)
     input_var = qunaught.photon_number_mean_var()[1].detach()
     mean, var = (x.detach() for x in bell.photon_number_mean_var())
-    # Relative weight of terms that a density kernel cannot store in double precision, with a range of e^20
-    # reserved for later factors. Their large photon numbers amplify the effect on the moments.
-    lost = math.exp((math.log(torch.finfo(torch.double).tiny) + 20) * 10 ** (-squeezing_db / 10))
     density = bell.to_dm()
     for wire in range(2):
         reduced = bell.partial_trace(wire)
         reference = density.partial_trace(wire)
-        torch.testing.assert_close(reduced.norm(), torch.ones(1, dtype=torch.double), atol=1e-12 + lost, rtol=0)
-        torch.testing.assert_close(reduced.norm(), reference.norm(), atol=1e-12 + lost, rtol=0)
+        torch.testing.assert_close(reduced.norm(), torch.ones(1, dtype=torch.double), atol=1e-12, rtol=0)
+        torch.testing.assert_close(reduced.norm(), reference.norm(), atol=1e-12, rtol=0)
         reduced_mean, reduced_var = reduced.photon_number_mean_var()
-        torch.testing.assert_close(reduced_mean[:, 0], mean[:, 1 - wire], rtol=1e-11 + 20 * lost, atol=0)
-        torch.testing.assert_close(reduced_var[:, 0], var[:, 1 - wire], rtol=1e-11 + 200 * lost, atol=0)
-        torch.testing.assert_close(reduced.to_fock(6), reference.to_fock(6), atol=1e-12 + lost, rtol=0)
+        torch.testing.assert_close(reduced_mean[:, 0], mean[:, 1 - wire], rtol=1e-11, atol=0)
+        torch.testing.assert_close(reduced_var[:, 0], var[:, 1 - wire], rtol=1e-11, atol=0)
+        torch.testing.assert_close(reduced.to_fock(6), reference.to_fock(6), atol=1e-12, rtol=0)
         (slope,) = torch.autograd.grad(reduced_mean.sum(), epsilon, retain_graph=True)
-        torch.testing.assert_close(slope, -2 * input_var[0, 0], rtol=1e-9 + 200 * lost, atol=0)
+        torch.testing.assert_close(slope, -2 * input_var[0, 0], rtol=1e-9, atol=0)
 
 
 @ket_units
@@ -403,3 +397,69 @@ def test_damping_gradient_matches_number_variance(name, squeezing_db):
     torch.testing.assert_close(slope, -2 * second.sum().detach(), rtol=1e-9, atol=0)
     (norm_slope,) = torch.autograd.grad(state.norm().sum(), epsilon)
     assert norm_slope.abs() < 1e-9
+
+
+@ket_units
+def test_logical_zero_downcast():
+    def gradient(convert):
+        theta = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+        state = convert(dqp.GKPState(theta, 0.0, epsilon=0.1, backend='bargmann'))
+        p = state.marginal(0, math.pi / 2, npoints=41, plot=False)
+        return torch.autograd.grad(p.square().sum(), theta)[0]
+
+    reference = gradient(lambda g: g.to_dm())
+    for convert in (lambda g: g.to_dm().float(), lambda g: g.float().to_dm()):
+        torch.testing.assert_close(gradient(convert), reference, atol=1e-5, rtol=0)
+        state = convert(grid_state('0', backend='bargmann'))
+        torch.testing.assert_close(state.norm(), torch.ones(1), atol=1e-5, rtol=0)
+
+
+@ket_units
+def test_grid_product_with_auxiliary_downcast():
+    ket = dqp.QunaughtState(backend='bargmann')
+    photon = dqp.BargmannState([1]).double()
+    joint = ket.tensor_product(photon).float()
+    reference = ket.float().tensor_product(photon.float())
+    torch.testing.assert_close(joint.norm(), reference.norm(), atol=1e-5, rtol=0)
+
+
+@ket_units
+def test_high_squeezing_projectors():
+    q = dqp.QunaughtState(epsilon=0.02, backend='bargmann')
+    torch.testing.assert_close(q.to_dm().norm(), q.norm())
+    torch.testing.assert_close(q.to_dm().marginal(0, plot=False), q.marginal(0, plot=False))
+    q = dqp.QunaughtState(epsilon=0.04, backend='bargmann')
+    torch.testing.assert_close(q.to_dm().tensor_product(q).norm(), q.tensor_product(q).to_dm().norm())
+
+
+@ket_units
+@pytest.mark.parametrize('epsilon', [9.0, 10.0])
+def test_ill_conditioned_normalization(epsilon):
+    with pytest.raises(ValueError, match='normalization'):
+        dqp.GKPState(3 * math.pi / 4, math.pi, epsilon=epsilon, amp_cutoff=1e-9, backend='bargmann')
+
+
+def test_qunaught_default_marginal():
+    for eps in (0.05, EPSILON):
+        q = dqp.QunaughtState(epsilon=eps)
+        density = q.marginal(0, npoints=1001, plot=False)
+        assert density.min() >= -torch.finfo(density.dtype).eps
+
+
+@pytest.mark.parametrize('eps', [2.0, 3.0, 4.0])
+def test_qunaught_near_vacuum(eps):
+    q = dqp.QunaughtState(epsilon=torch.tensor(eps, dtype=torch.double))
+    cir = dq.QumodeCircuit(1, q, backend='bosonic')
+    cir()
+    actual = cir.photon_number_mean_var()
+    ref = dqp.QunaughtState(epsilon=eps, amp_cutoff=1e-12, backend='bargmann')
+    torch.testing.assert_close(actual, ref.photon_number_mean_var(), atol=1e-12, rtol=0)
+    assert all(x.item() >= 0 for x in actual)
+
+
+def test_qunaught_strong_damping_gradient():
+    eps = torch.tensor(10.0, dtype=torch.float, requires_grad=True)
+    value = dqp.QunaughtState(epsilon=eps).mean.real.square().sum()
+    slope = torch.autograd.grad(value, eps)[0]
+    assert value > 0
+    torch.testing.assert_close(slope, -2 * eps.tanh() * value, atol=0, rtol=1e-5)
