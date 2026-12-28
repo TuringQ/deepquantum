@@ -74,6 +74,9 @@ def _prepare_terms(state: BosonicState, dtype: torch.dtype) -> tuple[list[torch.
 
 
 def _normalized_source(state: BosonicState, total: torch.Tensor) -> bool:
+    # A trainable scalar can equal one without having a constant trace.
+    if state.weight.numel() == 1 and state.weight.requires_grad:
+        return False
     return getattr(state, '_normalized_source', False) and bool((total - 1).abs() <= 16 * _weight_eps(state.weight))
 
 
@@ -106,6 +109,9 @@ def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...])
 
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
     """Take the ordered tensor product of independent, single-batch Bosonic states.
+
+    After editing a prepared source's weights, pass a fresh ``BosonicState([cov, mean, weight])``
+    so native moment calculations do not assume a fixed unit trace.
 
     Args:
         *states: One or more sources in input wire order, sharing units and device.

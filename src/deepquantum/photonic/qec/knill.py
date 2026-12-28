@@ -10,6 +10,7 @@ from torch.utils.weak import WeakTensorKeyDictionary
 import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
+from ..gate import UAnyGate
 from ..measurement import Generaldyne
 from ..moments import gaussian_marginal
 from ..state import BosonicState
@@ -82,14 +83,14 @@ def _condition_bell(
     joint: list[torch.Tensor], data: int, a1: int, *, samples: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     n = joint[0].shape[-1] // 2
-    cir = QumodeCircuit(n, 'vac', backend='bosonic')
-    # Balanced splitter with an exact -i phase on A1. Rounding pi/2 would mix
-    # anti-squeezed q into the p reading. Both ports now use x homodyne.
-    splitter = joint[1].new_tensor([[1, -1], [-1j, -1j]]) * math.sqrt(0.5)
-    cir.any(splitter, wires=[data, a1])
+    cir = QumodeCircuit(n, joint, backend='bosonic')
+    # The exact -i phase keeps anti-squeezed q out of p. Validate the constant
+    # on CPU so TF32 rounding cannot trip the native unitarity check.
+    splitter = joint[1].new_tensor([[1, -1], [-1j, -1j]], device='cpu') * math.sqrt(0.5)
+    cir.add(UAnyGate(splitter, nmode=n, wires=[data, a1]).to(joint[0].device))
     if samples is not None and (samples.shape != (2,) or samples.is_complex() or not torch.isfinite(samples).all()):
         raise ValueError('Expected two finite real Bell samples')
-    cir(state=joint)
+    cir()
     # Only the measured marginal needs one covariance per component for sampling.
     cir.state[1] = cir.state[1].expand(-1, joint[2].shape[1], -1, -1)
     readings = []
@@ -278,7 +279,9 @@ class KnillGKP(nn.Module):
         step = joint[0].new_tensor(spacing)
         if not (torch.isfinite(step) & (step / 2 > 0)):
             raise ValueError('spacing and half-spacing must be representable in the state dtype')
-        raw, (cov, mean, weight) = _condition_bell(joint, data, a1, samples=samples)
+        # Keep the covariance and the real part of the complex mean at matching precision.
+        with torch.autocast(state.cov.device.type, enabled=False):
+            raw, (cov, mean, weight) = _condition_bell(joint, data, a1, samples=samples)
         y, residual, peak, parity = _decode_pair(raw, spacing)
 
         keep = [w for w in range(n) if w not in (data, a1)]

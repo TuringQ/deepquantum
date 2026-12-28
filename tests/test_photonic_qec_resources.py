@@ -142,7 +142,9 @@ def test_trainable_damping_and_resource_gradients(device):
         lambda e: gkp_bell(method='controlled', epsilon=e, amp_cutoff=0.005),
         lambda e: gkp_bell(method='qunaught_bs', epsilon=e, amp_cutoff=0.005),
     ):
-        state, fixed = prepare(eps), prepare(eps.detach())
+        with torch.autocast(device):
+            state = prepare(eps)
+        fixed = prepare(eps.detach())
         assert state.cov.dtype == torch.float32 and state.cov.device == eps.device
         torch.testing.assert_close(
             (state.cov, state.mean, state.weight), (fixed.cov, fixed.mean, fixed.weight), rtol=0, atol=0
@@ -348,16 +350,21 @@ def test_join_input_validation_and_independence():
         join_modes(huge, huge)
 
 
-def test_product_weight_scale_preserves_normalized_photon_moments():
+@pytest.mark.parametrize('scale,dtype,trainable', [(1.1, torch.bfloat16, False), (1.0, torch.double, True)])
+def test_product_weight_scale_preserves_normalized_photon_moments(scale, dtype, trainable):
     resource = prepare_gkp('qunaught', epsilon=0.32, amp_cutoff=0.1)
     vacuum = dqp.BosonicState('vac')
-    vacuum.weight = torch.tensor([[1.1]], dtype=torch.bfloat16)
+    vacuum.weight = torch.tensor([[scale]], dtype=dtype, requires_grad=trainable)
     product = join_modes(vacuum, resource)
     reference = dqp.QumodeCircuit(1, resource)
     circuit = dqp.QumodeCircuit(2, product)
     reference()
     circuit()
-    torch.testing.assert_close(circuit.photon_number_moments(wires=1), reference.photon_number_moments())
+    moments = circuit.photon_number_moments(wires=1)
+    torch.testing.assert_close(moments, reference.photon_number_moments())
+    if trainable:
+        grad = torch.autograd.grad(moments[1].sum(), vacuum.weight)[0]
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
 
 
 def test_qec_memory_limits():

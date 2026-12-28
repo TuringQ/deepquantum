@@ -2,6 +2,8 @@
 
 import math
 
+import torch
+
 from ...circuit import QumodeCircuit
 from ...state import BosonicState
 from ..states._grid import _Scalar, _options, _resolve_epsilon
@@ -62,4 +64,5 @@ def gkp_bell(
         circuit.bs([0, 1], inputs=pair.cov.new_tensor([math.pi / 4, 0.0]))
     else:
         circuit.cx([0, 1], inputs=pair.cov.new_tensor(1.0))
-    return BosonicState(circuit(), cutoff=pair.cutoff)
+    with torch.autocast(pair.cov.device.type, enabled=False):
+        return BosonicState(circuit(), cutoff=pair.cutoff)
