@@ -5,9 +5,9 @@ from typing import Any
 
 import torch
 
-from ..utils import _tensor_from_values
 from .circuit import QumodeCircuit
 from .gradient import _record_loss_fields
+from .measurement import _quadrature_records
 from .state import BargmannState, GaussianState
 from .submode import SubmodeResult
 
@@ -102,14 +102,7 @@ class QumodeCircuitTDM(QumodeCircuit):
         if self.backend == 'bosonic' and (memory is not None or samples is not None or lo is not None):
             raise NotImplementedError('TDM memory, fixed records and LO profiles require Gaussian or Bargmann states.')
         if samples is not None:
-            if isinstance(samples, (list, tuple)):
-                # Keep Python records at circuit precision and tensor entries on the autograd graph.
-                try:
-                    samples = _tensor_from_values(samples, self.measurements[0].phi.dtype)
-                except TypeError as exc:
-                    raise ValueError('samples must contain real quadrature outcomes.') from exc
-            else:
-                samples = torch.as_tensor(samples)
+            samples = _quadrature_records(samples, self.measurements[0].phi.dtype)
             if not 1 <= samples.ndim <= 3 or (nstep is not None and nstep != samples.shape[-1]):
                 raise ValueError('samples must have a trailing axis of length nstep.')
             nstep = samples.shape[-1]

@@ -14,7 +14,7 @@ from torch.utils._pytree import register_pytree_node
 
 import deepquantum.photonic as dqp
 
-from ..utils import _default_complex_dtype
+from ..utils import _default_complex_dtype, _tensor_from_values
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE, _SHEARS
 from .gate import Barrier, UAnyGate
@@ -316,6 +316,8 @@ def _lo_coefficients(
         coefficients = reference.new_zeros(nwire, nsubmode, dtype=dtype)
         coefficients[:, 0] = 1
         return coefficients
+    if isinstance(lo, (list, tuple)):
+        lo = _tensor_from_values(lo, dtype)
     coefficients = torch.as_tensor(lo, device=reference.device, dtype=dtype)
     if coefficients.ndim == 1:
         coefficients = coefficients.unsqueeze(0).expand(nwire, -1)

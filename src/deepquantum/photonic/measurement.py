@@ -8,10 +8,11 @@ import torch
 from scipy.special import factorial
 from torch import nn, vmap
 from torch.distributions.multivariate_normal import MultivariateNormal
+from torch.utils._pytree import tree_iter
 
 import deepquantum.photonic as dqp
 
-from ..utils import _as_real_tensor, _default_complex_dtype
+from ..utils import _as_real_tensor, _default_complex_dtype, _tensor_from_values
 from .bargmann import _project_homodyne
 from .channel import PhotonLoss
 from .gate import Displacement, PhaseShift
@@ -19,6 +20,16 @@ from .operation import Operation, evolve_den_mat, evolve_state
 from .qmath import sample_homodyne_fock, sample_reject_bosonic
 from .state import BargmannState, FockStateBosonic
 from .utils import _chunk_capacity
+
+
+def _quadrature_records(samples: Any, dtype: torch.dtype) -> torch.Tensor:
+    """Keep Python readings at circuit precision and tensor entries on the autograd graph."""
+    # Validate before a real cast, which can silently drop imaginary parts of NumPy scalars.
+    if any(x.is_complex() if isinstance(x, torch.Tensor) else np.iscomplexobj(x) for x in tree_iter(samples)):
+        raise ValueError('samples must contain real quadrature outcomes.')
+    if isinstance(samples, (list, tuple, float)):
+        return _tensor_from_values(samples, dtype)
+    return torch.as_tensor(samples)
 
 
 class Generaldyne(Operation):
@@ -64,9 +75,7 @@ class Generaldyne(Operation):
     @staticmethod
     def _format_samples(samples: Any, reference: torch.Tensor, nobs: int) -> torch.Tensor:
         """Validate one row of real quadrature outcomes per batch item."""
-        values = torch.as_tensor(samples)
-        if values.is_complex():
-            raise ValueError('samples must contain real quadrature outcomes.')
+        values = _quadrature_records(samples, reference.real.dtype)
         batch = reference.shape[0]
         shape = (batch, nobs)
         valid = values.shape == shape
@@ -74,7 +83,7 @@ class Generaldyne(Operation):
             valid = (batch == 1 or nobs == 1) and values.numel() == batch * nobs
         if not valid:
             raise ValueError(f'samples must have shape {shape}, got {tuple(values.shape)}.')
-        return torch.as_tensor(samples, dtype=reference.real.dtype, device=reference.device).reshape(shape)
+        return values.to(reference.real).reshape(shape)
 
     def _condition(
         self, x: list[torch.Tensor], observed: list[int], noise_cov: Any, samples: Any = None

@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -108,9 +109,11 @@ def test_batched_conditioning_matches_gaussian_regression(backend, submodes):
         model.s2().submodes([1.0, 0.3j])
     cir.set_hardware_model(model)
     out = cir.double()(data)
-    lo = torch.tensor([[0.7, 0.4j], [0.3j, 0.8]]) if submodes else None
-    records = torch.tensor([[0.2, -0.8], [0.3, 0.1]])
-    selected, density, info = cir.post_select_homodyne(samples=records, lo=lo, keep=[3, 1], return_info=True)
+    lo = torch.tensor([[0.7, 0.4j], [0.3j, 0.8]], requires_grad=True) if submodes else None
+    records = torch.tensor([[0.2, -0.8], [0.3, 0.1]], requires_grad=True)
+    selected, density, info = cir.post_select_homodyne(
+        samples=[list(row) for row in records], lo=lo.unbind() if submodes else None, keep=[3, 1], return_info=True
+    )
     assert info['remaining_wires'] == (3, 1)
     assert cir.state is out
     d = 2 if submodes else 1
@@ -133,7 +136,9 @@ def test_batched_conditioning_matches_gaussian_regression(backend, submodes):
     torch.testing.assert_close(density, expected)
     conditional = selected.quadrature_moments()
     torch.testing.assert_close(conditional, (expected_cov, expected_mean))
-    variables = (data, gain, noise, eta)
+    variables = (data, gain, noise, eta, records)
+    if submodes:
+        variables += (lo,)
     actual = torch.autograd.grad(density.sum() + sum(x.sum() for x in conditional), variables, retain_graph=True)
     ref = torch.autograd.grad(expected.sum() + expected_cov.sum() + expected_mean.sum(), variables)
     torch.testing.assert_close(actual, ref, rtol=1e-8, atol=1e-10)
@@ -170,7 +175,7 @@ def test_record_validation_and_zero_density():
     state, density = cir.post_select_homodyne(0, 0.0, normalize=False)
     torch.testing.assert_close(density, torch.zeros(1))
     torch.testing.assert_close(state.norm(), density)
-    for samples in (None, 0.4j, [0.1, 0.2], float('nan')):
+    for samples in (None, 0.4j, [np.complex128(0.4j)], [0.1, 0.2], float('nan')):
         with pytest.raises(ValueError, match='samples'):
             cir.post_select_homodyne(0, samples)
     with pytest.raises(ValueError, match='unmeasured'):
