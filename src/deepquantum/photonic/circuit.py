@@ -841,8 +841,13 @@ class QumodeCircuit(Operation):
         elif stepwise:
             cov, mean = operators([cov, mean])
         else:
-            sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
-            cov = sp_mat @ cov @ sp_mat.mT
+            if not operators:
+                # An identity matmul spreads an overflowing diagonal adjoint to
+                # unrelated entries through 0 * inf. Keep the output independent.
+                cov = cov.clone()
+            else:
+                sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
+                cov = sp_mat @ cov @ sp_mat.mT
             mean = self._get_displacement(mean, operators)
         return [cov.squeeze(0), mean.squeeze(0)]
 
@@ -3151,10 +3156,13 @@ class QumodeCircuit(Operation):
             because this derivative is generally nonlinear in the direction. For a single Gaussian
             component the moment is linear in its weight and the reverse derivative exists.
 
-            At high orders, intermediate gradients can overflow even for finite results. Signed or
-            complex components can also lose precision through cancellation. Use ``cir.to(torch.float64)``
-            before the forward pass where supported. At zero Fock probability, reverse gradients outside
-            the probability dtype's range are set to zero. Forward tangents are preserved.
+            For Gaussian components at risk of overflow, the moment calculation uses double
+            precision, on CPU for Apple MPS. Results retain the input device and real dtype.
+            A moment outside that dtype's range can be infinite even when its derivative and
+            lower orders are finite. Signed or complex terms can lose precision through
+            cancellation. Use ``cir.to(torch.float64)`` before the forward pass where supported.
+            At zero Fock probability, reverse gradients outside the probability dtype's range
+            are set to zero. Forward tangents are preserved.
 
         Examples:
             >>> import deepquantum as dq
