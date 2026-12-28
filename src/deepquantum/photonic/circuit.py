@@ -1031,7 +1031,6 @@ class QumodeCircuit(Operation):
         self._prepare_unroll_dict()
         loops = list(self._tdm_loop_map())
         nmode = self._nmode_tdm
-        measured = state is self.state_measured and len(self.measurements) == self.nmode
         if self._uses_submodes:
             from .submode import _basis_wires
 
@@ -1049,8 +1048,8 @@ class QumodeCircuit(Operation):
         if self.backend == 'bargmann':
             if not isinstance(state, BargmannState) or state.nmode != nmode:
                 raise ValueError(f'Pass the full Bargmann state of all {nmode} concurrent modes.')
-            if measured:
-                # Every measured port was reset to vacuum. Removing it preserves a pure trajectory.
+            if getattr(state, '_homodyne_retained', None) == tuple(loops):
+                # Only reset vacuum modes are removed, including for records from earlier calls.
                 return state._transform_modes(torch.eye(nmode, dtype=state.dtype, device=state.device)[loops])
             return state._marginal(loops)
         moments = self._tdm_gaussian_moments(
@@ -4020,7 +4019,9 @@ class QumodeCircuit(Operation):
         d = coefficients.shape[-1]
         keep = _basis_wires([w for w in range(self._nmode_tdm) if w not in wires], d)
         embedding = torch.eye(self._nmode_tdm * d, dtype=state.dtype, device=state.device)[:, keep]
-        return state._transform_modes(embedding), records, density
+        state = state._transform_modes(embedding)
+        state._homodyne_retained = tuple(keep)
+        return state, records, density
 
     def _measure_native_homodyne(
         self, shots: int = 1, wires: int | list[int] | None = None, phi: Any = None, lo: Any = None, samples: Any = None
@@ -4086,14 +4087,19 @@ class QumodeCircuit(Operation):
         if self.state is None:
             return
         assert isinstance(self.state, (list, torch.Tensor)), 'NOT valid when "is_prob" is True'
-        if not self.measurements and self.hardware_model is not None and self.hardware_model._has_terminal_homodyne:
-            self._validate_hardware_model(self.hardware_model)
+        calibrated = self.hardware_model is not None and self.hardware_model._has_terminal_homodyne
+        if not self.measurements and (calibrated or self._with_delay):
             selected = self.wires if wires is None else self._convert_indices(wires)
             if phi is None:
                 selected = sorted(selected)
             self._prepare_unroll_dict()
             mapped = [self._unroll_dict[w][-1] for w in selected] if self._with_delay else selected
-            return self._measure_homodyne_hardware(shots, mapped, phi, self.hardware_model, selected)
+            if calibrated:
+                self._validate_hardware_model(self.hardware_model)
+                return self._measure_homodyne_hardware(shots, mapped, phi, self.hardware_model, selected)
+            view = copy(self)
+            view.nmode, view._with_delay = self._nmode_tdm, False
+            return view.measure_homodyne(shots, mapped, phi=phi)
         if phi is not None and not self.measurements:
             selected = self.wires if wires is None else self._convert_indices(wires)
             reference = self.state if self.backend == 'fock' else self.state[0]
@@ -4209,6 +4215,7 @@ class QumodeCircuit(Operation):
         view = copy(self)
         view._modules = self._modules.copy()
         view.hardware_model = None
+        view._with_delay = False
         view.nmode = reference.shape[-1] // 2 if self.backend != 'fock' else self.nmode
         view.state = self.tensor_rep(self.state) if self.backend == 'fock' else list(self.state)
         run = model._new_run(self.backend, range(view.nmode))

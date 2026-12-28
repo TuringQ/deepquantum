@@ -320,3 +320,54 @@ def test_bargmann_sampled_single_photon_and_saved_collapse():
         expected, _ = cir.post_select_homodyne(samples=y)
         torch.testing.assert_close(current[0, :, 0, :], expected.to_fock(2)[0])
         torch.testing.assert_close(current[1], torch.zeros_like(current[1]))
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+def test_tdm_record_precision_and_reusing_an_earlier_trajectory(backend):
+    torch.set_default_dtype(torch.float32)
+    cir = dqp.QumodeCircuitTDM(1, 'vac', backend=backend, den_mat=False)
+    cir.s(0, 0.42, -0.1)
+    cir.delay(0, inputs=[0.61, 0.27])
+    cir.homodyne(0, 0.13)
+    cir.double()
+    records = torch.tensor([0.3, 0.62], dtype=torch.double)
+    first = cir(samples=records[:1].tolist())
+    torch.testing.assert_close(cir.samples, records[:1], rtol=0, atol=0)
+    expected = cir.tdm_memory(cir(samples=records))
+    earlier = cir.tdm_memory(first)
+    if backend == 'bargmann':
+        assert not earlier.den_mat
+    record = records[1].requires_grad_()
+    actual = cir.tdm_memory(cir(memory=earlier, samples=[record]))
+    assert torch.autograd.grad(cir.densities.sum(), record)[0].abs() > 0
+    if backend == 'bargmann':
+        torch.testing.assert_close(actual.to_fock(5), expected.to_fock(5))
+    else:
+        torch.testing.assert_close(actual, expected)
+    with pytest.raises(ValueError, match='real quadrature'):
+        cir(samples=[0.3j])
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+@pytest.mark.parametrize('calibrated', [False, True])
+def test_terminal_delay_homodyne_samples_only_spatial_outputs(backend, calibrated):
+    def build(delay):
+        cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+        if delay:
+            cir.delay(0, inputs=[0.32, 0.45])
+        cir.d(0, 2.0, 0.0)
+        cir.d(1, 3.0, torch.pi / 2)
+        if calibrated:
+            cir.set_hardware_model(dqp.HardwareModel().homodyne(1).readout(gain=1.5, bias=0.1))
+        cir.double()()
+        return cir
+
+    delayed, spatial = build(True), build(False)
+    angles = [torch.pi / 2, 0.0]
+    torch.testing.assert_close(delayed.homodyne_moments([1, 0], angles), spatial.homodyne_moments([1, 0], angles))
+    for phi in (None, angles):
+        torch.manual_seed(7)
+        samples = delayed.measure_homodyne(16, [1, 0], phi=phi)
+        torch.manual_seed(7)
+        reference = spatial.measure_homodyne(16, [1, 0], phi=phi)
+        torch.testing.assert_close(samples, reference)
