@@ -124,6 +124,21 @@ def test_resource_truncation():
         assert (density >= 0).all()
 
 
+def test_gkp_normalization_under_cancellation():
+    dqp.set_hbar(2.0)
+    angles = (3 * math.pi / 4, math.pi)
+    with pytest.raises(ValueError, match='normalization'):
+        prepare_gkp(angles, epsilon=3.3)
+    state = prepare_gkp(angles, epsilon=3.3, amp_cutoff=1e-12)
+    assert (state.marginal(0, xrange=[0.7, 1.2], npoints=5, plot=False) >= 0).all()
+    # Cancellation must not introduce spurious covariance skew during conditioning.
+    joint = join_modes(state, gkp_bell(epsilon=0.32))
+    qec.KnillGKP(0, 1, 2)._run(joint, samples=torch.tensor([4.1, 0.2]))
+    torch.set_default_dtype(torch.float32)
+    with pytest.raises(ValueError, match='normalization'):
+        prepare_gkp(angles, epsilon=3.3, amp_cutoff=1e-12)
+
+
 def test_resource_damping_and_unit_limits(monkeypatch):
     torch.set_default_dtype(torch.float)
     for label, damping in [('0', 1e-8), ('qunaught', torch.finfo(torch.float32).tiny)]:

@@ -470,6 +470,24 @@ def test_knill_marginal_probabilities():
         assert (cdf.diff(dim=0) @ out.weight[0].real >= -1e-12).all()
 
 
+def test_knill_rare_reading_under_truncation(bell_dtype):
+    dqp.set_hbar(2.0)
+    ec = qec.KnillGKP(0, 1, 2)
+    joint = _input('0', 'qunaught_bs')
+    opts = dict(epsilon=0.5, amp_cutoff=1e-7)
+    fine = join_modes(prepare_gkp('0', **opts), gkp_bell(**opts))
+    # Refinement restores positive mass in the central q bin and a distant p bin.
+    for readings, axis, lo in [([3.4, 5.0], 0, 0.0), ([-1.58, -5.96], 1, 4.0)]:
+        raw = torch.tensor(readings)
+        with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
+            ec._run(joint, samples=raw)
+        torch.testing.assert_close(exc.value.raw_samples, raw)
+        out, _ = ec._run(fine, samples=raw)
+        mu, sigma = out.mean[0, :, axis, 0].real, out.cov[0, :, axis, axis].sqrt()
+        mass = torch.special.ndtr((lo + 0.5 - mu) / sigma) - torch.special.ndtr((lo - mu) / sigma)
+        assert mass @ out.weight[0].real > 0
+
+
 def test_knill_coarse_grid_at_10db():
     dqp.set_hbar(2.0)
     joint = _coarse_input('+i', math.atanh(0.1), 0.1)

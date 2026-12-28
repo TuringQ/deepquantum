@@ -12,7 +12,24 @@ from ...state import BosonicState, GKPState
 from ..states._grid import _Scalar, _label_angles, _options, _qunaught, _resolve_epsilon, _scalar
 from .product import _check_size
 
-_DEFAULT_AMP_CUTOFF = 1e-5
+_MAX_AMP_CUTOFF = 1e-5
+_DEFAULT_AMP_CUTOFF = _MAX_AMP_CUTOFF
+
+
+@torch.no_grad()
+def _check_grid_normalization(state: BosonicState, epsilon: torch.Tensor, threshold: torch.Tensor, radius: int) -> None:
+    """Estimate the truncation and roundoff amplified by a signed logical grid's normalization."""
+    weights = state.weight[0]
+    # The central coefficient is one before normalization and filtering preserves inversion symmetry.
+    norm = weights[len(weights) // 2].real.reciprocal()
+    dropped = (2 * radius + 1) ** 2 - len(weights)
+    # Bound omitted mass inside the square by the number of dropped sites times
+    # the cutoff. Outside, integrate the Gaussian tails along both axes.
+    a = math.pi / 4 * epsilon.tanh()
+    tail = 2 * (1 + (math.pi / a).sqrt()) / (a * radius)
+    error = (dropped + tail) * threshold / norm + torch.finfo(weights.dtype).eps * weights.abs().sum()
+    if not (torch.isfinite(norm) & (norm > 0) & (error <= math.sqrt(_MAX_AMP_CUTOFF))):
+        raise ValueError('Unresolved GKP grid normalization. Reduce amp_cutoff or increase precision')
 
 
 @torch.no_grad()
@@ -30,7 +47,11 @@ def _check_moments(
     # Keep a shared covariance out of the cancelling signed sum.
     base = cov[0] if len(cov) == 1 else (weights[:, None, None] * cov).sum(0)
     # Weight first so a distant zero-weight component cannot overflow on squaring.
-    moment = base + (weights[:, None, None] * delta[:, :, None] * delta[:, None, :]).sum(0)
+    weighted = weights[:, None] * delta
+    qq, pp = (weighted * delta).sum(0)
+    # Compute the symmetric cross term once. Keep any skew in the supplied covariance.
+    qp = (weighted[:, 0] * delta[:, 1]).sum()
+    moment = base + torch.stack([qq, qp, qp, pp]).reshape(2, 2)
     # Promoting the measurement cannot undo rounding in the input covariance.
     eps = max(torch.finfo(source_dtype or cov.dtype).eps, torch.finfo(cov.dtype).eps)
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
@@ -82,7 +103,9 @@ def prepare_gkp(
     Logical states use the native ``GKPState`` with fixed damping. Grid parameters
     use the current PyTorch default floating-point dtype. Coarser truncation
     can disrupt cancellation between signed Wigner terms and produce negative
-    quadrature probabilities, which conditioning can amplify.
+    quadrature probabilities, which conditioning can amplify. Logical grids
+    are rejected if estimated truncation and roundoff after normalization
+    exceed the square root of the maximum cutoff.
 
     Args:
         label: ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'``, ``'-i'``, ``'qunaught'`` or
@@ -107,16 +130,14 @@ def prepare_gkp(
         angles = _scalar(angles[0], 'theta angle', options), _scalar(angles[1], 'phi angle', options)
     eps = _resolve_epsilon(epsilon, squeezing_db, options)
     threshold = _scalar(amp_cutoff, 'amp_cutoff', options).detach()
-    if not 0 < threshold <= _DEFAULT_AMP_CUTOFF:
-        raise ValueError(f'QEC requires 0 < amp_cutoff <= {_DEFAULT_AMP_CUTOFF:g} to limit grid truncation errors')
+    if not 0 < threshold <= _MAX_AMP_CUTOFF:
+        raise ValueError(f'QEC requires 0 < amp_cutoff <= {_MAX_AMP_CUTOFF:g} to limit grid truncation errors')
 
     radius = _check_grid_size(eps, threshold, angles is None, max_bytes)
     if angles is not None:
         with torch.device(eps.device):
             state = GKPState(*angles, epsilon=eps, amp_cutoff=threshold, cutoff=cutoff)
-        norm = state.weight[0, state.weight.shape[1] // 2].real.reciprocal()
-        if not torch.isfinite(norm) or norm <= torch.finfo(eps.dtype).eps:
-            raise ValueError('Invalid GKP grid normalization. Reduce amp_cutoff')
+        _check_grid_normalization(state, eps, threshold, radius)
     else:
         state = _qunaught(eps, threshold, cutoff, radius)
     if not (state.cov[..., 0, 0] > 0).all():

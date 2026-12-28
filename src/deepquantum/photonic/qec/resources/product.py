@@ -95,9 +95,11 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
     """Combine independent GKP data and resource states in input wire order.
 
     Before joining data with a Bell pair, estimate the number of components
-    as ``data.weight.numel() * bell.weight.numel()``. Knill random readout
+    as ``data.weight.numel() * bell.weight.numel()`` for the actual input label,
+    Bell preparation method and truncation. Knill random readout
     supports at most ``2**24`` components. For three modes, ``max_bytes`` counts
-    200 bytes per component in float32 or 400 in float64, excluding temporaries.
+    200 bytes per component in float32 or 400 in float64. Readout can promote
+    to float64 and peak memory includes additional temporary tensors.
     If the product is too large, reduce squeezing. Pruning signed components
     to save memory can produce negative measurement probabilities.
 

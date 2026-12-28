@@ -23,7 +23,9 @@ from .resources.product import (
     _uses_tf32,
     _validate_budget,
 )
-from .resources.resource import _check_moments
+from .resources.resource import _MAX_AMP_CUTOFF, _check_moments
+
+_BLOCK_SIZE = 65_536
 
 
 class KnillMeasurementError(ValueError):
@@ -81,26 +83,49 @@ def _default_spacing() -> float:
     return math.sqrt(math.pi) * (math.sqrt(dqp.hbar / 2) / dqp.kappa)
 
 
-def _weight_roundoff(weight: torch.Tensor) -> torch.Tensor:
-    return 32 * torch.finfo(weight.dtype).eps * weight.detach().abs().sum()
+def _weight_roundoff(abs_sum: torch.Tensor) -> torch.Tensor:
+    return 32 * torch.finfo(abs_sum.dtype).eps * abs_sum
 
 
 @torch.no_grad()
-def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tensor) -> None:
-    """Check the signed likelihood before its normalization loses the sign."""
+def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tensor) -> torch.Tensor:
+    """Check the signed density and return it relative to the highest Gaussian peak."""
     cov, mean, weight = state
     variance = cov[..., axis, axis]
     delta = sample - mean[..., axis, 0]
     weight = weight * torch.exp(-0.5 * (delta.square() / variance + variance.log()))
     total = weight.sum()
-    tol = _weight_roundoff(weight)
+    tol = _weight_roundoff(weight.abs().sum())
     if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
         raise ValueError('Invalid or unresolved conditional Bell density. Reduce amp_cutoff or increase precision')
+    return total.real * variance.amin().sqrt()
+
+
+def _check_marginals(cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor) -> None:
+    """Probe each quadrature within five vacuum standard deviations of its mean."""
+    step = math.sqrt(dqp.hbar / (4 * dqp.kappa**2)) / 2
+    edges = torch.arange(-10, 11, device=cov.device, dtype=cov.dtype) * step
+    tol = _weight_roundoff(weight.abs().sum()).clamp_min(_MAX_AMP_CUTOFF)
+    reference = mean[weight.abs().argmax()]
+    total = weight.sum()
+    for axis in (0, 1):
+        delta = mean[:, axis] - reference[axis]
+        center = (delta * weight).sum() / total
+        cdf = torch.zeros_like(edges)
+        # Limit temporary storage even when the Bell product contains millions of terms.
+        for start in range(0, len(weight), _BLOCK_SIZE):
+            block = slice(start, start + _BLOCK_SIZE)
+            variance = cov[:, axis, axis] if len(cov) == 1 else cov[block, axis, axis]
+            z = (edges[:, None] - (delta[block] - center)) / variance.sqrt()
+            z.masked_fill_(weight[block] == 0, 0)
+            cdf += (torch.special.ndtr(z) * weight[block]).sum(-1)
+        if not (cdf.diff() >= -tol).all():
+            raise ValueError('Negative conditional quadrature probability. Reduce amp_cutoff or increase precision')
 
 
 @torch.no_grad()
-def _check_logical_characteristics(state: BosonicState, wire: int, spacing: float) -> None:
-    """Check the output mode along both axes and both diagonals of the square grid."""
+def _check_logical_output(state: BosonicState, wire: int, spacing: float, *, check_marginals: bool) -> None:
+    """Check logical characteristics and, when needed, real quadrature probabilities."""
     axes = slice(wire, None, state.nmode)
     cov = state.cov[0, :, axes, axes]
     mean = state.mean[0, :, axes, 0]
@@ -110,10 +135,9 @@ def _check_logical_characteristics(state: BosonicState, wire: int, spacing: floa
     physical_grid = math.isclose(spacing, grid, rel_tol=4 * math.ulp(1.0))
     k = math.pi / (grid if physical_grid else spacing)
     # Bound temporary storage and leave a shared covariance unexpanded.
-    block_size = 65_536
     partials = []
-    for start in range(0, len(weight), block_size):
-        block = slice(start, start + block_size)
+    for start in range(0, len(weight), _BLOCK_SIZE):
+        block = slice(start, start + _BLOCK_SIZE)
         q, p = mean[block].unbind(-1)
         v = cov if len(cov) == 1 else cov[block]
         qq, pp = v[:, 0, 0], v[:, 1, 1]
@@ -129,11 +153,14 @@ def _check_logical_characteristics(state: BosonicState, wire: int, spacing: floa
     bound = chi2[:2].sum() + chi2[2:].amax() if physical_grid else chi2.amax()
     if not bound <= (1 + 64 * torch.finfo(weight.dtype).eps) ** 2:
         raise ValueError('Unphysical logical characteristic function. Reduce amp_cutoff')
+    # Real Gaussian CDFs apply only when all contributing centers are real.
+    if check_marginals and (weight.real < 0).any() and not ((weight != 0) & mean.imag.any(-1)).any():
+        _check_marginals(cov, mean.real, weight.real)
 
 
 def _condition_bell(
     joint: list[torch.Tensor], data: int, a1: int, readings: list[torch.Tensor], *, samples: torch.Tensor | None = None
-) -> list[torch.Tensor]:
+) -> tuple[list[torch.Tensor], torch.Tensor]:
     n = joint[0].shape[-1] // 2
     cir = QumodeCircuit(n, joint, backend='bosonic')
     # The exact -i phase keeps anti-squeezed q out of the p readout.
@@ -144,14 +171,15 @@ def _condition_bell(
     cir()
     # Only the measured marginal needs one covariance per component for sampling.
     cir.state[1] = cir.state[1].expand(-1, joint[2].shape[1], -1, -1)
+    likelihood = joint[0].new_ones(())
     for i, wire in enumerate((data, a1)):
         sample = cir.measure_homodyne(shots=1, wires=wire, phi=0.0) if samples is None else samples[i].to(joint[0])
         readings.append(sample)
         homodyne = Generaldyne(nmode=n, wires=wire)
         conditioned = homodyne(cir.state, samples=sample)
-        _check_bell_density(cir.state, wire, homodyne.samples)
+        likelihood *= _check_bell_density(cir.state, wire, homodyne.samples)
         cir.state = conditioned
-    return cir.state
+    return cir.state, likelihood
 
 
 def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -182,7 +210,10 @@ class KnillGKP(nn.Module):
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes
     and either diagonal must sum to at most one. Other spacings use individual
-    bounds only. These are necessary conditions for a physical state.
+    bounds only. When cancellation or low likelihood can amplify truncation,
+    signed grids with real centers are also checked for negative probabilities
+    in finite q and p bins.
+    These checks cannot certify positivity.
     Discarding failures and resampling biases the distribution of outcomes.
 
     Args:
@@ -327,7 +358,8 @@ class KnillGKP(nn.Module):
         joint = _prepare_terms(state, dtype)
         # Signed GKP components must give a resolvable positive trace before sampling.
         total = joint[2].detach().sum()
-        tol = _weight_roundoff(joint[2])
+        abs_sum = joint[2].detach().abs().sum()
+        tol = _weight_roundoff(abs_sum)
         if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
             raise ValueError('Invalid Bell input trace or unresolved weight cancellation')
         step = joint[0].new_tensor(spacing)
@@ -337,7 +369,7 @@ class KnillGKP(nn.Module):
         try:
             # Keep the covariance and the real part of the complex mean at matching precision.
             with torch.autocast(state.cov.device.type, enabled=False):
-                cov, mean, weight = _condition_bell(joint, data, a1, readings, samples=samples)
+                (cov, mean, weight), likelihood = _condition_bell(joint, data, a1, readings, samples=samples)
             raw = torch.stack(readings)
             y, residual, peak, parity = _decode_pair(raw, spacing)
 
@@ -353,8 +385,9 @@ class KnillGKP(nn.Module):
             for wire, original in enumerate(keep):
                 _check_moments(out, wire, source_dtypes[original], input_scales[original])
             new_wire = keep.index(a2)
-            # A real recovery displacement changes only the phase of each characteristic.
-            _check_logical_characteristics(out, new_wire, spacing)
+            # Use absolute input mass to account for cancellation as well as rare readings.
+            check_marginals = bool(likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum)
+            _check_logical_output(out, new_wire, spacing, check_marginals=check_marginals)
             active = recovery == 'active'
             if active:
                 displacement = parity.to(out.cov) * spacing
