@@ -310,27 +310,34 @@ class BargmannPolyExp:
 
         The remaining free variables keep their relative order.
         """
+        a, b, factor = self._contract_terms(pairs, logarithmic=False)
+        coeff_c = self.coeff_c * factor.reshape(self.batch_size, self.nlin, *([1] * len(self.aux_sizes)))
+        return self._from_tensors(a, b, coeff_c, self.aux_sizes)
+
+    def _contract_terms(
+        self, pairs: list[tuple[int, int]], *, logarithmic: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Integrate the Gaussian part, optionally deferring exponentiation until a record is known."""
         if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
             raise ValueError('Only free variables can be integrated')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
-        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
+        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs, logarithmic=logarithmic)
         nkeep = mat_a.shape[-1]
-        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * len(self.aux_sizes)))
-        return BargmannPolyExp._from_tensors(
-            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
-        )
+        return mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), factor.reshape(batch, nlin)
 
-    def _substitute_last(self, value: torch.Tensor, rows: torch.Tensor | None = None) -> 'BargmannPolyExp':
-        """Fix the last free variable to one value per batch row, before taking auxiliary derivatives."""
+    def _substitute_last(
+        self, value: torch.Tensor, exponent: torch.Tensor, rows: torch.Tensor | None = None
+    ) -> 'BargmannPolyExp':
+        """Evaluate the full exponent at the measured value, before taking auxiliary derivatives."""
         index = self.nfree - 1
         keep = [i for i in range(self.nvar) if i != index]
         x = value.reshape(-1, 1)
         a, b, c = self.mat_a, self.vec_b, self.coeff_c
         if rows is not None:
-            a, b, c = a[rows], b[rows], c[rows]
-        factor = ((a[..., index, index] * x / 2 + b[..., index]) * x).exp()
+            a, b, c, exponent = a[rows], b[rows], c[rows], exponent[rows]
+        factor = (exponent + (a[..., index, index] * x / 2 + b[..., index]) * x).exp()
         return self._from_tensors(
             a[..., keep, :][..., keep],
             b[..., keep] + a[..., keep, index] * x[..., None],
@@ -587,7 +594,7 @@ def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.
 
 def _project_homodyne(
     state: BargmannPolyExp, modes: list[int], u: torch.Tensor, std: torch.Tensor, den_mat: bool
-) -> BargmannPolyExp:
+) -> tuple[BargmannPolyExp, torch.Tensor]:
     r"""Leave the centered record in vacuum standard deviations as the last free variable.
 
     For a density operator, the POVM kernel in the measured ket and bra variables z is
@@ -606,7 +613,10 @@ def _project_homodyne(
     mat_a = torch.cat((row[None], torch.cat((u[:, None], block), dim=1)))
     coeff_c = (math.sqrt(2 * math.pi) * std).reciprocal()
     kernel = _gaussian_bargmann(mat_a, torch.zeros_like(row), coeff_c if den_mat else coeff_c.sqrt())
-    return state.tensor_product(kernel).contract([(m, state.nfree + 1 + i) for i, m in enumerate(modes)])
+    joint = state.tensor_product(kernel)
+    pairs = [(m, state.nfree + 1 + i) for i, m in enumerate(modes)]
+    a, b, exponent = joint._contract_terms(pairs, logarithmic=True)
+    return BargmannPolyExp._from_tensors(a, b, joint.coeff_c, joint.aux_sizes), exponent
 
 
 def gaussian_channel_to_bargmann(
@@ -1508,7 +1518,7 @@ def _single_mode_density(
 
 
 def gaussian_contract(
-    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]]
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]], *, logarithmic: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
     r"""Integrate pairs of variables of a batched Gaussian kernel.
 
@@ -1541,6 +1551,7 @@ def gaussian_contract(
         mat_a: Complex symmetric tensor of shape ``(K, N, N)``.
         vec_b: Complex tensor of shape ``(K, N)``.
         pairs: Pairs of distinct variable indices to integrate.
+        logarithmic: Return the sum of per-pair log factors in place of the factor. Default: ``False``
 
     Returns:
         ``(mat_a, vec_b, factor, keep)`` where ``mat_a`` has shape ``(K, n, n)``, ``vec_b`` has shape
@@ -1554,7 +1565,7 @@ def gaussian_contract(
     if len(set(integrated)) != len(integrated) or any(i < 0 or i >= nvar for i in integrated):
         raise ValueError('Integrated variable pairs must use distinct valid indices')
     remaining = list(range(nvar))
-    factor = mat_a.new_ones(mat_a.shape[0])
+    factor = mat_a.new_zeros(mat_a.shape[0]) if logarithmic else mat_a.new_ones(mat_a.shape[0])
     omega = mat_a.new_tensor([[0, 1], [1, 0]])
     for first, second in pairs:
         pair_idx = [remaining.index(first), remaining.index(second)]
@@ -1580,7 +1591,8 @@ def gaussian_contract(
         # det(I - Omega A) = -det(Omega - A). The two-by-two formula also keeps
         # complex64 gradients in the input dtype when the default dtype is double.
         det = system[:, 0, 1] * system[:, 1, 0] - system[:, 0, 0] * system[:, 1, 1]
-        factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
+        exponent = (vec_b_i * sol[..., -1]).sum(-1) / 2
+        factor = factor + exponent - det.log() / 2 if logarithmic else factor * exponent.exp() / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
     return mat_a, vec_b, factor, remaining
 

@@ -143,7 +143,7 @@ def test_gkp_mixed_angle_precision_and_gradient():
 
 @pytest.mark.parametrize('state', ['cat', 'gkp'])
 @pytest.mark.parametrize('backend', ['gaussian', 'fock', 'bargmann', 'bosonic'])
-def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):
+def test_cat_and_gkp_replace_supported_sources_only(backend, state):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend, basis=False, cutoff=5)
     prepare = getattr(cir, state)
     inputs = dict(r=1.0, theta=0.0, p=1) if state == 'cat' else dict(theta=0.0, phi=0.0, amp_cutoff=0.1, epsilon=0.2)
@@ -159,6 +159,19 @@ def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):
         cir.single_photon(0)
     cir()
     before = cir.photon_number_mean_var()[0]
+    if backend == 'bargmann':
+        prepare(0, **inputs)
+        assert cir.state is None
+        output = cir()
+        torch.testing.assert_close(output.norm(), torch.ones_like(output.norm()))
+        ket = output.to_fock()[0]
+        if state == 'cat':
+            assert ket[3].abs() > 0.1
+            torch.testing.assert_close(ket[::2], torch.zeros_like(ket[::2]))
+        else:
+            assert ket[0].abs() > 0.1
+            torch.testing.assert_close(ket[1::2], torch.zeros_like(ket[1::2]))
+        return
     with pytest.raises(NotImplementedError, match='Bosonic'):
         prepare(0, **inputs)
     cir()

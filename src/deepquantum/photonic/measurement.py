@@ -181,7 +181,7 @@ def _sample_bargmann_quadrature(
         raise ValueError('Invalid quadrature moments for Homodyne sampling.')
     phase = torch.complex(phi.cos(), -phi.sin()).reshape(1)
     normalized = marginal.to_dm()._normalize(marginal.norm())
-    pdf = _project_homodyne(normalized.polyexp, [0], phase, center.new_tensor(v**0.5), True)
+    pdf, exponent = _project_homodyne(normalized.polyexp, [0], phase, center.new_tensor(v**0.5), True)
     item_bytes = sum(x[0].numel() * x.element_size() for x in (pdf.mat_a, pdf.vec_b, pdf.coeff_c))
     capacity = _chunk_capacity(center.device, 4 * item_bytes)
     # Equal masses in a uniform core and reciprocal tails. Keep the first
@@ -200,7 +200,7 @@ def _sample_bargmann_quadrature(
         bound = height[rows] * torch.where(tail, u.square(), 1.0)
         density = torch.cat(
             [
-                pdf._substitute_last(trial[s : s + capacity] / v**0.5, rows[s : s + capacity]).evaluate().real
+                pdf._substitute_last(trial[s : s + capacity] / v**0.5, exponent, rows[s : s + capacity]).evaluate().real
                 for s in range(0, len(rows), capacity)
             ]
         )
@@ -267,8 +267,8 @@ class _HomodyneSettings:
             if mixed:
                 state = state.to_dm()
             modes = list(range(position * d, (position + 1) * d))
-            projected = _project_homodyne(state.polyexp, modes, u[i], std[i], state.den_mat)
-            state = state._new(projected._substitute_last((value - self.bias[i]) / std[i]))
+            projected, exponent = _project_homodyne(state.polyexp, modes, u[i], std[i], state.den_mat)
+            state = state._new(projected._substitute_last((value - self.bias[i]) / std[i], exponent))
         return state, torch.stack(records, -1) if samples is None else samples
 
     def measure_gaussian(

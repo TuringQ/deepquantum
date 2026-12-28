@@ -1151,6 +1151,23 @@ class BosonicState(nn.Module):
         return marginal_vals
 
 
+def _cat_overlap(intensity: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the relative bra phase, coherent overlap and half the cat norm squared."""
+    # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
+    exponent = -2 * intensity
+    overlap = exponent.exp()
+    # Integer parity has an exact real phase, including for floating-point tensors.
+    parity = p.round() if p.is_floating_point() else p
+    phase = 1 - 2 * (parity % 2)
+    if p.is_floating_point():
+        phase = phase * torch.exp(-1j * torch.pi * (p - parity))
+    norm = -exponent.expm1() + (1 + phase.real) * overlap
+    with _validation_values(norm) as (values, _):
+        if (values == 0).any():
+            raise ValueError('An odd cat state requires a nonzero displacement.')
+    return phase, overlap, norm
+
+
 class CatState(BosonicState):
     r"""Single-mode cat state.
 
@@ -1175,25 +1192,14 @@ class CatState(BosonicState):
         r = _as_real_tensor(r)
         theta = _as_real_tensor(theta)
         if not isinstance(p, torch.Tensor):
-            p = torch.tensor(p, dtype=torch.long)
+            p = torch.as_tensor(p, device=r.device)
         alpha = torch.stack([r * theta.cos(), r * theta.sin()])
         covs = torch.eye(2, dtype=alpha.dtype, device=alpha.device) * (dqp.hbar / (4 * dqp.kappa**2))
         cross = torch.stack([alpha[1], -alpha[0]]) * 1j
         axis = alpha + 0j
         means = torch.stack([axis, -axis, cross, -cross]) * (dqp.hbar**0.5 / dqp.kappa)
 
-        # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
-        exponent = -2 * alpha.square().sum(0)
-        overlap = exponent.exp()
-        # Integer parity has an exact real phase, including for floating-point tensors.
-        parity = p.round() if p.is_floating_point() else p
-        phase = 1 - 2 * (parity % 2)
-        if p.is_floating_point():
-            phase = phase * torch.exp(-1j * torch.pi * (p - parity))
-        norm = -exponent.expm1() + (1 + phase.real) * overlap
-        with _validation_values(norm) as (values, _):
-            if (values == 0).any():
-                raise ValueError('An odd cat state requires a nonzero displacement.')
+        phase, overlap, norm = _cat_overlap(alpha.square().sum(0), p)
         # Each diagonal term and its interference partner contribute 1/2 to the real trace.
         interference = 0.5 * overlap * phase / norm + 0j
         diagonal = 0.5 - interference.real + 0j

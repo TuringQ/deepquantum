@@ -1,5 +1,6 @@
 """Photonic input preparations and coefficients in an orthogonal basis."""
 
+import math
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -10,7 +11,7 @@ import deepquantum.photonic as dqp
 from ..qmath import partial_trace
 from .bargmann import BargmannPolyExp, _gaussian_bargmann
 from .qmath import _normalize_coefficients
-from .state import BargmannState
+from .state import BargmannState, _cat_overlap
 
 if TYPE_CHECKING:
     from .hardware import _HardwareRun
@@ -158,6 +159,67 @@ class Submodes(nn.Module):
         This finite-gain intensity mode number approaches the Schmidt number at low gain.
         """
         return self.mean_photon_weights(r).square().sum(-1).reciprocal()
+
+
+class _BargmannSource(nn.Module):
+    """Prepare a fresh single-mode Gaussian superposition from scalar controls on each pass."""
+
+    def __init__(self, kind: str, **controls: Any) -> None:
+        super().__init__()
+        self.kind = kind
+        self.controls = tuple(controls)
+        for name, value in controls.items():
+            if value is None:
+                value = torch.rand(()) * (1 if name == 'r' else 2 * torch.pi)
+            value = torch.as_tensor(value)
+            if value.numel() != 1 or value.is_complex() or not bool(torch.isfinite(value).all()):
+                raise ValueError(f'{name} must be a finite real scalar.')
+            if isinstance(value, nn.Parameter):
+                self.register_parameter(name, value)
+            else:
+                self.register_buffer(name, value)
+
+    def forward(self, state: BargmannState, run: '_HardwareRun') -> BargmannState:
+        """Insert a normalized ket or its projector before applying the circuit optics."""
+        values = {key: getattr(self, key).to(state.mat_a.real).reshape(()) for key in self.controls}
+        a, b, c = self._cat(**values) if self.kind == 'cat' else self._gkp(**values)
+        kernel = BargmannPolyExp._from_tensors(a.to(b).expand(1, len(b), 1, 1), b[None, :, None], c[None])
+        ket = BargmannState(kernel, cutoff=state.cutoff)
+        if self.kind == 'gkp':
+            ket = ket._normalize(ket.norm())
+        return state._replace_modes(list(run.wires), ket)
+
+    @staticmethod
+    def _cat(r: torch.Tensor, theta: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        alpha = torch.complex(r * theta.cos(), r * theta.sin())
+        phase, _, norm = _cat_overlap(r.square(), p)
+        c = torch.stack([alpha.new_ones(()), phase.conj()]) * ((-r.square() / 2).exp() / (2 * norm).sqrt())
+        return alpha.new_zeros(()), torch.stack([alpha, -alpha]), c
+
+    @staticmethod
+    def _gkp(
+        theta: torch.Tensor, phi: torch.Tensor, amp_cutoff: torch.Tensor, epsilon: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not bool((epsilon > 0) & (amp_cutoff > 0) & (amp_cutoff < 1)):
+            raise ValueError('GKP preparation requires epsilon > 0 and 0 < amp_cutoff < 1.')
+        # In coordinates with [q,p]=i the comb peaks lie at q=k sqrt(pi).
+        # Damping by exp(-epsilon n) substitutes z -> exp(-epsilon) z in each
+        # position eigenket. Its norm envelope is exp(-q^2 tanh(epsilon)/2).
+        extent = (-2 * amp_cutoff.log() / (torch.pi * epsilon.tanh())).sqrt()
+        # Squaring the vacuum amplitude and evaluating its compensating Gaussian
+        # integral must both fit the working precision. Never silently trim a peak.
+        if not bool(torch.pi * extent.floor().square() < math.log(torch.finfo(theta.dtype).max)):
+            raise ValueError(
+                'GKP envelope exceeds the kernel precision. Increase amp_cutoff or epsilon, or use double precision.'
+            )
+        radius = max(1, int(extent))
+        k = torch.arange(-radius, radius + 1, device=theta.device)
+        q = k.to(theta) * math.sqrt(torch.pi)
+        damping = (-epsilon).exp()
+        zero = (theta / 2).cos()
+        one = (theta / 2).sin() * torch.complex(phi.cos(), -phi.sin())
+        c = torch.where(k % 2 == 0, zero.to(one.dtype), one) * (-q.square() / 2).exp()
+        return -damping.square(), (math.sqrt(2) * damping * q).to(c.dtype), c
 
 
 class ThermalSource(nn.Module):

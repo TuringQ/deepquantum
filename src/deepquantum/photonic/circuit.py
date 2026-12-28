@@ -91,7 +91,7 @@ from .qmath import (
     sub_matrix,
     williamson,
 )
-from .source import SinglePhotonSource, Submodes, ThermalSource
+from .source import SinglePhotonSource, Submodes, ThermalSource, _BargmannSource
 from .state import (
     BargmannState,
     BosonicState,
@@ -4364,37 +4364,67 @@ class QumodeCircuit(Operation):
         return source
 
     def cat(self, wires: int, r: Any = None, theta: Any = None, p: int = 1) -> None:
-        """Prepare a cat state on the Bosonic backend.
+        r"""Prepare a normalized superposition of two coherent states on one input.
 
-        ``r`` and ``theta`` are the displacement magnitude and angle respectively.
-        ``p`` is the parity, corresponding to an even or odd cat state when ``p=0`` or ``p=1`` respectively.
+        The Bargmann backend uses two ket terms or their four density components.
+        The Bosonic backend uses four phase-space Gaussians including the coherences.
+
+        Args:
+            wires: Input spatial wire
+            r: Coherent displacement magnitude. Default: a random value in [0, 1)
+            theta: Displacement angle in radians. Default: a random angle
+            p: Relative phase in units of :math:`\pi`. Use 0 for even or 1 for odd. Default: 1
         """
+        if self.backend == 'bargmann':
+            (wire,) = self._convert_indices(wires)
+            self.sources[str(wire)] = _BargmannSource('cat', r=r, theta=theta, p=p)
+            self._invalidate_state()
+            return
         if self.backend != 'bosonic':
-            raise NotImplementedError('Cat states require the Bosonic backend.')
+            raise NotImplementedError('Cat states require the Bosonic or Bargmann backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
             self._bosonic_states = nn.ModuleList([BosonicState(state='vac', nmode=1, cutoff=self.cutoff)] * self.nmode)
         cat = CatState(r=r, theta=theta, p=p, cutoff=self.cutoff)
         self._bosonic_states[wires] = cat
+        self._invalidate_state()
 
     def gkp(
         self, wires: int, theta: Any = None, phi: Any = None, amp_cutoff: float = 0.1, epsilon: float = 0.05
     ) -> None:
-        """Prepare a GKP state on the Bosonic backend.
+        r"""Prepare a finite-energy GKP state on one input.
 
-        ``theta`` and ``phi`` are angles in Bloch sphere.
-        ``amp_cutoff`` is the amplitude threshold for keeping the terms.
-        ``epsilon`` is the finite energy damping parameter.
+        The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
+        Bargmann uses a normalized ket of damped position peaks, or its projector. It retains
+        peaks with envelope :math:`\exp[-\pi k^2\tanh(\epsilon)/2]` above the threshold, including
+        at least the nearest peaks of both logical states. Gradients apply at fixed peak count.
+        Use double precision for narrow peaks. Bosonic thresholds the signed phase-space sum.
+        Use ``GKPState(...).to_bargmann()`` to preserve that specific finite expansion.
+
+        Args:
+            wires: Input spatial wire
+            theta: Bloch polar angle. Default: a random angle
+            phi: Bloch azimuth. Default: a random angle
+            amp_cutoff: Amplitude threshold between zero and one. Default: 0.1
+            epsilon: Positive damping parameter in :math:`e^{-\epsilon\hat n}`. Default: 0.05
         """
+        if self.backend == 'bargmann':
+            (wire,) = self._convert_indices(wires)
+            self.sources[str(wire)] = _BargmannSource(
+                'gkp', theta=theta, phi=phi, amp_cutoff=amp_cutoff, epsilon=epsilon
+            )
+            self._invalidate_state()
+            return
         if self.backend != 'bosonic':
-            raise NotImplementedError('GKP states require the Bosonic backend.')
+            raise NotImplementedError('GKP states require the Bosonic or Bargmann backend.')
         if str(wires) in self.sources:
             del self.sources[str(wires)]
         if self._bosonic_states is None:
             self._bosonic_states = nn.ModuleList([BosonicState(state='vac', nmode=1, cutoff=self.cutoff)] * self.nmode)
         gkp = GKPState(theta=theta, phi=phi, amp_cutoff=amp_cutoff, epsilon=epsilon, cutoff=self.cutoff)
         self._bosonic_states[wires] = gkp
+        self._invalidate_state()
 
     def add(self, op: Operation, encode: bool = False, wires: int | list[int] | None = None) -> None:
         """A method that adds an operation to the photonic quantum circuit.

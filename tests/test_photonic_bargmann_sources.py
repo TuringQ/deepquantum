@@ -1,5 +1,7 @@
 """Finite Gaussian superpositions and the boundary of termwise state conversion."""
 
+import math
+
 import pytest
 import torch
 
@@ -83,3 +85,139 @@ def test_bosonic_conversion_rejects_polynomials_and_complex_covariances():
     state = dqp.BargmannState(dqp.BargmannPolyExp(mat_a, mat_a.new_zeros(1, 2, 1), mat_a.new_ones(1, 2)))
     with pytest.raises(ValueError, match='real positive-definite'):
         state.to_bosonic()
+
+
+@pytest.mark.parametrize('den_mat', [False, True])
+@pytest.mark.parametrize('p', [0, 1, 0.37])
+def test_native_cat_and_repeated_backward(den_mat, p):
+    r = torch.nn.Parameter(torch.tensor(0.72))
+    angle = torch.tensor(-0.63, requires_grad=True)
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat, cutoff=1)
+    cir.cat(0, r, angle, p)
+    assert next(cir.parameters()) is r
+    for _ in range(2):
+        state = cir()
+        assert state.polyexp.nlin == (4 if den_mat else 2)
+        expected = _cat_fock(r, angle, torch.tensor(p), 12)
+        expected_dm = torch.outer(expected, expected.conj())
+        actual = state.to_dm().to_fock(12)[0]
+        torch.testing.assert_close(actual, expected_dm, atol=1e-13, rtol=1e-10)
+        torch.testing.assert_close(state.norm(), torch.ones(1))
+        torch.testing.assert_close(
+            torch.autograd.grad(actual[1, 3].imag + actual[0, 2].real, (r, angle)),
+            torch.autograd.grad(expected_dm[1, 3].imag + expected_dm[0, 2].real, (r, angle)),
+        )
+    cir.cat(0, 0.0, 0.0, p=1)
+    with pytest.raises(ValueError, match='odd cat'):
+        cir()
+
+
+def _comb_fock(theta, phi, epsilon, radius, cutoff=128):
+    """Number filter applied directly to Hermite values on the ideal square-lattice comb."""
+    k = torch.arange(-radius, radius + 1)
+    q = k.double() * math.sqrt(torch.pi)
+    zero = (theta / 2).cos().to(torch.cdouble)
+    one = (theta / 2).sin() * torch.exp(-1j * phi)
+    logical = torch.where(k % 2 == 0, zero, one)
+    hermite = [(-q.square() / 2).exp()]
+    hermite.append(math.sqrt(2) * q * hermite[0])
+    for n in range(2, cutoff):
+        hermite.append(math.sqrt(2 / n) * q * hermite[-1] - math.sqrt((n - 1) / n) * hermite[-2])
+    coeff = torch.stack(hermite).to(logical) @ logical
+    damped = coeff * torch.exp(-epsilon * torch.arange(cutoff))
+    return damped / damped.norm()
+
+
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_native_damped_gkp_converges_to_fock_comb(den_mat):
+    theta, phi, eps = (torch.tensor(v, requires_grad=True) for v in (1.07, 0.63, 0.3))
+    oracle = _comb_fock(theta, phi, eps, 14)
+    exact = torch.outer(oracle[:22], oracle[:22].conj())
+    errors = []
+    for threshold, radius in [(0.1, 2), (0.001, 3), (1e-6, 5)]:
+        cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat, cutoff=1)
+        cir.gkp(0, theta, phi, amp_cutoff=threshold, epsilon=eps)
+        state = cir()
+        assert state.polyexp.nlin == (2 * radius + 1) ** (2 if den_mat else 1)
+        torch.testing.assert_close(state.norm(), torch.ones(1))
+        rho = state.to_dm().to_fock(22)[0]
+        reference = _comb_fock(theta, phi, eps, radius)[:22]
+        torch.testing.assert_close(rho, torch.outer(reference, reference.conj()), atol=1e-12, rtol=1e-10)
+        errors.append((rho - exact).abs().max())
+    assert errors[0] > errors[1] > errors[2] and errors[2] < 1e-10
+    variables = (theta, phi, eps)
+    torch.testing.assert_close(
+        torch.autograd.grad(rho[0, 2].imag + rho[2, 2].real, variables),
+        torch.autograd.grad(exact[0, 2].imag + exact[2, 2].real, variables),
+        atol=1e-9,
+        rtol=1e-8,
+    )
+
+
+def _comb_density(x, theta, phi, epsilon, radius):
+    """Coherent sum of normalized real-space peak wavefunctions, including their overlap."""
+    k = torch.arange(-radius, radius + 1)
+    v = dqp.hbar / (4 * dqp.kappa**2)
+    variance = v * epsilon.tanh()
+    centers = math.sqrt(2 * torch.pi * v) * k / epsilon.cosh()
+    logical = torch.where(k % 2 == 0, (theta / 2).cos() + 0j, (theta / 2).sin() * torch.exp(-1j * phi))
+    weights = logical * torch.exp(-0.5 * torch.pi * k.square() * epsilon.tanh())
+    gram = torch.exp(-(centers[:, None] - centers).square() / (8 * variance))
+    norm = torch.vdot(weights, gram.to(weights) @ weights).real
+    wave = (weights * torch.exp(-(x - centers).square() / (4 * variance))).sum()
+    return wave.abs().square() / ((2 * torch.pi * variance).sqrt() * norm)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_outer_gkp_peaks_are_finite(dtype, den_mat):
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat)
+    theta, phi, eps = (torch.tensor(v) for v in (1.07, 0.63, 0.05))
+    cir.gkp(0, theta, phi)
+    cir.to(dtype)()
+    for k in [0, 1, 4, 5]:
+        x = math.sqrt(2 * torch.pi) * k / eps.cosh()
+        _, density = cir.post_select_homodyne(0, x)
+        expected = _comb_density(x, theta, phi, eps, 5)
+        torch.testing.assert_close(
+            density[0].double(), expected, rtol=2e-4 if dtype == torch.float else 1e-10, atol=1e-10
+        )
+
+
+def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
+    theta, phi, eps = (torch.tensor(v) for v in (1.07, 0.63, 0.3))
+    theta_bs = torch.tensor(0.34, requires_grad=True)
+    prepare = dqp.QumodeCircuit(2, 'vac', backend='bargmann', cutoff=2)
+    prepare.cat(0, 0.63, 0.0, p=1)
+    prepare.gkp(1, theta, phi, amp_cutoff=0.001, epsilon=eps)
+    prepare.bs([0, 1], [theta_bs, 0.0])
+    state = prepare()
+    assert state.polyexp.nlin == 14
+    conditional, p = prepare.post_select(0, 1)
+    torch.testing.assert_close(conditional.norm(), torch.ones(1))
+    torch.testing.assert_close(conditional.to_fock(8) * p.sqrt(), state.to_fock(8)[:, 1, :])
+    y1, y2 = torch.tensor([0.9, -0.37])
+    weighted, d1 = prepare.post_select_homodyne(0, y1, normalize=False)
+    second = dqp.QumodeCircuit(1, weighted)
+    second()
+    _, joint, info = second.post_select_homodyne(0, y2, return_info=True)
+    torch.testing.assert_close(info['input_weight'], d1)
+    x = theta_bs.cos() * y1 + theta_bs.sin() * y2
+    y = -theta_bs.sin() * y1 + theta_bs.cos() * y2
+    wave = torch.exp(-((x - 1.26) ** 2) / 4) - torch.exp(-((x + 1.26) ** 2) / 4)
+    cat = wave.square() / (math.sqrt(2 * torch.pi) * 2 * (1 - math.exp(-2 * 0.63**2)))
+    expected = cat * _comb_density(y, theta, phi, eps, 3)
+    torch.testing.assert_close(joint[0], expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(torch.autograd.grad(joint, theta_bs), torch.autograd.grad(expected, theta_bs))
+
+
+def test_invalid_or_unrepresentable_native_peaks():
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0)]:
+        cir.gkp(0, 0.3, 0.2, amp_cutoff=threshold, epsilon=epsilon)
+        with pytest.raises(ValueError, match='epsilon'):
+            cir()
+    cir.gkp(0, 0.3, 0.2, amp_cutoff=0.001, epsilon=0.05)
+    with pytest.raises(ValueError, match='precision'):
+        cir.float()()
+    torch.testing.assert_close(cir.double()().norm(), torch.ones(1))
