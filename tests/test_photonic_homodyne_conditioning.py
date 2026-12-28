@@ -7,6 +7,12 @@ import torch
 
 import deepquantum.photonic as dqp
 
+DEVICES = [
+    'cpu',
+    pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')),
+    pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')),
+]
+
 
 @pytest.fixture(autouse=True)
 def double_precision():
@@ -20,27 +26,24 @@ def _normal(x, variance):
     return torch.exp(-0.5 * x.square() / variance) / (2 * math.pi * variance) ** 0.5
 
 
-@pytest.mark.parametrize(
-    'device',
-    ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable'))],
-)
+@pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('noisy', [False, True])
 def test_heralded_photon_then_homodyne(noisy, device, monkeypatch):
     """Project a split single photon. The off-diagonal entry tests LO phase and signed gain."""
     monkeypatch.setattr(dqp, 'hbar', 1.3)
     monkeypatch.setattr(dqp, 'kappa', 0.8)
     v = dqp.hbar / (4 * dqp.kappa**2)
-    r, theta, phi, y = (torch.tensor(x, device=device, requires_grad=True) for x in (0.54, 0.63, 0.28, -0.2))
+    dtype = torch.float if device == 'mps' else torch.double
+    variables = tuple(torch.tensor(x, requires_grad=True) for x in (0.54, 0.63, 0.28, -0.2))
+    r, theta, phi, y = (x.to(dtype).to(device) for x in variables)
     eta, gain, bias, noise = (0.63, -1.25, 0.3, 0.14) if noisy else (1.0, 1.0, 0.0, 0.0)
     cir = dqp.QumodeCircuit(3, 'vac', backend='bargmann', cutoff=2)
-    cir.s2([0, 1], r)
+    cir.s2([0, 1], r, r.new_zeros(()))
     cir.bs([1, 2], [theta, theta.new_tensor(0.4)])
-    cir.double().to(device)()
+    cir.to(dtype).to(device)()
     herald, p, info = cir.post_select(0, 1, keep=[2, 1], return_info=True)
     assert info['remaining_wires'] == (2, 1)
-    assert herald.device == r.device and herald.dtype == torch.complex128
-    q = r.tanh().square()
-    torch.testing.assert_close(p, ((1 - q) * q).reshape(1))
+    assert herald.device == r.device and herald.dtype == (r + 0j).dtype
 
     def observe(initial, normalize):
         step = dqp.QumodeCircuit(2, initial)
@@ -48,12 +51,26 @@ def test_heralded_photon_then_homodyne(noisy, device, monkeypatch):
         model = dqp.HardwareModel().homodyne().efficiency(eta)
         model.homodyne().readout(gain, bias, noise)
         step.set_hardware_model(model)
-        step.double().to(device)()
+        step.to(dtype).to(device)()
         return step.post_select_homodyne(samples=y, normalize=normalize, return_info=True)
 
     state, density, meta = observe(herald, True)
     assert state.den_mat == noisy
     assert meta['remaining_wires'] == (0,)
+    actual = state.to_dm().to_fock(2)
+    torch.testing.assert_close(state.norm(), torch.ones_like(p))
+    weighted, _ = cir.post_select(0, 1, keep=[2, 1], normalize=False)
+    joint, value, meta = observe(weighted, False)
+    torch.testing.assert_close(meta['input_weight'], p)
+    torch.testing.assert_close(meta['conditional_density'], density)
+    torch.testing.assert_close(value, p * density)
+    torch.testing.assert_close(joint.norm(), value)
+    torch.testing.assert_close(joint.to_dm().to_fock(2), actual * value)
+    grad = torch.autograd.grad(value.sum() + actual[0, 0, 1].imag, variables)
+
+    # Evaluate the analytic density, coherences and slopes in CPU double precision.
+    r, theta, phi, y = variables
+    q = r.tanh().square()
     var = gain**2 * v + noise
     x = (y - bias) / var**0.5
     u = gain * (eta * v / var) ** 0.5 * torch.exp(-1j * phi)
@@ -63,21 +80,12 @@ def test_heralded_photon_then_homodyne(noisy, device, monkeypatch):
     rho = torch.stack([diagonal, offdiag, offdiag.conj(), b.abs().square()]).reshape(1, 2, 2)
     mass = rho[0].trace().real
     expected = _normal(y - bias, var) * mass
-    actual = state.to_dm().to_fock(2)
-    torch.testing.assert_close(density, expected.reshape(1), rtol=1e-10, atol=1e-12)
-    torch.testing.assert_close(actual, rho / mass, rtol=1e-10, atol=1e-12)
-    torch.testing.assert_close(state.norm(), torch.ones_like(p))
-    weighted, _ = cir.post_select(0, 1, keep=[2, 1], normalize=False)
-    joint, value, meta = observe(weighted, False)
-    torch.testing.assert_close(meta['input_weight'], p)
-    torch.testing.assert_close(meta['conditional_density'], density)
-    torch.testing.assert_close(value, p * density)
-    torch.testing.assert_close(joint.norm(), value)
-    torch.testing.assert_close(joint.to_dm().to_fock(2), actual * value)
-    variables = (r, theta, phi, y)
-    grad = torch.autograd.grad(value.sum() + actual[0, 0, 1].imag, variables)
+    rtol, atol = (2e-5, 2e-6) if dtype == torch.float else (1e-10, 1e-12)
+    torch.testing.assert_close(p.cpu().double(), ((1 - q) * q).reshape(1), rtol=rtol, atol=atol)
+    torch.testing.assert_close(density.cpu().double(), expected.reshape(1), rtol=rtol, atol=atol)
+    torch.testing.assert_close(actual.cpu().cdouble(), rho / mass, rtol=rtol, atol=atol)
     ref = torch.autograd.grad((1 - q) * q * expected + (offdiag / mass).imag, variables)
-    torch.testing.assert_close(grad, ref, rtol=1e-9, atol=1e-11)
+    torch.testing.assert_close(grad, ref, rtol=max(rtol, 1e-9), atol=max(atol, 1e-11))
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
@@ -261,14 +269,7 @@ def _submode_feedback(backend, device, dtype):
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
-@pytest.mark.parametrize(
-    'device',
-    [
-        'cpu',
-        pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')),
-        pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')),
-    ],
-)
+@pytest.mark.parametrize('device', DEVICES)
 def test_submode_fixed_records_and_gradients(backend, device):
     reference = _submode_feedback(backend, 'cpu', torch.double)
     actual = _submode_feedback(backend, device, torch.float)
