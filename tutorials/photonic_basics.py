@@ -1727,9 +1727,13 @@ print(cir.samples)
 #
 # 通过`BosonicState.cov`、`BosonicState.mean`、`BosonicState.weight`可以得到对应的协方差矩阵、位移矢量和权重。
 #
-# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`qrange`和`prange`分别表示两个正交方向的取值范围，当`qrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
+# 用 `BosonicState.wigner(wire=0)` 计算指定模式的 Wigner 函数。
+# `xrange` 和 `prange` 分别指定 $x$ 和 $p$ 的取值范围，整数表示以零为中心的对称区间。
+# `npoints` 为整数时，两个方向使用相同的采样点数。
 #
-# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`qrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
+# `BosonicState.marginal(wire=0, phi=phi)` 计算 $\hat{x}\cos(\phi) + \hat{p}\sin(\phi)$ 的边缘分布。
+# 用 `xrange` 指定该正交分量的取值范围，用 `npoints` 指定采样点数。
+# 这两个方法默认绘图，设置 `plot=False` 时只返回数值。
 
 # %%
 bosonic_state_1 = dq.BosonicState(state='vac', nmode=2)
@@ -1740,11 +1744,11 @@ print('state_1_cov_mean', bosonic_state_1.cov, bosonic_state_1.mean, bosonic_sta
 print('state_2_cov_mean', bosonic_state_2.cov, bosonic_state_2.mean, bosonic_state_2.weight)
 
 # %%
-qrange = 5
+xrange = 5
 prange = 5
 npoints = 100
-wigner = bosonic_state_1.wigner(wire=0, qrange=qrange, prange=prange, npoints=npoints)  # Wigner函数可视化
-marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)可视化
+wigner = bosonic_state_1.wigner(wire=0, xrange=xrange, prange=prange, npoints=npoints)  # Wigner函数可视化
+marginal = bosonic_state_1.marginal(wire=0, xrange=xrange)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 猫态和GKP态
@@ -1774,14 +1778,14 @@ marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)�
 # %%
 # 猫态实例化
 cat = dq.CatState(r=1, theta=0)
-wigner = cat.wigner(wire=0, qrange=5, prange=5, npoints=100)  # Wigner函数可视化
-marginal = cat.marginal(wire=0, qrange=5)  # 边缘分布p(x)可视化
+wigner = cat.wigner(wire=0, xrange=5, prange=5, npoints=100)  # Wigner函数可视化
+marginal = cat.marginal(wire=0, xrange=5)  # 边缘分布p(x)可视化
 
 # %%
 # GKP态实例化
 gkp_0 = dq.GKPState(theta=0.0, phi=0.0)
-wigner = gkp_0.wigner(wire=0, qrange=10, prange=10, npoints=500)  # Wigner函数可视化
-marginal = gkp_0.marginal(wire=0, qrange=10)  # 边缘分布p(x)可视化
+wigner = gkp_0.wigner(wire=0, xrange=10, prange=10, npoints=500)  # Wigner函数可视化
+marginal = gkp_0.marginal(wire=0, xrange=10)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 单模Fock态的Bosonic表示
@@ -1796,8 +1800,8 @@ bosonic_fock2 = dq.FockStateBosonic(n=2, r=0.1)
 print(bosonic_fock2.cov, bosonic_fock2.mean, bosonic_fock2.weight)
 
 # %%
-marginal = bosonic_fock2.marginal(wire=0, qrange=5, npoints=500)
-wigner = bosonic_fock2.wigner(wire=0, qrange=5, prange=5, npoints=500)
+marginal = bosonic_fock2.marginal(wire=0, xrange=5, npoints=500)
+wigner = bosonic_fock2.wigner(wire=0, xrange=5, prange=5, npoints=500)
 
 # %% [markdown]
 # ### Bosonic后端构建光量子线路
@@ -1852,15 +1856,23 @@ state_measured = cir.state_measured
 print(state_measured[0].shape)
 
 # %% [markdown]
-# 类似高斯后端，通过设置 `is_prob=True` 参数也可以得到对应的Fock态概率分布，`detector='pnrd'` 表示使用粒子数分辨探测器，`detector='threshold'` 表示使用阈值探测器。
-# 但是测量得到概率分布之后不能继续做Homodyne测量，因为此时的末态不是Bosonic态的列表表示。
+# Bosonic 后端的前向结果是协方差、均值和权重组成的列表。
+# 要计算指定的光子计数概率，可用 `to_bargmann()` 将这组高斯分量转换为 Bargmann 密度核。
+#
+# 下面计算第一模测到 1 个光子、第二模测到 0 个光子的概率，并用截断密度矩阵的对角元核对。
+# 单个事件只需调用 `get_prob([1, 0])`，无需展开整个密度矩阵。
 
 # %%
 cir = dq.QumodeCircuit(nmode=2, init_state='vac', cutoff=3, backend='bosonic')
 cir.cat(wires=0, r=1)
 cir.gkp(wires=1)
-state = cir(is_prob=True, detector='pnrd')
-print(state)
+cir.double()
+kernel = dq.BosonicState(cir(), cutoff=3).to_bargmann()
+counts = dq.QumodeCircuit(2, kernel, backend='bargmann')
+counts()
+prob = counts.get_prob([1, 0])
+print(prob)
+torch.testing.assert_close(prob, kernel.to_fock()[:, 1, 0, 1, 0].real)
 
 # %% [markdown]
 # ### Bosonic态的粒子数分辨探测
@@ -1892,8 +1904,8 @@ bs = dq.BosonicState(bs_lst2, nmode=2)
 
 # %%
 # 可视化验证
-marginal_q = bs.marginal(wire=1, qrange=5, npoints=500)
-marginal_p = bs.marginal(wire=1, phi=np.pi / 2, qrange=10, npoints=500)
+marginal_q = bs.marginal(wire=1, xrange=5, npoints=500)
+marginal_p = bs.marginal(wire=1, phi=np.pi / 2, xrange=10, npoints=500)
 
 # %% [markdown]
 # ## 基于Bargmann后端构建光量子线路
