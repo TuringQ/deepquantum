@@ -20,6 +20,7 @@ from .bargmann import (
     _apply_bargmann,
     _bargmann_derivative,
     _coefficient_capacity,
+    _gaussian_density_kernel,
     _homodyne_moments,
     _moment_generating,
     _photon_number_moments,
@@ -549,6 +550,38 @@ class BargmannState(nn.Module):
         polyexp = self.polyexp
         return self._new(polyexp.tensor_product(polyexp.conj()), den_mat=True)
 
+    def to_bosonic(self) -> 'BosonicState':
+        """Convert a finite Gaussian sum to Bosonic components, preserving its trace.
+
+        A ket with K Gaussian terms gives K squared components including the coherences.
+        Individual weights and displacements may be complex. Each covariance must be real
+        and positive definite. Kernels with auxiliary derivatives, including a general
+        photon-counted state, have no such termwise conversion.
+        """
+        if self.polyexp.naux:
+            raise ValueError('Cannot convert auxiliary derivatives to a finite sum of Gaussian components.')
+        density = self.to_dm()
+        generating = _moment_generating(density.polyexp, list(range(self.nmode)))
+        # Sources are ordered (creation, annihilation). Keep complex displacements
+        # for each coherence. Normal ordering removes the vacuum covariance.
+        identity = torch.eye(self.nmode, device=self.device, dtype=self.dtype)
+        transform = torch.cat([torch.cat([identity, identity], -1), torch.cat([1j * identity, -1j * identity], -1)])
+        vacuum = dqp.hbar / (4 * dqp.kappa**2)
+        mean = vacuum**0.5 * (transform @ generating.vec_b.unsqueeze(-1))
+        cov = vacuum * (
+            transform @ generating.mat_a @ transform.mT
+            + torch.eye(2 * self.nmode, device=self.device, dtype=self.dtype)
+        )
+        weight = generating.coeff_c
+        if not bool(torch.isfinite(weight).all() & torch.isfinite(mean).all() & torch.isfinite(cov).all()):
+            raise ValueError('Bosonic components must be finite. Check the input kernel and precision.')
+        tolerance = 100 * torch.finfo(cov.real.dtype).eps * (vacuum + cov.real.abs())
+        if bool((cov.imag.abs() > tolerance).any()) or bool(torch.linalg.cholesky_ex(cov.real).info.any()):
+            raise ValueError('Bosonic conversion requires real positive-definite component covariances.')
+        if bool(((weight == 0) & (density.coeff_c != 0)).any()):
+            raise ValueError('A coherence underflowed in Bosonic conversion. Use higher precision.')
+        return BosonicState([cov.real, mean, weight], cutoff=self.cutoff)
+
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
 
@@ -1033,6 +1066,25 @@ class BosonicState(nn.Module):
     def tensor_product(self, state: 'BosonicState') -> 'BosonicState':
         """Get the tensor product of two Bosonic states."""
         return combine_bosonic_states([self, state])
+
+    def to_bargmann(self) -> BargmannState:
+        """Convert the stored Gaussian expansion to a Bargmann density kernel without a Fock cutoff.
+
+        Each Gaussian contributes one term, including signed or complex coherences.
+        This preserves the supplied weights and any approximation already made in the
+        expansion, e.g. the amplitude threshold of a finite GKP sum.
+        """
+        dtype = torch.promote_types(self.cov.dtype, torch.promote_types(self.mean.real.dtype, self.weight.real.dtype))
+        dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+        cov, mean, weight = self.cov.to(dtype), self.mean.to(cdtype), self.weight.to(cdtype)
+        batch, nlin = torch.broadcast_shapes(cov.shape[:2], mean.shape[:2], weight.shape)
+        a, b, c = _gaussian_density_kernel(cov, mean)
+        coeff = c * weight
+        if not bool(torch.isfinite(coeff).all()) or bool(((coeff == 0) & (weight != 0)).any()):
+            raise ValueError('Gaussian coefficients exceed the available precision. Use higher precision.')
+        kernel = BargmannPolyExp._from_tensors(a.expand(batch, nlin, -1, -1), b.expand(batch, nlin, -1), coeff)
+        return BargmannState(kernel, den_mat=True, cutoff=self.cutoff)
 
     def wigner(
         self,

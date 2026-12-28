@@ -539,6 +539,19 @@ def gaussian_to_bargmann(
         raise ValueError('cov and mean batch dimensions must be broadcastable') from exc
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
+    nmode = cov.shape[-1] // 2
+    mat_a, solved_mean, coeff_c = _gaussian_density_kernel(cov, mean)
+    if not den_mat:
+        tolerance = 100 * torch.finfo(cov.dtype).eps
+        if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
+            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
+        # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
+        mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
+    return mat_a, solved_mean, coeff_c
+
+
+def _gaussian_density_kernel(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert Gaussian components with broadcastable leading axes and possibly complex means."""
     identity = torch.eye(cov.shape[-1], dtype=cov.dtype, device=cov.device)
     # Q = W Gamma W^dagger with unitary W. Solve the real Gamma system:
     # this avoids a complex LU factorization (unsupported by PyTorch MPS).
@@ -552,15 +565,15 @@ def gaussian_to_bargmann(
     mat_a = (identity - inverse) @ exchange
     # A is complex symmetric (transpose, not conjugate transpose).
     mat_a = (mat_a + mat_a.mT) / 2
-    log_c = -(torch.linalg.slogdet(gamma)[1] + (beta.squeeze(-1).conj() * solved_mean).sum(-1).real) / 2
-    coeff_c = log_c.exp()
-    if not den_mat:
-        tolerance = 100 * torch.finfo(cov.dtype).eps
-        if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
-            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
-        # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
-        mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
-    return mat_a, solved_mean, coeff_c
+    # For real means J beta equals beta*. For complex Bosonic displacements the
+    # quadratic form is analytic in the mean and must not conjugate its entries.
+    dual = beta.squeeze(-1)
+    dual = dual.roll(nmode, -1) if mean.is_complex() else dual.conj()
+    exponent = (dual * solved_mean).sum(-1)
+    if not mean.is_complex():
+        exponent = exponent.real
+    log_c = -(torch.linalg.slogdet(gamma)[1] + exponent) / 2
+    return mat_a, solved_mean, log_c.exp()
 
 
 def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> BargmannPolyExp:
