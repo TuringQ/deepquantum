@@ -20,7 +20,7 @@ def photonic_units(monkeypatch):
 
 
 def test_qec_public_api():
-    assert set(qec.__all__) == {'SteaneGKP', 'KnillGKP', 'gkp_decode', 'DecodeResult'}
+    assert set(qec.__all__) == {'SteaneGKP', 'KnillGKP', 'KnillMeasurementError', 'gkp_decode', 'DecodeResult'}
 
 
 @pytest.mark.parametrize('device', DEVICES)

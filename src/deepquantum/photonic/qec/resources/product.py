@@ -94,6 +94,12 @@ def _set_covariance_dtypes(state: BosonicState, dtypes: tuple[torch.dtype, ...])
 def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicState:
     """Combine independent GKP data and resource states in input wire order.
 
+    Before joining data with a Bell pair, estimate the number of components
+    as ``data.weight.numel() * bell.weight.numel()``. Knill random readout
+    supports at most ``2**24`` components. For three modes, ``max_bytes`` counts
+    200 bytes per component in float32 or 400 in float64, excluding temporaries.
+    Increasing ``amp_cutoff`` reduces the count but can yield unphysical states.
+
     Args:
         *states: One or more single-batch Bosonic states sharing units and device.
         max_bytes: Optional bound on the expanded result tensors.

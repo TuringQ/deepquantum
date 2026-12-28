@@ -441,6 +441,27 @@ def test_knill_pickle():
     torch.testing.assert_close(second_rec.samples, first_rec.samples)
 
 
+def test_knill_coarse_grid_at_10db():
+    dqp.set_hbar(2.0)
+    opts = dict(squeezing_db=10.0, amp_cutoff=0.1)
+    joint = join_modes(prepare_gkp('+i', **opts), gkp_bell(**opts))
+    ec = qec.KnillGKP(0, 1, 2, recovery='active')
+    # Each of the first three readings violates the bound on just one logical axis.
+    for readings, reason in [
+        ([4.35, 1.45], 'characteristic'),  # Z
+        ([1.45, 4.35], 'characteristic'),  # X
+        ([0.5, -2.5], 'characteristic'),  # Y
+        ([0.0, 0.71], 'covariance'),
+    ]:
+        raw = torch.tensor(readings)
+        with pytest.raises(qec.KnillMeasurementError, match=reason) as exc:
+            ec._run(joint, samples=raw)
+        raw.zero_()
+        torch.testing.assert_close(exc.value.raw_samples, torch.tensor(readings))
+    # The same grid passes the checks at the origin.
+    ec._run(joint, samples=torch.zeros(2))
+
+
 def test_knill_output_uncertainty():
     def out_cov(st):
         cir = dqp.QumodeCircuit(st.nmode, st)
@@ -466,9 +487,11 @@ def test_knill_output_uncertainty():
     with pytest.raises(ValueError, match='moment'):
         ec._run(invalid, samples=torch.zeros(2))
     invalid.mean.zero_()
+    _, record = _sample_cpu(ec, invalid, 73)
     invalid.cov[..., 5, 2] = 1.0
-    with pytest.raises(ValueError, match='covariance'):
-        ec._run(invalid, samples=torch.zeros(2))
+    with pytest.raises(qec.KnillMeasurementError, match='covariance') as exc:
+        _sample_cpu(ec, invalid, 73)
+    torch.testing.assert_close(exc.value.raw_samples, record.raw_samples)
 
     # A component excluded by the Bell reading cannot relax the symmetry bound.
     cov = torch.eye(6).repeat(2, 1, 1) / 2
@@ -516,15 +539,18 @@ def test_loaded_covariance_uses_its_own_precision():
 
 def test_knill_conditional_density():
     ec = qec.KnillGKP(0, 1, 2)
-    with pytest.raises(ValueError, match='density'):
-        ec._run(_input('0', 'qunaught_bs', amp_cutoff=0.005), samples=torch.tensor([2.5, -2.0]))
+    raw = torch.tensor([2.5, -2.0])
+    with pytest.raises(qec.KnillMeasurementError, match='density') as exc:
+        ec._run(_input('0', 'qunaught_bs', amp_cutoff=0.005), samples=raw)
+    torch.testing.assert_close(exc.value.raw_samples, raw)
     neg_q = torch.zeros(2, 6)
     neg_q[1, 0], neg_q[1, 4] = 2.0, 5.0
-    with pytest.raises(ValueError, match='density'):
+    with pytest.raises(qec.KnillMeasurementError, match='density') as exc:
         ec._run(
             dqp.BosonicState([torch.eye(6) / 2, neg_q + 0j, torch.tensor([-1.0, 2.0]) + 0j]),
             samples=torch.tensor([0.0, 5 / math.sqrt(2)]),
         )
+    torch.testing.assert_close(exc.value.raw_samples, torch.zeros(1))
     nonreal = dqp.BosonicState([torch.eye(6) / 2, torch.zeros(2, 6) + 0j, torch.tensor([0.5 + 1j, 0.5 - 1j])])
     nonreal.mean[0, 0, 0, 0] = 1.0
     with pytest.raises(ValueError, match='density'):

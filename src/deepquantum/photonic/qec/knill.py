@@ -26,6 +26,16 @@ from .resources.product import (
 from .resources.resource import _check_moments
 
 
+class KnillMeasurementError(ValueError):
+    """A failed Knill round with the Bell readings obtained before the failure.
+
+    Attributes:
+        raw_samples: Detached snapshot of the unscaled readings, either ``[q]`` or ``[q, p]``.
+    """
+
+    raw_samples: torch.Tensor
+
+
 @dataclass(frozen=True)
 class KnillRecord:
     """Snapshot of a Bell measurement and the single recovery decision.
@@ -78,9 +88,33 @@ def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tens
         raise ValueError('Invalid or unresolved conditional Bell density. Reduce amp_cutoff or increase precision')
 
 
+@torch.no_grad()
+def _check_logical_characteristics(state: BosonicState, wire: int, spacing: float) -> None:
+    """Check the unitary expectation bound on the output mode's Z, X and Y axes."""
+    axes = slice(wire, None, state.nmode)
+    cov = state.cov[0, :, axes, axes]
+    mean = state.mean[0, :, axes, 0]
+    weight = state.weight[0]
+    k = math.pi / spacing
+    # Bound temporary storage and leave a shared covariance unexpanded.
+    block_size = 65_536
+    partials = []
+    for start in range(0, len(weight), block_size):
+        block = slice(start, start + block_size)
+        q, p = mean[block].unbind(-1)
+        v = cov if len(cov) == 1 else cov[block]
+        qq, pp = v[:, 0, 0], v[:, 1, 1]
+        mu = torch.stack([q, -p, q - p])
+        var = torch.stack([qq, pp, qq + pp - v[:, 0, 1] - v[:, 1, 0]])
+        partials.append((weight[block] * (1j * k * mu - 0.5 * k**2 * var).exp()).sum(-1))
+    chi = torch.stack(partials).sum(0)
+    if not (chi.abs() <= 1 + 64 * torch.finfo(weight.dtype).eps).all():
+        raise ValueError('Unphysical logical characteristic function. Reduce amp_cutoff')
+
+
 def _condition_bell(
-    joint: list[torch.Tensor], data: int, a1: int, *, samples: torch.Tensor | None = None
-) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    joint: list[torch.Tensor], data: int, a1: int, readings: list[torch.Tensor], *, samples: torch.Tensor | None = None
+) -> list[torch.Tensor]:
     n = joint[0].shape[-1] // 2
     cir = QumodeCircuit(n, joint, backend='bosonic')
     # The exact -i phase keeps anti-squeezed q out of the p readout.
@@ -91,15 +125,14 @@ def _condition_bell(
     cir()
     # Only the measured marginal needs one covariance per component for sampling.
     cir.state[1] = cir.state[1].expand(-1, joint[2].shape[1], -1, -1)
-    readings = []
     for i, wire in enumerate((data, a1)):
-        sample = cir.measure_homodyne(shots=1, wires=wire, phi=0.0) if samples is None else samples[i]
+        sample = cir.measure_homodyne(shots=1, wires=wire, phi=0.0) if samples is None else samples[i].to(joint[0])
+        readings.append(sample)
         homodyne = Generaldyne(nmode=n, wires=wire)
         conditioned = homodyne(cir.state, samples=sample)
         _check_bell_density(cir.state, wire, homodyne.samples)
         cir.state = conditioned
-        readings.append(homodyne.samples)
-    return torch.cat(readings, dim=-1)[0], cir.state
+    return cir.state
 
 
 def _decode_pair(raw: torch.Tensor, spacing: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -126,6 +159,11 @@ class KnillGKP(nn.Module):
     correlations. Random readout supports up to ``2**24`` Gaussian terms.
     Large input displacements can require double precision. CUDA inputs also
     use double precision when TF32 matrix multiplication is enabled.
+
+    Coarse grid truncation can yield unphysical conditional states. The output
+    checks include the magnitudes of the three logical characteristic functions.
+    These are necessary conditions for a physical state. Discarding failed
+    readings and resampling biases the distribution of measurement outcomes.
 
     Args:
         data_wire: Input data mode measured in ``q`` after interference.
@@ -206,6 +244,10 @@ class KnillGKP(nn.Module):
         Returns:
             The surviving ``BosonicState`` and ``KnillRecord`` (importable from
             ``deepquantum.photonic.qec.knill``).
+
+        Raises:
+            KnillMeasurementError: A numerical check failed after sampling began.
+                ``raw_samples`` contains the unscaled Bell readings obtained so far.
         """
         return self._run(state, covariance_dtypes=covariance_dtypes)
 
@@ -271,40 +313,53 @@ class KnillGKP(nn.Module):
         step = joint[0].new_tensor(spacing)
         if not (torch.isfinite(step) & (step / 2 > 0)):
             raise ValueError('spacing and half-spacing must be representable in the state dtype')
-        # Keep the covariance and the real part of the complex mean at matching precision.
-        with torch.autocast(state.cov.device.type, enabled=False):
-            raw, (cov, mean, weight) = _condition_bell(joint, data, a1, samples=samples)
-        y, residual, peak, parity = _decode_pair(raw, spacing)
+        readings = []
+        try:
+            # Keep the covariance and the real part of the complex mean at matching precision.
+            with torch.autocast(state.cov.device.type, enabled=False):
+                cov, mean, weight = _condition_bell(joint, data, a1, readings, samples=samples)
+            raw = torch.stack(readings)
+            y, residual, peak, parity = _decode_pair(raw, spacing)
 
-        keep = [w for w in range(n) if w not in (data, a1)]
-        cov, mean = gaussian_marginal([cov, mean], keep)
-        out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-        variances = joint[0].detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n)).amax(2)
-        if variances.shape[1] > 1:
-            # Scale the symmetry check by the components that survive conditioning.
-            mass = weight.detach().abs()
-            variances *= (mass / mass.sum())[..., None]
-        input_scales = variances.sum((0, 1)).tolist()
-        for wire, original in enumerate(keep):
-            _check_moments(out, wire, source_dtypes[original], input_scales[original])
-        new_wire = keep.index(a2)
-        active = recovery == 'active'
-        if active:
-            displacement = parity.to(out.cov) * spacing
-            shift = out.mean.new_zeros(2 * out.nmode, 1)
-            axes = slice(new_wire, None, out.nmode)
-            shift[axes, 0] = displacement
-            mean = out.mean + shift
-            # Only components with nonzero posterior weight contribute to recovery.
-            applied = mean[..., axes, 0].real - out.mean[..., axes, 0].real
-            accurate = torch.isclose(applied, displacement, rtol=math.sqrt(torch.finfo(out.cov.dtype).eps), atol=0)
-            if not (accurate | (out.weight[..., None] == 0)).all():
-                raise ValueError('Active displacement cannot be represented at this precision')
-            out.mean = mean
-            delta = torch.zeros_like(parity)
-        else:
-            displacement = out.cov.new_zeros(2)
-            delta = parity.clone()
+            keep = [w for w in range(n) if w not in (data, a1)]
+            cov, mean = gaussian_marginal([cov, mean], keep)
+            out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
+            variances = joint[0].detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n)).amax(2)
+            if variances.shape[1] > 1:
+                # Scale the symmetry check by the components that survive conditioning.
+                mass = weight.detach().abs()
+                variances *= (mass / mass.sum())[..., None]
+            input_scales = variances.sum((0, 1)).tolist()
+            for wire, original in enumerate(keep):
+                _check_moments(out, wire, source_dtypes[original], input_scales[original])
+            new_wire = keep.index(a2)
+            # A real recovery displacement changes only the phase of each characteristic.
+            _check_logical_characteristics(out, new_wire, spacing)
+            active = recovery == 'active'
+            if active:
+                displacement = parity.to(out.cov) * spacing
+                shift = out.mean.new_zeros(2 * out.nmode, 1)
+                axes = slice(new_wire, None, out.nmode)
+                shift[axes, 0] = displacement
+                mean = out.mean + shift
+                # Only components with nonzero posterior weight contribute to recovery.
+                applied = mean[..., axes, 0].real - out.mean[..., axes, 0].real
+                accurate = torch.isclose(applied, displacement, rtol=math.sqrt(torch.finfo(out.cov.dtype).eps), atol=0)
+                if not (accurate | (out.weight[..., None] == 0)).all():
+                    raise ValueError('Active displacement cannot be represented at this precision')
+                out.mean = mean
+                delta = torch.zeros_like(parity)
+            else:
+                displacement = out.cov.new_zeros(2)
+                delta = parity.clone()
+        except (ValueError, RuntimeError, ArithmeticError, AssertionError) as exc:
+            if not readings or isinstance(exc, torch.cuda.OutOfMemoryError):
+                raise
+            # The native sampler can assert on a non-real probability after the first reading.
+            error = KnillMeasurementError(str(exc) or 'Invalid Bell measurement')
+            error.raw_samples = torch.stack(readings).detach()
+            raise error from exc
+
         _set_covariance_dtypes(out, tuple(source_dtypes[i] for i in keep))
         self._covariance_units[input_cov] = self._covariance_units[out.cov] = units
         return out, KnillRecord(
