@@ -35,6 +35,12 @@ class KnillMeasurementError(ValueError):
 
     raw_samples: torch.Tensor
 
+    @classmethod
+    def _from_readings(cls, cause: Exception, readings: list[torch.Tensor]) -> 'KnillMeasurementError':
+        error = cls(str(cause) or 'Invalid Bell measurement')
+        error.raw_samples = torch.stack(readings).detach()
+        return error
+
 
 @dataclass(frozen=True)
 class KnillRecord:
@@ -71,6 +77,10 @@ class KnillRecord:
     output_wire: int
 
 
+def _default_spacing() -> float:
+    return math.sqrt(math.pi) * (math.sqrt(dqp.hbar / 2) / dqp.kappa)
+
+
 def _weight_roundoff(weight: torch.Tensor) -> torch.Tensor:
     return 32 * torch.finfo(weight.dtype).eps * weight.detach().abs().sum()
 
@@ -90,12 +100,15 @@ def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tens
 
 @torch.no_grad()
 def _check_logical_characteristics(state: BosonicState, wire: int, spacing: float) -> None:
-    """Check the unitary expectation bound on the output mode's Z, X and Y axes."""
+    """Check the output mode along both axes and both diagonals of the square grid."""
     axes = slice(wire, None, state.nmode)
     cov = state.cov[0, :, axes, axes]
     mean = state.mean[0, :, axes, 0]
     weight = state.weight[0]
-    k = math.pi / spacing
+    grid = _default_spacing()
+    # Allow only roundoff in an explicitly supplied physical grid spacing.
+    physical_grid = math.isclose(spacing, grid, rel_tol=4 * math.ulp(1.0))
+    k = math.pi / (grid if physical_grid else spacing)
     # Bound temporary storage and leave a shared covariance unexpanded.
     block_size = 65_536
     partials = []
@@ -104,11 +117,17 @@ def _check_logical_characteristics(state: BosonicState, wire: int, spacing: floa
         q, p = mean[block].unbind(-1)
         v = cov if len(cov) == 1 else cov[block]
         qq, pp = v[:, 0, 0], v[:, 1, 1]
-        mu = torch.stack([q, -p, q - p])
-        var = torch.stack([qq, pp, qq + pp - v[:, 0, 1] - v[:, 1, 0]])
-        partials.append((weight[block] * (1j * k * mu - 0.5 * k**2 * var).exp()).sum(-1))
-    chi = torch.stack(partials).sum(0)
-    if not (chi.abs() <= 1 + 64 * torch.finfo(weight.dtype).eps).all():
+        cross = v[:, 0, 1] + v[:, 1, 0]
+        mu = torch.stack([q, -p, q - p, q + p])
+        var = torch.stack([qq, pp, qq + pp - cross, qq + pp + cross])
+        w = weight[block]
+        exponent = 1j * k * mu - 0.5 * k**2 * var
+        exponent.masked_fill_(w == 0, 0)  # Avoid 0 * inf for discarded components.
+        partials.append((w * exponent.exp()).sum(-1))
+    chi2 = torch.stack(partials).sum(0).abs().square()
+    # At the physical spacing, Z, X and either diagonal form a pairwise anticommuting triple.
+    bound = chi2[:2].sum() + chi2[2:].amax() if physical_grid else chi2.amax()
+    if not bound <= (1 + 64 * torch.finfo(weight.dtype).eps) ** 2:
         raise ValueError('Unphysical logical characteristic function. Reduce amp_cutoff')
 
 
@@ -160,10 +179,11 @@ class KnillGKP(nn.Module):
     Large input displacements can require double precision. CUDA inputs also
     use double precision when TF32 matrix multiplication is enabled.
 
-    Coarse grid truncation can yield unphysical conditional states. The output
-    checks include the magnitudes of the three logical characteristic functions.
-    These are necessary conditions for a physical state. Discarding failed
-    readings and resampling biases the distribution of measurement outcomes.
+    Coarse truncation can yield unphysical conditional states. At the default
+    physical spacing, the squared characteristic magnitudes along both axes
+    and either diagonal must sum to at most one. Other spacings use individual
+    bounds only. These are necessary conditions for a physical state.
+    Discarding failures and resampling biases the distribution of outcomes.
 
     Args:
         data_wire: Input data mode measured in ``q`` after interference.
@@ -214,7 +234,7 @@ class KnillGKP(nn.Module):
             raise ValueError('Photonic hbar and kappa must be finite and positive')
         if self._spacing is not None:
             return self._spacing
-        return math.sqrt(math.pi) * (math.sqrt(dqp.hbar / 2) / dqp.kappa)
+        return _default_spacing()
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
@@ -356,9 +376,7 @@ class KnillGKP(nn.Module):
             if not readings or isinstance(exc, torch.cuda.OutOfMemoryError):
                 raise
             # The native sampler can assert on a non-real probability after the first reading.
-            error = KnillMeasurementError(str(exc) or 'Invalid Bell measurement')
-            error.raw_samples = torch.stack(readings).detach()
-            raise error from exc
+            raise KnillMeasurementError._from_readings(exc, readings) from exc
 
         _set_covariance_dtypes(out, tuple(source_dtypes[i] for i in keep))
         self._covariance_units[input_cov] = self._covariance_units[out.cov] = units

@@ -413,7 +413,8 @@ def test_active_displacement_matches_output():
 
 @pytest.mark.parametrize('rank', [2, 3, 4])
 def test_knill_snapshot_units(rank):
-    ec = qec.KnillGKP(0, 1, 2, spacing=2.0)
+    # Even vacuum exceeds the joint logical bound at this nonstandard spacing.
+    ec = qec.KnillGKP(0, 1, 2, spacing=3.0)
     cov = torch.eye(6, dtype=torch.double).reshape((1,) * (rank - 2) + (6, 6)) / 2
     tensors = [cov, torch.zeros(6, 1), torch.ones(1)]
     raw = cov.new_tensor([-1.4, 0.1])
@@ -446,11 +447,12 @@ def test_knill_coarse_grid_at_10db():
     opts = dict(squeezing_db=10.0, amp_cutoff=0.1)
     joint = join_modes(prepare_gkp('+i', **opts), gkp_bell(**opts))
     ec = qec.KnillGKP(0, 1, 2, recovery='active')
-    # Each of the first three readings violates the bound on just one logical axis.
     for readings, reason in [
         ([4.35, 1.45], 'characteristic'),  # Z
         ([1.45, 4.35], 'characteristic'),  # X
-        ([0.5, -2.5], 'characteristic'),  # Y
+        ([0.5, -2.5], 'characteristic'),  # q - p
+        ([0.7, -1.1], 'characteristic'),  # q + p
+        ([4.7, -2.0], 'characteristic'),  # All individual magnitudes pass, but their joint bound fails.
         ([0.0, 0.71], 'covariance'),
     ]:
         raw = torch.tensor(readings)
@@ -458,6 +460,9 @@ def test_knill_coarse_grid_at_10db():
             ec._run(joint, samples=raw)
         raw.zero_()
         torch.testing.assert_close(exc.value.raw_samples, torch.tensor(readings))
+    # With explicit physical spacing, only the joint bound using q + p fails here.
+    with pytest.raises(qec.KnillMeasurementError, match='characteristic'):
+        qec.KnillGKP(0, 1, 2, spacing=ec.spacing)._run(joint, samples=torch.tensor([4.8, -2.1]))
     # The same grid passes the checks at the origin.
     ec._run(joint, samples=torch.zeros(2))
 
@@ -492,6 +497,12 @@ def test_knill_output_uncertainty():
     with pytest.raises(qec.KnillMeasurementError, match='covariance') as exc:
         _sample_cpu(ec, invalid, 73)
     torch.testing.assert_close(exc.value.raw_samples, record.raw_samples)
+
+    # A zero-weight term with a large imaginary mean leaves the vacuum unchanged.
+    mean = torch.zeros(2, 6) + 0j
+    mean[1, 2] = -1000j
+    out, _ = _sample_cpu(ec, [torch.eye(6) / 2, mean, torch.tensor([1.0, 0.0])], 73)
+    torch.testing.assert_close(out_cov(out), torch.eye(2) / 2)
 
     # A component excluded by the Bell reading cannot relax the symmetry bound.
     cov = torch.eye(6).repeat(2, 1, 1) / 2
