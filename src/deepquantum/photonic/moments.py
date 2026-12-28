@@ -186,7 +186,8 @@ def photon_number_moments_fock(
                 cols.append((p_in.flatten(1).sum(-1) if digits else w_in).to(acc_dtype))
                 continue
             if resolved_centered and sum(row) == 1:
-                cols.append(torch.zeros_like(w_in, dtype=acc_dtype))
+                # Keep the zero connected to the state even when no other order is requested.
+                cols.append(w_in.to(acc_dtype) * 0)
                 continue
             # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
             # whose current value is zero (or whose partial sums cancel) still carry gradients.
@@ -226,7 +227,7 @@ def photon_number_moments_fock(
             if deg == 0:
                 cols_out.append(weight.to(acc_dtype))
             elif deg == 1:
-                cols_out.append(torch.zeros_like(weight, dtype=acc_dtype))
+                cols_out.append(weight.to(acc_dtype) * 0)
             else:
                 assert high_result is not None
                 cols_out.append(high_result[:, high_pos])
@@ -1144,7 +1145,8 @@ def _moments_from_factorial_cumulants(
                 shift = (residual * coeff).sum(1).real / divisor
                 cum[r] = (residual - shift[:, None]).reshape(-1)
             else:
-                cum[r] = torch.zeros_like(base)
+                # A directly requested first central moment has zero derivatives in both the mean and weight.
+                cum[r] = fac_cum[r] * 0 + base * 0 if r in reduced_powers else torch.zeros_like(base)
             continue
         ranges = [range(1, c + 1) if c else (0,) for c in r]
         acc = None
@@ -1189,7 +1191,8 @@ def _moments_from_factorial_cumulants(
                     product = dcum[q_plus] * mom[rem] + cumulants[q_plus] * dmom[rem]
                     dterm = _scale_by_int(product, coef)
                     dmom[r] = dmom[r] + dterm if r in dmom else dterm
-            mom[r] = torch.zeros_like(base) if acc is None else acc
+            # Only a single component's first central moment skips every term.
+            mom[r] = cumulants[r] if acc is None else acc
         if with_reference:
             return torch.stack([mom[row][:, -1].real for row in reduced_powers], dim=-1)
         values = mom if dcum is None else dmom
@@ -1568,7 +1571,7 @@ def combine_factorial_moments(
         if deg == 0:
             centered_values.append(w_acc)
         elif deg == 1:
-            centered_values.append(torch.zeros_like(w_acc))
+            centered_values.append(f_acc[row] * 0 + w_acc * 0)
         else:
             assert high_result is not None
             centered_values.append(high_result[:, high_pos])

@@ -1566,6 +1566,18 @@ def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
             assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
 
 
+@pytest.mark.parametrize('backend', ['fock', 'gaussian', 'bosonic', 'bargmann'])
+def test_first_central_moment_gradient(backend):
+    """A higher-order column in the same query would hide a detached zero."""
+    r = torch.tensor(0.4, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend, cutoff=3, basis=False)
+    cir.d(0, r, 0.0)
+    cir()
+    first = cir.photon_number_moments(powers=[(1,)], centered=True, normalize=False)
+    assert first.item() == 0
+    assert torch.autograd.grad(first, r)[0].item() == 0
+
+
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
 @pytest.mark.parametrize(
     'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
@@ -1591,7 +1603,7 @@ def test_zero_weight_centered_moment_gradients(backend, diag_probs, expected_var
     p_cen = moments(t, orders)
     assert torch.count_nonzero(p_cen) == 0
     (g0,) = torch.autograd.grad(p_cen[0, 0], t, retain_graph=True)
-    (g1,) = torch.autograd.grad(p_cen[0, 1], t, retain_graph=True)
+    (g1,) = torch.autograd.grad(moments(t, [(1,)]), t)
     (g2,) = torch.autograd.grad(p_cen[0, 2], t, retain_graph=True)
     (g4,) = torch.autograd.grad(p_cen[0, 3], t)
     torch.testing.assert_close(g0, torch.tensor(1.0, dtype=torch.double))
