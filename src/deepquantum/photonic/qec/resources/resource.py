@@ -80,14 +80,17 @@ def prepare_gkp(
     r"""Prepare a finite-energy square GKP state in the current photonic units.
 
     Logical states use the native ``GKPState`` with fixed damping. Grid parameters
-    use the current PyTorch default floating-point dtype.
+    use the current PyTorch default floating-point dtype. Coarser truncation
+    can disrupt cancellation between signed Wigner terms and produce negative
+    quadrature probabilities, which conditioning can amplify.
 
     Args:
         label: ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'``, ``'-i'``, ``'qunaught'`` or
             Bloch angles :math:`(\theta, \phi)` with logical-one phase :math:`e^{-i\phi}`.
         epsilon: Positive damping parameter.
         squeezing_db: Peak squeezing in dB, where :math:`\tanh\epsilon=10^{-S_{\rm dB}/10}`.
-        amp_cutoff: Unnormalized Wigner weight cutoff in ``(0, 1)``. Defaults to ``1e-5``.
+        amp_cutoff: Unnormalized Wigner weight cutoff in ``(0, 1e-5]``. Defaults to
+            ``1e-5``. Use smaller values to check convergence.
         cutoff: Optional Fock readout truncation.
         max_bytes: Optional bound for the expanded Bosonic tensors on the candidate grid.
 
@@ -104,8 +107,8 @@ def prepare_gkp(
         angles = _scalar(angles[0], 'theta angle', options), _scalar(angles[1], 'phi angle', options)
     eps = _resolve_epsilon(epsilon, squeezing_db, options)
     threshold = _scalar(amp_cutoff, 'amp_cutoff', options).detach()
-    if not 0 < threshold < 1:
-        raise ValueError('amp_cutoff must be strictly between zero and one')
+    if not 0 < threshold <= _DEFAULT_AMP_CUTOFF:
+        raise ValueError(f'QEC requires 0 < amp_cutoff <= {_DEFAULT_AMP_CUTOFF:g} to limit grid truncation errors')
 
     radius = _check_grid_size(eps, threshold, angles is None, max_bytes)
     if angles is not None:

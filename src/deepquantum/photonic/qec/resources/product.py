@@ -98,7 +98,8 @@ def join_modes(*states: BosonicState, max_bytes: int | None = None) -> BosonicSt
     as ``data.weight.numel() * bell.weight.numel()``. Knill random readout
     supports at most ``2**24`` components. For three modes, ``max_bytes`` counts
     200 bytes per component in float32 or 400 in float64, excluding temporaries.
-    Increasing ``amp_cutoff`` reduces the count but can yield unphysical states.
+    If the product is too large, reduce squeezing. Pruning signed components
+    to save memory can produce negative measurement probabilities.
 
     Args:
         *states: One or more single-batch Bosonic states sharing units and device.

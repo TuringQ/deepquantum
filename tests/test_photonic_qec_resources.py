@@ -38,8 +38,8 @@ def _characteristic(state, probes):
 
 def test_bloch_input_matches_native_gkp():
     angles = (1.14, 0.7)
-    state = prepare_gkp(angles, epsilon=0.32, amp_cutoff=0.005)
-    native = dqp.GKPState(*angles, epsilon=0.32, amp_cutoff=0.005)
+    state = prepare_gkp(angles, epsilon=0.32)
+    native = dqp.GKPState(*angles, epsilon=0.32, amp_cutoff=1e-5)
     torch.testing.assert_close((state.cov, state.mean, state.weight), (native.cov, native.mean, native.weight))
 
 
@@ -75,9 +75,9 @@ def test_bell_preparation_under_autocast(device):
     torch.set_default_dtype(torch.float32)
     eps = torch.tensor(0.32, device=device)
     for method in ('qunaught_bs', 'controlled'):
-        reference = gkp_bell(method=method, epsilon=eps, amp_cutoff=0.005)
+        reference = gkp_bell(method=method, epsilon=eps)
         with torch.autocast(device):
-            bell = gkp_bell(method=method, epsilon=eps, amp_cutoff=0.005)
+            bell = gkp_bell(method=method, epsilon=eps)
         assert bell.cov.dtype == torch.float32 and bell.cov.device == eps.device
         torch.testing.assert_close(
             (bell.cov, bell.mean, bell.weight), (reference.cov, reference.mean, reference.weight)
@@ -109,12 +109,19 @@ def test_resource_validation():
 
 
 def test_resource_truncation():
-    with pytest.raises(ValueError, match='normalization'):
-        prepare_gkp('1', epsilon=0.32, amp_cutoff=0.5)
-    for label, epsilon, cutoff in [('qunaught', 0.32, 0.9), ((2.25, math.pi), 2.0, 0.005)]:
+    dqp.set_hbar(2.0)
+    for label in ('qunaught', '+i', (2.25, math.pi)):
         with pytest.raises(ValueError, match='amp_cutoff'):
-            prepare_gkp(label, epsilon=epsilon, amp_cutoff=cutoff)
-        assert _moments(prepare_gkp(label, epsilon=epsilon, amp_cutoff=1e-10))[0].det() >= 0.25
+            prepare_gkp(label, squeezing_db=10, amp_cutoff=0.1)
+    for method in ('qunaught_bs', 'controlled'):
+        with pytest.raises(ValueError, match='amp_cutoff'):
+            gkp_bell(method=method, squeezing_db=10, amp_cutoff=1e-4)
+    assert _moments(prepare_gkp((2.25, math.pi), epsilon=2.0, amp_cutoff=1e-10))[0].det() >= 1
+    # At 10 dB a coarse qunaught grid gives negative density near 1.75.
+    state = prepare_gkp('qunaught', squeezing_db=10)
+    for phi in (0.0, math.pi / 2):
+        density = state.marginal(0, phi=phi, xrange=[1.5, 2.0], npoints=3, plot=False)
+        assert (density >= 0).all()
 
 
 def test_resource_damping_and_unit_limits(monkeypatch):
@@ -135,7 +142,7 @@ def test_resource_damping_and_unit_limits(monkeypatch):
 
 
 @pytest.mark.parametrize('method', ['qunaught_bs', 'controlled'])
-@pytest.mark.parametrize('threshold', [0.1, 0.005])
+@pytest.mark.parametrize('threshold', [1e-5, 1e-7])
 def test_bell_preparation_and_logical_correlations(method, threshold):
     params = dict(epsilon=0.32, amp_cutoff=threshold, cutoff=7)
     if method == 'controlled':
@@ -169,16 +176,16 @@ def test_bell_input_order():
         gkp_bell(method='invalid', epsilon=0.3)
     levels = torch.tensor([8.0, 12.0])
     for db in (levels, levels.flip(0)):
-        bell = gkp_bell(squeezing_db=tuple(db), amp_cutoff=0.1)
-        variances = [_moments(prepare_gkp('qunaught', squeezing_db=x, amp_cutoff=0.1))[0][0, 0] for x in db]
+        bell = gkp_bell(squeezing_db=tuple(db))
+        variances = [_moments(prepare_gkp('qunaught', squeezing_db=x))[0][0, 0] for x in db]
         torch.testing.assert_close(_moments(bell)[0][0, 1], (variances[0] - variances[1]) / 2, atol=1e-10, rtol=0)
-        controlled = gkp_bell(method='controlled', squeezing_db=tuple(db), amp_cutoff=0.005)
+        controlled = gkp_bell(method='controlled', squeezing_db=tuple(db))
         cov, _ = _moments(controlled)
         torch.testing.assert_close(
-            cov[0, 1], _moments(prepare_gkp('+', squeezing_db=db[0], amp_cutoff=0.005))[0][0, 0], atol=1e-10, rtol=0
+            cov[0, 1], _moments(prepare_gkp('+', squeezing_db=db[0]))[0][0, 0], atol=1e-10, rtol=0
         )
         torch.testing.assert_close(
-            cov[2, 3], -_moments(prepare_gkp('0', squeezing_db=db[1], amp_cutoff=0.005))[0][1, 1], atol=1e-10, rtol=0
+            cov[2, 3], -_moments(prepare_gkp('0', squeezing_db=db[1]))[0][1, 1], atol=1e-10, rtol=0
         )
 
 
@@ -186,7 +193,7 @@ def test_join_mode_order_and_correlations():
     circuit = dqp.QumodeCircuit(2, 'vac', backend='bosonic', cutoff=9)
     circuit.s2([0, 1], r=0.4, theta=0.3)
     correlated = dqp.BosonicState(circuit(), cutoff=9)
-    data = prepare_gkp('0', epsilon=0.32, amp_cutoff=0.005, cutoff=11).float()
+    data = prepare_gkp('0', epsilon=0.32, cutoff=11).float()
     # A single shared grid covariance must also combine with component-specific noise.
     noisy = dqp.BosonicState(
         [torch.stack([torch.eye(2), 2 * torch.eye(2)]), torch.ones(2, 2), torch.tensor([0.4, 0.6])]
@@ -219,7 +226,7 @@ def test_qec_memory_limits():
         with pytest.raises(MemoryError, match=r'grid.*\d+ bytes.*1 bytes'):
             prepare_gkp(label, epsilon=0.32, max_bytes=1)
     with pytest.raises(MemoryError, match='joint'):
-        gkp_bell(method='controlled', epsilon=0.32, amp_cutoff=0.005, max_bytes=10 * 1024)
+        gkp_bell(method='controlled', epsilon=0.32, max_bytes=32 * 1024)
     with pytest.raises(MemoryError, match='joint.*208 bytes.*207 bytes'):
         join_modes(one, one, max_bytes=207)
     with pytest.raises(MemoryError, match='measurement.*400 bytes.*399 bytes'):

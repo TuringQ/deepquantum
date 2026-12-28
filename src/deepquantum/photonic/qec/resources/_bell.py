@@ -37,7 +37,8 @@ def gkp_bell(
             ``'controlled'`` (unit SUM from logical ``'+'`` to logical ``'0'``).
         epsilon: Positive damping as a scalar or ``(eps_1, eps_2)`` pair.
         squeezing_db: Peak squeezing in dB as a scalar or ``(db_1, db_2)`` pair.
-        amp_cutoff: Unnormalized Wigner weight cutoff for each input.
+        amp_cutoff: Unnormalized Wigner weight cutoff for each input in
+            ``(0, 1e-5]``, as in ``prepare_gkp``. Defaults to ``1e-5``.
         cutoff: Optional Fock readout truncation.
         max_bytes: Optional bound on each input grid and the expanded two-mode product.
 
