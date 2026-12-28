@@ -8,7 +8,7 @@ wire in readout order and yields one column of the result.
 import itertools
 import math
 from collections.abc import Callable, Sequence
-from functools import partial
+from functools import lru_cache, partial
 from operator import index as operator_index
 from typing import Any
 
@@ -255,6 +255,26 @@ def photon_number_moments_fock(
     return result.to(out_dtype)
 
 
+@lru_cache(maxsize=64)
+def _raw_moment_limit(order: int, marginal: bool) -> float:
+    """Return a log2 bound for the size of a single Wick variable in float32."""
+    row = stirling_second(order)[order]
+    if max(row) > torch.finfo(torch.float32).max:
+        return -math.inf
+    # For j pairs of ladder operators, each choice of 2p operators to
+    # contract admits (2p-1)!! <= (2j-1)!! matchings. Thus the factorial
+    # moment is at most (2j-1)!! * (max|b| + sqrt(max|A|))**(2j).
+    # Allow extra room for the weight, normalization and their adjoints.
+    bits = 106 if marginal else 112
+    pairings = 1
+    limit = math.inf
+    for j in range(1, order + 1):
+        if marginal:
+            pairings *= 2 * j - 1
+        limit = min(limit, (bits - math.log2(order * row[j] * pairings)) / (2 * j))
+    return limit
+
+
 def _needs_wide_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -263,6 +283,7 @@ def _needs_wide_moments(
     *,
     normal_ordered: bool = False,
     quadratures: bool = False,
+    raw_marginal: bool = False,
 ) -> bool:
     """Check the range before constructing a photon-count kernel.
 
@@ -284,26 +305,42 @@ def _needs_wide_moments(
     elif normal_ordered:
         limit = 112 / (2 * order)
     else:
-        # Bound each term S(k,j) B**(2j) by 2**112 / k.
-        row = stirling_second(order)[order]
-        if max(row) > torch.finfo(torch.float32).max:
+        limit = _raw_moment_limit(order, False)
+        # Pay for a tighter bound only once the coarse estimate would send
+        # even vacuum (V = I, b = 0) to CPU double.
+        raw_marginal = raw_marginal and 2.0**limit < math.sqrt(2 * (2 * order - 1))
+        if raw_marginal:
+            limit = _raw_moment_limit(order, True)
+        if limit == -math.inf or (raw_marginal and limit < 0):
             return True
-        limit = min((112 - math.log2(order * row[j])) / (2 * j) for j in range(1, order + 1))
-    pair = mat_a.detach().abs().amax()
+    pairs = mat_a.detach()
     single = vec_b.detach().abs().amax()
     if quadratures:
         # Bound the normally ordered kernel directly from the selected quadratures.
         vacuum = dqp.hbar / (4 * dqp.kappa**2)
-        pair = pair / vacuum + 1
+        if raw_marginal:
+            # Each entry of A is a sum of four entries of (V/vacuum - I)/4.
+            pair = (pairs / vacuum - torch.eye(2, dtype=pairs.dtype, device=pairs.device)).abs().amax()
+        else:
+            pair = pairs.abs().amax() / vacuum + 1
         single = single / math.sqrt(vacuum)
-    bound = single + math.sqrt(2 * order - 1) * pair.sqrt()
+    else:
+        pair = pairs.abs().amax()
+    bound = single + (1 if raw_marginal else math.sqrt(2 * order - 1)) * pair.sqrt()
     risk = bound > 2.0**limit
     if weight is not None:
         # Both a large seed and a small normalization divisor can consume the headroom.
         w = weight.detach()
-        bits = 256 if double else 8
+        bits = 256 if double else (4 if raw_marginal else 8)
         mass = w.real.sum(-1).abs()
-        risk = risk | (w.abs().sum(-1).amax() > 2.0**bits) | ((mass > 0) & (mass < 2.0**-bits)).any()
+        magnitude = w.abs()
+        risk = risk | (magnitude.sum(-1).amax() > 2.0**bits) | ((mass > 0) & (mass < 2.0**-bits)).any()
+        if raw_marginal:
+            # Keep signed mixtures and tiny seeds in double. A component can
+            # underflow before the Stirling coefficient amplifies its moment.
+            risk = risk | (w.real.amin() < 2.0**-16)
+            if vec_b.is_complex():
+                risk = risk | (vec_b.detach().imag != 0).any()
     with _validation_values(risk) as (values, _):
         return bool(values.any())
 
@@ -575,7 +612,21 @@ def photon_number_moments_bosonic(
     mean = mean.expand(batch, ncomb, -1, -1)
     weight = weight.expand(batch, ncomb)
     cov, mean = gaussian_marginal([cov, mean], wires)
-    if _needs_wide_moments(cov, mean, powers, weight, normal_ordered=normal_ordered, quadratures=True):
+    # Resolve the conservative bound more tightly only where the MPS batch
+    # amortizes the extra kernels. Small high-order tables are faster in CPU double.
+    raw_marginal = (
+        cov.device.type == 'mps'
+        and weight.numel() >= 4096
+        and powers is not None
+        and len(wires) == 1
+        and ncomb > 1
+        # Differentiating a normalized weight subtracts nearly equal moments.
+        and not (normalize and weight.requires_grad)
+        and not (normal_ordered or resolved_centered or prepared)
+    )
+    if _needs_wide_moments(
+        cov, mean, powers, weight, normal_ordered=normal_ordered, quadratures=True, raw_marginal=raw_marginal
+    ):
         if cov.dtype == torch.double:
             read = partial(
                 photon_number_moments_bosonic,
@@ -667,6 +718,19 @@ def photon_number_moments_bosonic(
     ).to(out_dtype)
 
 
+@lru_cache(maxsize=32)
+def _stirling_rows(degrees: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
+    """Build the requested positive-order rows without caching device tensors."""
+    if not min(degrees):
+        return ()
+    order = max(degrees)
+    table = stirling_second(order)
+    if max(table[order]) > torch.finfo(torch.double).max:
+        # The scalar path can skip unrepresentable coefficients on zero terms.
+        return ()
+    return tuple(tuple(table[k][1:]) + (0,) * (order - k) for k in degrees)
+
+
 def component_wick_moments(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -681,8 +745,17 @@ def component_wick_moments(
     """Sum weighted Gaussian components for raw or factorial photon-number moments."""
     # Sum only the orders required by each product. In particular, an order k
     # never multiplies a higher, possibly overflowing, factorial moment by zero.
-    orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
-    if normalize:
+    rows = ()
+    if not normal_ordered and len(powers[0]) == 1:
+        degrees = tuple(row[0] for row in powers)
+        # For a handful of terms the transfer to MPS costs more than the scalar sums.
+        if mat_a.device.type != 'mps' or sum(degrees) > 5:
+            rows = _stirling_rows(degrees)
+    if rows:
+        orders = [(j,) for j in range(1, len(rows[0]) + 1)]
+    else:
+        orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=False)
+    if normalize or rows:
         check_moment_weight(weight, normalize)
     if normalize and mat_a.device.type == 'mps':
         # Normalize the seed before the single-precision recurrence.
@@ -698,6 +771,13 @@ def component_wick_moments(
         normalizer=weight if normalize else None,
     )
     weighted = weighted[:, -1] if with_reference else weighted.sum(1)
+    if rows:
+        # Reduce each prefix in parallel. A dense matmul can form inf * 0
+        # both in the unused triangle and in the coefficient's JVP.
+        factors = weighted.real.contiguous()
+        table = factors.new_tensor(rows)
+        values = [(factors[:, :k] * table[i, :k]).sum(-1) for i, (k,) in enumerate(powers)]
+        return torch.stack(values, -1).to(weight.real.dtype)
     fmap = dict(zip(orders, weighted.unbind(-1), strict=True))
     return combine_factorial_moments(
         fmap, powers, weight, normal_ordered=normal_ordered, centered=False, normalize=False
