@@ -16,7 +16,7 @@ import deepquantum.photonic as dqp
 
 from ..utils import _default_complex_dtype
 from .channel import DisplacementChannel, OPA, PhotonLoss
-from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
+from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE, _SHEARS
 from .gate import Barrier, UAnyGate
 from .hardware import HardwareModel, Loss, _HardwareRun, _PluginBinding
 from .moments import (
@@ -305,7 +305,9 @@ def _profile_rotations(coefficients: torch.Tensor) -> list[tuple[list[int], torc
             indices = torch.tensor([col, row], device=g.device)
             remaining = remaining.index_copy(0, indices, g @ remaining[indices])
             rotations.append(([col, row], g.mH.resolve_conj()))
-    phases = [([i], remaining[i, i].reshape(1, 1)) for i in range(n)]
+    # Reimpose unit modulus after a dtype change of the calibrated coefficients.
+    diagonal = remaining.diagonal()
+    phases = [([i], phase.reshape(1, 1)) for i, phase in enumerate(diagonal / diagonal.abs())]
     return phases + rotations[::-1]
 
 
@@ -666,7 +668,7 @@ class _SubmodeCircuit(QumodeCircuit):
             for gate in (op.gates if isinstance(op, Delay) else (op,))
         ):
             raise NotImplementedError(
-                'Circuits with submodes support passive optics, squeezing, displacement, OPA and loss.'
+                'Circuits with submodes support passive optics, squeezing, displacement, qp, cx, cz, OPA and loss.'
             )
 
     def forward(
@@ -766,8 +768,8 @@ class _SubmodeCircuit(QumodeCircuit):
             return state
         active = isinstance(op, _ACTIVE)
         if active:
-            controls = ('amplitude',) if isinstance(op, DisplacementChannel) else ('r',)
-            reference = getattr(op, controls[0])
+            control = 'amplitude' if isinstance(op, DisplacementChannel) else 's' if isinstance(op, _SHEARS) else 'r'
+            reference = getattr(op, control)
             ratios = reference.new_zeros(self.nsubmode)
             if modes is None:
                 ratios[0] = 1
@@ -779,9 +781,8 @@ class _SubmodeCircuit(QumodeCircuit):
         def scaled_gate(wires: Sequence[int], ratio: torch.Tensor) -> Operation:
             """Scale gain or drive while retaining the device loss on every basis mode."""
             gate = _clone_operation(op, wires, run.nmode)
-            for name in controls:
-                gate._parameters.pop(name, None)
-                gate._buffers[name] = getattr(op, name) * ratio
+            gate._parameters.pop(control, None)
+            gate._buffers[control] = reference * ratio
             return gate
 
         if self.factorized:

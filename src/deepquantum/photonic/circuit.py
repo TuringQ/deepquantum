@@ -119,7 +119,17 @@ _PASSIVE = (
     UAnyGate,
     PhotonLoss,
 )
-_ACTIVE = (Squeezing, Squeezing2, Displacement, DisplacementPosition, DisplacementMomentum, OPA, DisplacementChannel)
+_SHEARS = (QuadraticPhase, ControlledX, ControlledZ)
+_ACTIVE = (
+    Squeezing,
+    Squeezing2,
+    Displacement,
+    DisplacementPosition,
+    DisplacementMomentum,
+    OPA,
+    DisplacementChannel,
+    *_SHEARS,
+)
 
 # These operations transform first moments as X @ mean at every control setting.
 # Exact types let custom affine gates with an added displacement use the general formula.
@@ -128,9 +138,7 @@ _ZERO_MEAN_PRESERVING_OPS = {
     Barrier,
     Squeezing,
     Squeezing2,
-    QuadraticPhase,
-    ControlledX,
-    ControlledZ,
+    *_SHEARS,
     OPA,
 }
 
@@ -4645,7 +4653,11 @@ class QumodeCircuit(Operation):
         self.add(f)
 
     def qp(self, wires: int, inputs: Any = None, encode: bool = False) -> None:
-        """Add a quadratic phase gate."""
+        """Add a quadratic phase gate.
+
+        With submodes the gate addresses the first basis mode on each port by default.
+        Set a common mode profile with ``model.on(gate).submodes(coefficients)``.
+        """
         requires_grad = not encode
         if inputs is not None:
             requires_grad = False
@@ -4660,7 +4672,11 @@ class QumodeCircuit(Operation):
         self.add(qp, encode=encode)
 
     def cx(self, wires: list[int], inputs: Any = None, encode: bool = False) -> None:
-        """Add a controlled-X gate."""
+        """Add a controlled-X gate.
+
+        With submodes the gate addresses the first basis mode on each port by default.
+        Set a common mode profile with ``model.on(gate).submodes(coefficients)``.
+        """
         requires_grad = not encode
         if inputs is not None:
             requires_grad = False
@@ -4675,7 +4691,11 @@ class QumodeCircuit(Operation):
         self.add(cx, encode=encode)
 
     def cz(self, wires: list[int], inputs: Any = None, encode: bool = False) -> None:
-        """Add a controlled-Z gate."""
+        """Add a controlled-Z gate.
+
+        With submodes the gate addresses the first basis mode on each port by default.
+        Set a common mode profile with ``model.on(gate).submodes(coefficients)``.
+        """
         requires_grad = not encode
         if inputs is not None:
             requires_grad = False

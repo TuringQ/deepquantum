@@ -510,13 +510,6 @@ class _BeamSplitterConfig(_PhaseConfig, _PhiConfig):
     pass
 
 
-class _StrengthConfig(_OperationConfig):
-    @property
-    def s(self) -> _ParameterConfig:
-        """Select the quadratic phase or controlled gate strength."""
-        return self._parameter('s')
-
-
 class _CubicConfig(_OperationConfig):
     @property
     def gamma(self) -> _ParameterConfig:
@@ -546,6 +539,13 @@ class _ModeConfig(_OperationConfig):
             ),
             name,
         )
+
+
+class _StrengthConfig(_ModeConfig):
+    @property
+    def s(self) -> _ParameterConfig:
+        """Select the quadratic phase or controlled gate strength."""
+        return self._parameter('s')
 
 
 class _MagnitudeConfig(_OperationConfig):
@@ -957,10 +957,10 @@ class HardwareModel(nn.Module):
                     if binding.where != 'input' or len(binding.plugin.relative_r) != 1:
                         raise ValueError('Input coefficients must specify one prepared mode per spatial input.')
                 elif binding.where != 'modes' or any(
-                    kind not in (Squeezing, Squeezing2, Displacement, DisplacementChannel, OPA)
+                    not issubclass(_CONTROLS.get(kind, (_OperationConfig, ()))[0], _ModeConfig)
                     for kind in binding.op_types
                 ):
-                    raise ValueError('Orthogonal-basis coefficients apply to squeezing, displacement or OPA.')
+                    raise ValueError('Orthogonal-basis coefficients require a mode-selective gate or channel.')
                 elif len(binding.plugin.relative_r) > 1 and any(
                     kind not in (Squeezing, Squeezing2, OPA) for kind in binding.op_types
                 ):

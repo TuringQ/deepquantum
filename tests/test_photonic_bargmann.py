@@ -843,3 +843,46 @@ def test_thermal_source_requires_bargmann_density():
     circuit = dq.QumodeCircuit(1, 'vac', backend='bargmann')
     with pytest.raises(NotImplementedError, match='den_mat=True'):
         circuit.thermal(0, nbar=0.2)
+
+
+@pytest.mark.parametrize('gate_type', [dqp.QuadraticPhase, dqp.ControlledX, dqp.ControlledZ])
+def test_bargmann_shear_matrix(gate_type):
+    # The passive decompositions can bunch four input photons on one intermediate mode.
+    gate = gate_type(torch.tensor(-0.37, dtype=dtype), cutoff=5)
+    kernel = gate.get_bargmann()
+    actual = kernel.to_fock((3,) * kernel.nfree)[0]
+    expected = gate.update_matrix_state()[(slice(3),) * kernel.nfree]
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-11)
+
+
+@pytest.mark.parametrize('name', ['qp', 'cx', 'cz'])
+@pytest.mark.parametrize('profile', [None, [1, 0], [0.6, 0.8j]])
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_bargmann_shear_matches_gaussian_moments_and_gradients(name, profile, device):
+    controls = torch.tensor([[0.0], [0.41], [-0.29]], dtype=dtype, device=device, requires_grad=True)
+
+    def run(backend):
+        cir = dq.QumodeCircuit(2, 'vac', backend=backend)
+        cir.s2([0, 1], 0.19, 0.27)
+        cir.d(1, 0.35, -0.62)
+        getattr(cir, name)(1 if name == 'qp' else [1, 0], encode=True)
+        if profile is not None:
+            model = dqp.HardwareModel().s2().submodes(relative_r=[1, 0.4])
+            if profile[1] != 0:
+                model.on(cir.operators[-1]).submodes(profile)
+            cir.set_hardware_model(model)
+        result = cir.double().to(device)(controls)
+        if profile is not None:
+            result = result.to_joint()
+        return result.quadrature_moments() if backend == 'bargmann' else result
+
+    actual, expected = run('bargmann'), run('gaussian')
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed, reference, atol=1e-11, rtol=1e-11)
+        weights = torch.arange(observed.numel(), device=device).reshape_as(observed)
+        torch.testing.assert_close(
+            torch.autograd.grad((observed * weights).sum(), controls, retain_graph=True),
+            torch.autograd.grad((reference * weights).sum(), controls, retain_graph=True),
+            atol=1e-10,
+            rtol=1e-11,
+        )
