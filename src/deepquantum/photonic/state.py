@@ -13,7 +13,7 @@ from torch import nn, vmap
 
 import deepquantum.photonic as dqp
 
-from ..communication import comm_get_rank, comm_get_world_size
+from ..communication import _needs_shard_grad, _share_with_shards, comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
 from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
 from .bargmann import (
@@ -54,6 +54,11 @@ from .qmath import (
     xpxp_to_xxpp,
     xxpp_to_xpxp,
 )
+
+
+def _has_derivative(tensor: torch.Tensor) -> bool:
+    """Check whether a zero coefficient can contribute to reverse or forward AD."""
+    return tensor.requires_grad or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
 
 class FockState(nn.Module):
@@ -446,7 +451,7 @@ class BargmannState(nn.Module):
             raise ValueError('A density-matrix input requires den_mat=True')
         # Drop only exact trailing zeros shared by the batch, before forming a projector.
         # A zero amplitude with a tangent or a gradient still contributes to derivatives.
-        if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
+        if not _has_derivative(tensor):
             occupied = tensor != 0
             for axis in range(1, tensor.ndim):
                 other = tuple(i for i in range(tensor.ndim) if i != axis)
@@ -1577,13 +1582,13 @@ class GKPStateBosonic(_GridStateBosonic):
         phi: Bloch azimuth in radians. Default: a random angle.
         epsilon: Positive finite-energy damping parameter. Default: 0.05.
         amp_cutoff: Threshold on absolute Gaussian weights before normalization. When either angle
-            requires gradients, the threshold applies to the damping envelope alone.
+            requires gradients or carries a forward-mode tangent, only the damping envelope is thresholded.
             Default: ``None`` uses 1e-9 for single-precision ``epsilon`` and 1e-12 for double precision.
         cutoff: Fock dimension for readout only. Default: 5.
 
     Note:
         Trainable angles retain terms with zero weight but nonzero derivatives. This can change
-        the forward approximation, especially for loose cutoffs. Keep ``requires_grad`` consistent
+        the forward approximation, especially for loose cutoffs. Use the same differentiation mode
         when comparing nearby angles. At single-precision ``epsilon=0.05``, logical zero retains
         831 components with fixed angles and 1649 with trainable angles at the default cutoff.
         Component counts multiply across independent modes. A larger ``amp_cutoff`` reduces cost
@@ -1622,7 +1627,7 @@ class GKPStateBosonic(_GridStateBosonic):
         row, col = means.long().remainder(4).unbind(-1)
         weights = coefficients[row, col] * envelope
         # Only angular derivatives can survive at a zero of a logical coefficient.
-        trainable = any(isinstance(a, torch.Tensor) and a.requires_grad for a in (theta, phi))
+        trainable = any(isinstance(a, torch.Tensor) and _has_derivative(a) for a in (theta, phi))
         filt = (envelope if trainable else weights.abs()) > exp_eps.new_tensor(threshold)
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
@@ -1786,15 +1791,34 @@ class DistributedFockState(nn.Module):
         return self
 
     def reset(self) -> None:
-        """Reset the state."""
-        self.amps.zero_()
-        self.buffer.zero_()
-        for s in self.state:
-            amp = s[0]
-            rank = list_to_decimal(s[1][: self.nmode_global], self.cutoff)
+        """Restore the local shard from the shared list of Fock amplitudes."""
+        if self.amps.requires_grad or self.amps.is_inference():
+            # Preserve earlier graphs and allow a differentiable run after inference.
+            self.amps = torch.empty_like(self.amps)
+        if self.buffer.is_inference():
+            self.buffer = torch.zeros_like(self.buffer)
+        else:
+            self.buffer.zero_()
+        shared = None
+        if self.world_size > 1 and any(
+            isinstance(amp, torch.Tensor) and _needs_shard_grad(amp) for amp, _ in self.state
+        ):
+            values = torch.stack(
+                [
+                    torch.as_tensor(amp, device=self.amps.device, dtype=self.amps.dtype).reshape(())
+                    for amp, _ in self.state
+                ]
+            )
+            shared = _share_with_shards(values)
+            # Even an empty shard must contribute a zero gradient to the shared input.
+            self.amps.fill_(shared[:0].sum())
+        else:
+            self.amps.zero_()
+        for i, (amp, occupation) in enumerate(self.state):
+            rank = list_to_decimal(occupation[: self.nmode_global], self.cutoff)
             if self.rank == rank:
-                fock_basis = tuple(s[1][self.nmode_global :])
-                self.amps[fock_basis] = amp
+                fock_basis = tuple(occupation[self.nmode_global :])
+                self.amps[fock_basis] = amp if shared is None else shared[i]
 
 
 def _allocate_fock_tensor(terms: list, shape: list[int]) -> torch.Tensor:

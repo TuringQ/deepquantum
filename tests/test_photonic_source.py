@@ -2,7 +2,6 @@ import math
 
 import pytest
 import torch
-from photonic_grid import LOGICAL
 
 import deepquantum.photonic as dqp
 
@@ -877,27 +876,62 @@ def test_grid_inputs_match_standalone_states(backend, dtype):
     torch.testing.assert_close(readout(cir), readout(reference))
 
 
-@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
-@pytest.mark.parametrize('label', [*LOGICAL, None])
-def test_gkp_label_matches_angles(backend, label):
+@pytest.mark.parametrize(
+    'backend,source',
+    [('bosonic', 'gkp'), ('bargmann', 'gkp'), ('bosonic', 'qunaught'), ('bargmann', 'qunaught'), ('bosonic', 'cat')],
+)
+def test_global_circuit_copies_differentiable_sources(backend, source):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
-    if backend == 'bosonic':
-        constructor, options = dqp.GKPStateBosonic, {'amp_cutoff': 1e-5}
+    x = torch.tensor(0.32, requires_grad=True)
+    if source == 'gkp':
+        cir.gkp(0, label='+i', epsilon=x.view(()))
+    elif source == 'qunaught':
+        cir.qunaught(0, epsilon=x)
     else:
-        constructor, options = dqp.GKPStateBargmann, {'env_cutoff': 1e-4}
-    # Both paths must draw the same random angles when no label is specified.
-    with torch.random.fork_rng(devices=[]):
-        cir.gkp(0, label=label, epsilon=0.32, **options)
-    angles = () if label is None else LOGICAL[label][:2]
-    expected = constructor(*angles, epsilon=0.32, **options)
-    torch.testing.assert_close(cir.sources['0'].state_dict(), expected.state_dict())
+        cir.cat(0, x, 0.0)
+    cir.delay(0, ntau=1, inputs=[0.4, 0.1])
+
+    shared = cir.global_circuit(2)
+    copied = cir.global_circuit(2, use_deepcopy=True)
+    original = cir.sources['0']
+    first, second = copied.sources.values()
+    assert first is second and first is not original
+    assert all(state is original for state in shared.sources.values())
+    for actual, expected in zip(first.buffers(), original.buffers(), strict=True):
+        torch.testing.assert_close(actual, expected)
+        assert actual.is_leaf and actual.requires_grad == expected.requires_grad
+        assert actual.data_ptr() != expected.data_ptr()
+    shared()
+    copied()
+    torch.testing.assert_close(copied.photon_number_mean_var(), shared.photon_number_mean_var())
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_circuit_addition_isolates_source_registration(backend):
+    base = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir = base + dqp.QumodeCircuit(1, 'vac', backend=backend)
+    epsilon = torch.tensor(0.32, requires_grad=True)
+    cir.gkp(0, label='0', epsilon=epsilon)
+    base()
+    assert base.photon_number_mean_var()[0].item() == pytest.approx(0.0)
+
+    # Existing sources retain their gradient paths even if the original circuit replaces them.
+    combined = cir + base
+    source = cir.sources['0']
+    cir.qunaught(0, epsilon=0.3)
+    assert combined.sources['0'] is source
+    combined()
+    (slope,) = torch.autograd.grad(combined.photon_number_mean_var()[0].sum(), epsilon)
+    assert torch.isfinite(slope) and slope.abs() > 0
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
 def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
     cir.gkp(0, label='0', epsilon=0.32)
-    previous = cir.sources['0']
+    cir()
+    previous_source, previous_state = cir.sources['0'], cir.state
+    assert previous_state is not None
     for kwargs in (
         {'label': 'T'},
         {'label': ''},
@@ -909,7 +943,8 @@ def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
             cir.gkp(0, **kwargs)
     with pytest.raises(TypeError):
         cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
-    assert cir.sources['0'] is previous
+    assert cir.sources['0'] is previous_source
+    assert cir.state is previous_state
 
 
 @pytest.mark.parametrize(
@@ -1028,10 +1063,13 @@ def test_bargmann_grid_preserves_spectator_state():
 def test_grid_rejects_wrong_threshold_without_replacing_input(backend, wrong, method):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
     cir.qunaught(0, 0.3)
-    previous = cir.sources['0']
+    cir()
+    previous_source, previous_state = cir.sources['0'], cir.state
+    assert previous_state is not None
     with pytest.raises(ValueError, match=wrong):
         getattr(cir, method)(0, **{wrong: 0.1})
-    assert cir.sources['0'] is previous
+    assert cir.sources['0'] is previous_source
+    assert cir.state is previous_state
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])

@@ -4,6 +4,53 @@ import os
 
 import torch
 import torch.distributed as dist
+from torch.autograd.function import FunctionCtx
+
+
+def _needs_shard_grad(value: torch.Tensor) -> bool:
+    """Check both reverse-mode recording and explicit forward-mode tangents."""
+    if torch.is_grad_enabled() and value.requires_grad:
+        return True
+    return torch.autograd.forward_ad.unpack_dual(value).tangent is not None
+
+
+class _RankSum(torch.autograd.Function):
+    """Sum shard contributions to a replicated output, or apply its adjoint.
+
+    All ranks differentiate the same scalar loss. A replicated output thus receives
+    one shared cotangent. Conversely, a shared input used on each shard must collect
+    contributions from every rank in backward.
+    """
+
+    @staticmethod
+    def forward(value: torch.Tensor, reduce: bool) -> torch.Tensor:
+        if not reduce:
+            return value.view_as(value)
+        result = value.clone(memory_format=torch.contiguous_format)
+        dist.all_reduce(result)
+        return result
+
+    @staticmethod
+    def setup_context(ctx: FunctionCtx, inputs: tuple, output: torch.Tensor) -> None:
+        ctx.reduce = inputs[1]
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return _RankSum.apply(grad, not ctx.reduce), None
+
+    @staticmethod
+    def jvp(ctx: FunctionCtx, tangent: torch.Tensor, _reduce: None) -> torch.Tensor:
+        return _RankSum.apply(tangent, ctx.reduce)
+
+
+def _sum_shards(value: torch.Tensor) -> torch.Tensor:
+    """Sum partial values over all ranks for one replicated result."""
+    return _RankSum.apply(value, True)
+
+
+def _share_with_shards(value: torch.Tensor) -> torch.Tensor:
+    """Accumulate gradients from each local use of a replicated value."""
+    return _RankSum.apply(value, False)
 
 
 def setup_distributed(backend: str = 'nccl', port: str = '29500') -> tuple[int, int, int]:
