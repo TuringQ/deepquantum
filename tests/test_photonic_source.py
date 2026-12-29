@@ -5,13 +5,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-
-@pytest.fixture(autouse=True)
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(previous)
+pytestmark = pytest.mark.usefixtures('photonic_double_precision')
 
 
 @pytest.mark.parametrize('delay', [0.0, 1e-23, 1e-12])
@@ -958,6 +952,10 @@ def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
             cir.gkp(0, **kwargs)
     with pytest.raises(TypeError):
         cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
+    if backend == 'bargmann':
+        # The trainable source must also validate before replacing the existing input.
+        with pytest.raises(ValueError, match='epsilon'):
+            cir.gkp(0, label='+i', epsilon=torch.tensor(-0.1, requires_grad=True))
     assert cir.sources['0'] is previous_source
     assert cir.state is previous_state
 

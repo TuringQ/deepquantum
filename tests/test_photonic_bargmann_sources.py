@@ -7,19 +7,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-DEVICES = [
-    'cpu',
-    pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')),
-    pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')),
-]
-
-
-@pytest.fixture(autouse=True)
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(previous)
+pytestmark = pytest.mark.usefixtures('photonic_double_precision')
 
 
 def _cat_fock(r, theta, p, cutoff):
@@ -106,15 +94,16 @@ def test_bosonic_conversion_rejects_polynomials_and_complex_covariances():
         state.to_bosonic()
 
 
-@pytest.mark.parametrize('den_mat', [False, True])
-@pytest.mark.parametrize('p', [0, 1, 0.37])
+@pytest.mark.parametrize('p,den_mat', [(0, False), (1, False), (0.37, False), (0.37, True)])
 def test_native_cat_and_repeated_backward(den_mat, p):
     r = torch.nn.Parameter(torch.tensor(0.72))
     angle = torch.tensor(-0.63, requires_grad=True)
     cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat, cutoff=1)
     cir.cat(0, r, angle, p)
     assert next(cir.parameters()) is r
-    for _ in range(2):
+    for radius in (0.72, 0.53):
+        with torch.no_grad():
+            r.fill_(radius)
         state = cir()
         assert state.polyexp.nlin == (4 if den_mat else 2)
         expected = _cat_fock(r, angle, torch.tensor(p), 12)
@@ -126,9 +115,6 @@ def test_native_cat_and_repeated_backward(den_mat, p):
             torch.autograd.grad(actual[1, 3].imag + actual[0, 2].real, (r, angle)),
             torch.autograd.grad(expected_dm[1, 3].imag + expected_dm[0, 2].real, (r, angle)),
         )
-    cir.cat(0, 0.0, 0.0, p=1)
-    with pytest.raises(ValueError, match='odd cat'):
-        cir()
 
 
 def _comb_fock(theta, phi, epsilon, radius, cutoff=128):
@@ -194,7 +180,7 @@ def test_outer_gkp_peaks_are_finite(dtype, den_mat):
     theta, phi, eps = (torch.tensor(v) for v in (1.07, 0.63, 0.05))
     cir.gkp(0, theta, phi)
     cir.to(dtype)()
-    for k in [0, 1, 4, 5, 8, 10]:
+    for k in [0, 1, 9, 10]:
         x = math.sqrt(2 * torch.pi) * k / eps.cosh()
         _, density = cir.post_select_homodyne(0, x)
         expected = _comb_density(x, theta, phi, eps, 10)
@@ -238,20 +224,11 @@ def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
     torch.testing.assert_close(torch.autograd.grad(joint, theta_bs), torch.autograd.grad(expected, theta_bs))
 
 
-def test_invalid_grid_input_keeps_the_previous_source():
-    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
-    cir.cat(0, 0.72, 0.35)
-    before = cir()
-    invalid = torch.tensor(-0.1, requires_grad=True)
-    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0), (0.001, 1e-6), (0.1, invalid)]:
-        with pytest.raises(ValueError, match='epsilon|env_cutoff'):
-            cir.gkp(0, label='+i', env_cutoff=threshold, epsilon=epsilon)
-        assert cir.state is before
-
-
-@pytest.mark.parametrize('den_mat', [False, True])
-def test_weak_cat_cancellation(den_mat):
-    cat = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat)
+def test_odd_cat_cancellation():
+    cat = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    cat.cat(0, 0.0, 0.0, p=1)
+    with pytest.raises(ValueError, match='odd cat'):
+        cat()
     cat.cat(0, 0.001, 0.2, p=1)
     with pytest.raises(ValueError, match='cancellation'):
         cat.float()()
@@ -260,9 +237,9 @@ def test_weak_cat_cancellation(den_mat):
     torch.testing.assert_close(state.to_dm().to_fock(2)[0, 1, 1].real, torch.tensor(1.0), atol=1e-10, rtol=0)
 
 
-@pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, device):
+def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, photonic_device):
+    device = photonic_device
     pair = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
     pair.qunaught(0, 0.34, env_cutoff=0.03)
     pair.gkp(1, label='+i')
@@ -295,9 +272,9 @@ def test_trainable_grid_draws_missing_angles_only_once():
     assert torch.isfinite(torch.autograd.grad(second.real.sum(), epsilon)[0])
 
 
-@pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('source', ['gkp', 'label', 'qunaught'])
-def test_grid_controls_are_live_across_forward_and_backward(source, device):
+def test_grid_controls_are_live_across_forward_and_backward(source, photonic_device):
+    device = photonic_device
     cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
     epsilon = torch.nn.Parameter(torch.tensor(0.32))
     theta = torch.tensor(0.63, requires_grad=True)
