@@ -55,7 +55,16 @@ def _check_qubit_gates():
         cir.to(torch.double)
     data = torch.tensor([0.12, 0.29], dtype=torch.double, requires_grad=True)
     data_ref = data.detach().clone().requires_grad_()
-    _assert_state_matches(circuit(data), reference(data_ref))
+    dense = reference(data_ref)
+    _assert_state_matches(circuit(data), dense)
+    # Check a nonuniform marginal before using the same state for adjoint differentiation.
+    counts = circuit.measure(wires=[3, 0], shots=32, with_prob=True, block_size=2)
+    if dist.get_rank() == 0:
+        probs = dense.abs().square().reshape(2, 4, 2).sum(1).flatten()
+        assert sum(count for count, _ in counts.values()) == 32
+        for key, (_, prob) in counts.items():
+            assert isinstance(key, str) and isinstance(prob, float)
+            assert prob == pytest.approx(probs[int(key, 2)].item())
     value = circuit.expectation().sum()
     value_ref = reference.expectation().sum()
     value.backward()
@@ -166,7 +175,7 @@ def _check_photonic_swaps():
     photonic_swap(state, 0, 3)
     _assert_state_matches(state, expected.transpose(0, 3))
 
-    # Measurement also uses this helper directly, including swaps between two rank digits.
+    # Exercise exchanges between two rank digits as well as local/global swaps.
     generator = torch.Generator().manual_seed(917)
     expected = torch.randn([2] * 4, dtype=torch.cdouble, generator=generator)
     expected /= expected.norm()
@@ -176,6 +185,12 @@ def _check_photonic_swaps():
         photonic_swap(state, target1, target2)
         expected = expected.transpose(3 - target1, 3 - target2).contiguous()
         _assert_state_matches(state, expected)
+
+    if state.nmode_global == 2:
+        # With no local modes, the exchange must preserve a scalar shard.
+        scalar = dq.DistributedFockState([1, 0], cutoff=2)
+        photonic_swap(scalar, 0, 1)
+        assert scalar.amps.ndim == 0 and scalar.amps.item() == int(scalar.rank == 1)
 
 
 def _check_measurements():
@@ -187,11 +202,13 @@ def _check_measurements():
     for circuit in (qubit, photonic):
         state = circuit()
         original = state.amps.clone()
+        buffer = state.buffer.clone()
         for nwires in range(1, 5):
             for wires in combinations(range(4), nwires):
                 # Match dense measurement's ascending wire order, even for an unsorted request.
                 result = circuit.measure(shots=16, with_prob=True, wires=list(reversed(wires)))
                 torch.testing.assert_close(state.amps, original)
+                torch.testing.assert_close(state.buffer, buffer)
                 if state.rank == 0:
                     actual = {}
                     for key, (count, prob) in result.items():
@@ -201,6 +218,57 @@ def _check_measurements():
                     assert actual == {tuple(bits[wire] for wire in wires): (16, 1.0)}
                 else:
                     assert result == {}
+
+    # Full counts need only reach rank zero when probabilities are omitted.
+    assert qubit.measure(shots=3) == ({'1001': 3} if dist.get_rank() == 0 else {})
+
+    nglobal = photonic.init_state.nmode_global
+    if nglobal > 1:
+        # Omit the first rank digit. Even with one shot both shards contribute
+        # to the same outcome, for scalar shards and for a mixed rank/local readout.
+        for nlocal in (0, 1):
+            nmode = nglobal + nlocal
+            record = [1] + [0] * (nmode - 2)
+            terms = [(0.6, [0, *record]), (0.8, [1, *record])]
+            pair = dq.DistributedQumodeCircuit(nmode, terms, cutoff=2)
+            pair()
+            result = pair.measure(shots=1, wires=list(range(1, nmode)), with_prob=True)
+            if dist.get_rank() == 0:
+                count, prob = result[dq.FockState(record)]
+                assert count == 1 and prob.item() == pytest.approx(1.0)
+            else:
+                assert result == {}
+    # Span multiple probability blocks when tracing out the local modes.
+    _check_photonic_sampling_grad(nglobal + 9)
+
+
+def _check_photonic_sampling_grad(nmode):
+    # Exercise compact marginals and sampling conditional on the rank on one graph.
+    circuit = dq.DistributedQumodeCircuit(nmode, [1] * (nmode - 1) + [0], cutoff=2)
+    circuit.bs([0, nmode - 1], encode=True)
+    x = torch.tensor([0.37, 0.21], dtype=torch.double, requires_grad=True)
+    state = circuit(x, with_grad=True)
+    amps = state.amps
+    original = amps.detach().clone()
+    buffer = state.buffer.clone()
+    prob = x[0].detach().sin().square()
+    for wires in (None, [nmode - 1], [0], list(range(1, nmode))):
+        with torch.set_grad_enabled(wires is None):
+            result = circuit.measure(shots=32, wires=wires, with_prob=True)
+        assert state.amps is amps
+        torch.testing.assert_close(state.amps, original)
+        torch.testing.assert_close(state.buffer, buffer)
+        if state.rank == 0:
+            assert sum(count for count, _ in result.values()) == 32
+            for key, (_, p) in result.items():
+                assert not p.requires_grad
+                at_last = key.state[0] == 0 if wires == [0] else key.state[-1] == 1
+                torch.testing.assert_close(p, prob if at_last else 1 - prob)
+        else:
+            assert result == {}
+    moment = circuit.photon_number_moments([nmode - 1], powers=[(1,)]).sum()
+    torch.testing.assert_close(moment, prob)
+    torch.testing.assert_close(torch.autograd.grad(moment, x)[0], torch.stack([(2 * x[0]).sin(), x[1] * 0]))
 
 
 def _distributed_worker(rank, world_size, init_method, check):

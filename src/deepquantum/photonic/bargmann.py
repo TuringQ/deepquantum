@@ -10,7 +10,7 @@ before bra variables. Operator kernels use output variables before input variabl
 
 import math
 from collections.abc import Callable, Iterator
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 from torch.nn import functional
@@ -19,6 +19,10 @@ import deepquantum.photonic as dqp
 
 from ..utils import _default_complex_dtype
 from .moments import (
+    _cast_photon_moments,
+    _needs_wide_moments,
+    _second_from_powers,
+    _wide_tensor,
     _zero_weight_centered_second,
     check_moment_weight,
     combine_factorial_moments,
@@ -1095,6 +1099,22 @@ def _photon_number_moments(
         G(s,t)\right|_{s=t=0}
         = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\right].
     """
+    if not generating.naux and _needs_wide_moments(
+        generating.mat_a, generating.vec_b, powers, generating.coeff_c, normal_ordered=normal_ordered
+    ):
+        if generating.dtype == torch.complex128:
+            read = partial(_photon_number_moments, generating, weight=weight, normalize=normalize)
+            return _second_from_powers(read, generating.nfree // 2, normal_ordered, centered)
+        wide = generating.to(device='cpu') if generating.device.type == 'mps' else generating
+        result = _photon_number_moments(
+            wide.to(dtype=torch.complex128),
+            powers,
+            _wide_tensor(weight),
+            normal_ordered=normal_ordered,
+            centered=centered,
+            normalize=normalize,
+        )
+        return _cast_photon_moments(result, weight.real)
     nwire = generating.nfree // 2
     weight_real = weight.real
     out_dtype = weight_real.dtype
