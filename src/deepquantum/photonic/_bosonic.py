@@ -58,8 +58,8 @@ def _check_product(states: list[BosonicState], max_bytes: int | None, *, samplin
             raise ValueError('Bosonic component counts must match the weights or be shared')
         if any(x.device != states[0].cov.device for x in (cov, mean, weight)):
             raise ValueError('All Bosonic inputs must be on the same device')
-        if not cov.is_floating_point() or any(not (x.is_floating_point() or x.is_complex()) for x in (mean, weight)):
-            raise ValueError('Expected a real floating covariance and floating or complex mean and weight')
+        if not cov.is_floating_point() or any(x.dtype == torch.bool or x.is_quantized for x in (mean, weight)):
+            raise ValueError('Expected a real floating covariance and numeric mean and weight')
     dtype = torch.promote_types(_bosonic_dtype(states), torch.cdouble if promote else torch.cfloat)
     nterms = math.prod(s.weight.shape[1] for s in states)
     _check_size(states[0].nmode, nterms, dtype, max_bytes, sampling=sampling)
@@ -83,6 +83,8 @@ def _weight_roundoff(abs_sum: torch.Tensor) -> torch.Tensor:
 def _check_grid_source(state: GKPStateBosonic | QunaughtStateBosonic, max_cutoff: float) -> None:
     """Check the declared truncation and loss of significance in signed grid normalization."""
     threshold = state.amp_cutoff
+    if (threshold == 0) | (state.epsilon == 0):
+        raise ValueError('Unknown grid epsilon or amp_cutoff. Prepare the grid sources again before correction')
     if not 0 < threshold <= max_cutoff:
         raise ValueError(f'Expected 0 < amp_cutoff <= {max_cutoff:g} for grid inputs')
     if not (state.cov[..., 0, 0] > 0).all():
@@ -197,14 +199,33 @@ def _check_moments(state: BosonicState, wire: int, input_scale: float = 0.0) -> 
     normalized_cross = float(cross) / vacuum
     scale = (qq / vacuum) * (pp / vacuum) + normalized_cross * normalized_cross
     tol = min(math.sqrt(eps), 64 * eps * (1 + scale))
-    # A promoted FP32 Gaussian may subsequently be rotated in FP64. A small
-    # invariant determinant allowance survives the rotation, unlike comparisons
-    # of individual entries. Do not relax the symmetry or mixture checks.
-    if cov.dtype == torch.double and len(cov) == 1 and det < Fraction(vacuum) ** 2 and not spread.any():
-        tol = max(tol, 2 * torch.finfo(torch.float32).eps)
+    if cov.dtype == torch.double and len(cov) == 1 and qq > 0 and 0 < det < Fraction(vacuum) ** 2 and not spread.any():
+        # A promoted squeezed Gaussian can lose O(eps32 * trace**2) in the
+        # determinant. The trace is invariant under subsequent rotations.
+        trace = qq + pp
+        u = torch.finfo(torch.float32).eps
+        # Below vacuum energy, only allow traces consistent with a rounded
+        # FP32 vacuum. Both diagonals then lie within a factor of two of vacuum.
+        step = math.ulp(vacuum / 2) * (u / eps)
+        if trace >= 2 * vacuum or abs(math.remainder(trace, step)) <= 64 * eps * trace:
+            size = trace / vacuum
+            tol = max(tol, min(math.sqrt(u), u * size * size))
     if qq <= 0 or pp <= 0 or det / Fraction(vacuum) ** 2 < 1 - tol:
         raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
     return center.real, moment.real
+
+
+@torch.no_grad()
+def _check_conditional_moments(
+    state: BosonicState, input_cov: torch.Tensor, keep: list[int]
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Scale each surviving mode's symmetry check by its input variances and posterior mass."""
+    variances = input_cov.diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, -1)).amax(2)
+    if variances.shape[1] > 1:
+        mass = state.weight.abs()
+        variances *= (mass / mass.sum())[..., None]
+    scales = variances.sum((0, 1)).tolist()
+    return [_check_moments(state, wire, scales[original]) for wire, original in enumerate(keep)]
 
 
 def _index_centers(mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

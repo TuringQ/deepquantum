@@ -338,6 +338,17 @@ def test_steane_real_inputs_match_complex(cov_dtype, mean_dtype, real_mean, real
         torch.testing.assert_close(getattr(out, key), getattr(expected, key))
 
 
+def test_steane_integer_mean_and_weight():
+    ec = qec.SteaneGKP(0, 1, 2)
+    terms = [torch.eye(6) / 2, torch.zeros(6, 1, dtype=torch.long), torch.tensor([1])]
+    with torch.random.fork_rng(devices=[]):
+        _, reference = ec(dqp.BosonicState('vac', nmode=3))
+    for state in (terms, dqp.BosonicState(terms)):
+        with torch.random.fork_rng(devices=[]):
+            _, record = ec(state)
+        torch.testing.assert_close(record.samples, reference.samples)
+
+
 def test_steane_zero_gain_marks_feedback_applied():
     _, record = qec.SteaneGKP(0, 1, 2, gain=0.0)(dqp.BosonicState('vac', nmode=3))
     assert record.feedback_applied and not record.displacement.any()

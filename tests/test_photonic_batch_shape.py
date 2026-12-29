@@ -240,6 +240,21 @@ def test_bosonic_tensor_product_components(left_grid, right_grid):
     torch.testing.assert_close(conditional[2].sum(), joint.weight.new_tensor(1.0))
 
 
+@pytest.mark.parametrize('mean_dtype,weight_dtype', [(torch.cdouble, torch.double), (torch.double, torch.cdouble)])
+def test_bosonic_product_shared_batch_weights(mean_dtype, weight_dtype):
+    cov = torch.eye(2, dtype=torch.float).expand(3, 1, 2, 2)
+    mean = torch.zeros(3, 2, 2, 1, dtype=mean_dtype)
+    weight = torch.tensor([[0.4, 0.6]], dtype=weight_dtype)
+    source = dq.BosonicState([cov, mean, weight])
+    joint = source.tensor_product(source)
+    assert joint.cov.shape == (3, 1, 4, 4) and joint.cov.dtype == torch.double
+    assert joint.mean.shape == (3, 4, 4, 1) and joint.mean.dtype == mean_dtype
+    torch.testing.assert_close(joint.weight, torch.kron(weight, weight))
+
+    batched = dq.BosonicState([cov, mean, weight.expand(3, -1)])
+    torch.testing.assert_close(source.tensor_product(batched).weight, joint.weight.expand(3, -1))
+
+
 def test_bosonic_local_source_mixed_precision():
     cov = torch.eye(4, dtype=torch.float)
     mean = torch.zeros(4, 1, dtype=torch.cdouble)

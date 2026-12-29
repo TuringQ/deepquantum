@@ -11,8 +11,8 @@ import deepquantum.photonic as dqp
 
 from .._bosonic import (
     _BLOCK_SIZE,
+    _check_conditional_moments,
     _check_marginals,
-    _check_moments,
     _check_size,
     _prepare_terms,
     _validate_budget,
@@ -201,7 +201,9 @@ class KnillGKP(nn.Module):
     probabilities. A preassembled state has no reliable cutoff history.
 
     Large input displacements can require double precision. CUDA inputs also
-    use double precision when TF32 matrix multiplication is enabled.
+    use double precision for circuit execution and measurement when TF32
+    matrix multiplication is enabled. This cannot recover precision lost
+    while preparing the input tensors.
 
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes
@@ -338,13 +340,7 @@ class KnillGKP(nn.Module):
             keep = [w for w in range(n) if w not in (data, a1)]
             cov, mean = gaussian_marginal([cov, mean], keep)
             out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-            variances = joint[0].detach().diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, n)).amax(2)
-            if variances.shape[1] > 1:
-                # Scale the symmetry check by the components that survive conditioning.
-                mass = weight.detach().abs()
-                variances *= (mass / mass.sum())[..., None]
-            input_scales = variances.sum((0, 1)).tolist()
-            moments = [_check_moments(out, wire, input_scales[original]) for wire, original in enumerate(keep)]
+            moments = _check_conditional_moments(out, joint[0], keep)
             new_wire = keep.index(a2)
             # Use absolute input mass to account for cancellation as well as rare readings.
             high_risk = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum

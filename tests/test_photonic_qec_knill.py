@@ -92,28 +92,6 @@ def _port_density(terms, wire, reading):
     return (weight * (-0.5 * delta.square() / var).exp() / (2 * math.pi * var).sqrt()).sum()
 
 
-def _check_bell_branch(state, raw, dtype, *, check_posterior=True):
-    before, pending = qec.KnillGKP(0, 1, 2)._run(state, samples=raw)
-    out, rec = qec.KnillGKP(0, 1, 2, recovery='active')._run(state, samples=raw)
-    tol = TOL if dtype == torch.double else TOL32
-    assert isinstance(rec, qec.KnillRecord) and state.cov.dtype == raw.dtype == rec.raw_samples.dtype == dtype
-    y = raw.double() * math.sqrt(2)
-    peaks = torch.floor(y / SPACING + 0.5).long()
-    parity = peaks.remainder(2)
-    shift = parity.double() * SPACING
-    assert not pending.feedback_applied and not pending.displacement.any()
-    assert rec.feedback_applied and not rec.frame_delta.any()
-    assert pending.output_wire == rec.output_wire == 0
-    torch.testing.assert_close(rec.parity, parity)
-    torch.testing.assert_close(pending.frame_delta, parity)
-    torch.testing.assert_close(rec.displacement.double(), shift, **tol)
-    torch.testing.assert_close(rec.syndrome.double(), y - peaks.double() * SPACING, **tol)
-    _check_state(out, (before.cov, before.mean + shift[:, None], before.weight), dtype)
-    if check_posterior:
-        _check_state(before, _conditional_reference(state, 0, 1, [2], raw)[0], dtype)
-    return before, out
-
-
 @pytest.mark.parametrize('data,a1', [(0, 2), (2, 0)])
 def test_bell_ports_and_readout_scale(data, a1):
     ec = qec.KnillGKP(data, a1, 1)
@@ -181,7 +159,7 @@ def test_joint_and_sequential_conditioning(method, bell_dtype):
 def test_mixed_precision_after_mode_swap(device):
     torch.set_default_dtype(torch.float32)
     source = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
-    source.s(0, r=0.3, theta=0.2)
+    source.s(0, r=1.4, theta=math.pi / 2)
     spectator = dqp.BosonicState(source())
     joint = dqp.BosonicState('vac', nmode=3).double().tensor_product(spectator).to(device)
     ec = qec.KnillGKP(0, 1, 2)
@@ -195,6 +173,9 @@ def test_mixed_precision_after_mode_swap(device):
         out, _ = ec(prep)
         prep.ps(2, inputs=joint.cov.new_tensor(0.2))
         rotated, _ = ec(prep)
+        prep.s(2, r=joint.cov.new_tensor(0.17), theta=joint.cov.new_tensor(0.6))
+        squeezed, _ = ec(prep)
+    torch.testing.assert_close(squeezed.cov[..., ::2, ::2].det(), out.cov[..., ::2, ::2].det())
     torch.testing.assert_close(rotated.cov[..., ::2, ::2].det(), out.cov[..., ::2, ::2].det())
     torch.testing.assert_close(rec.raw_samples, ref.raw_samples)
     _check_state(same, (before.cov, before.mean, before.weight))
@@ -236,28 +217,39 @@ def test_conditional_moments_under_displacement_and_squeezing():
 )
 def test_knill_four_branches_preserve_logical_axes(method, label, axis, sign, bell_dtype):
     state = _input(label, method)
-    vector = torch.tensor(axis) * (math.pi / SPACING)
+    vector = torch.tensor(axis, dtype=bell_dtype) * (math.pi / SPACING)
+    ec = qec.KnillGKP(0, 1, 2)
     for bits in BRANCHES:
         raw = torch.tensor(bits) * math.sqrt(math.pi / 2)
-        # Cross-check the full posterior once per branch, method and dtype.
-        before, out = _check_bell_branch(state, raw, bell_dtype, check_posterior=label == '0')
+        out, rec = ec._run(state, samples=raw)
+        assert tuple(rec.frame_delta.tolist()) == bits
         phase = (-1) ** (axis[0] * bits[0] + axis[1] * bits[1])
-        for branch, direction in [(before, sign * phase), (out, sign)]:
-            envelope = (-0.5 * (vector @ branch.cov @ vector)).exp()
-            angles = branch.mean[..., 0] @ vector.to(branch.mean.dtype)
-            assert (envelope * (1j * angles).exp() * branch.weight).sum().real * direction > 0
+        envelope = (-0.5 * (vector @ out.cov @ vector)).exp()
+        angles = out.mean[..., 0] @ vector.to(out.mean.dtype)
+        assert (envelope * (1j * angles).exp() * out.weight).sum().real * sign * phase > 0
 
 
+@pytest.mark.parametrize('method', METHODS)
 @pytest.mark.parametrize('bits', BRANCHES)
-def test_active_or_frame_once(bits):
-    state = _input('+i', 'controlled')
+def test_active_or_frame_once(bits, method, bell_dtype):
+    state = _input('+i', method)
     shift = torch.tensor(bits) * SPACING
-    raw = (shift + torch.tensor([0.13, -0.21])) / math.sqrt(2)
-    frame_out, active_out = _check_bell_branch(state, raw, torch.double)
+    residual = torch.tensor([0.13, -0.21])
+    raw = (shift + residual) / math.sqrt(2)
+    frame_out, pending = qec.KnillGKP(0, 1, 2)._run(state, samples=raw)
+    active_out, rec = qec.KnillGKP(0, 1, 2, recovery='active')._run(state, samples=raw)
+    assert isinstance(rec, qec.KnillRecord) and rec.raw_samples.dtype == bell_dtype
+    assert not pending.feedback_applied and not pending.displacement.any()
+    assert rec.feedback_applied and not rec.frame_delta.any()
+    assert pending.output_wire == rec.output_wire == 0
+    torch.testing.assert_close(pending.frame_delta, torch.tensor(bits))
+    torch.testing.assert_close(rec.syndrome, residual)
+    torch.testing.assert_close(rec.displacement, shift)
+    _check_state(frame_out, _conditional_reference(state, 0, 1, [2], raw)[0], bell_dtype)
     tail = dqp.QumodeCircuit(1, frame_out)
     tail.x(0, inputs=shift[0])
     tail.z(0, inputs=shift[1])
-    _check_state(active_out, tuple(tail()))
+    _check_state(active_out, tuple(tail()), bell_dtype)
 
 
 @pytest.mark.parametrize('data,a1,a2,keep', [(3, 0, 4, [1, 2, 4]), (2, 4, 1, [0, 1, 3])])
@@ -339,8 +331,14 @@ def test_knill_correlated_readout_precision(device, autocast, monkeypatch):
     cov[1, 2] = cov[2, 1] = 15 / 8
     cov[5, 6] = cov[6, 5] = -15 / 8
     state = [cov, cov.new_zeros(8, 1), cov.new_ones(1)]
+    if autocast:
+        prep = dqp.QumodeCircuit(4, state, backend='bosonic')
+        prep.ps(3, inputs=cov.new_tensor(0.2))
+        state = prep
     with torch.random.fork_rng(devices=[cov.device] if cov.is_cuda else []), torch.autocast(device, enabled=autocast):
         out, rec = qec.KnillGKP(0, 1, 2, recovery='active')(state)
+    if autocast:
+        assert prep.init_state.cov.dtype == prep.operators[0].theta.dtype == torch.float32
     assert rec.raw_samples.dtype == out.cov.dtype == (torch.double if cov.is_cuda else torch.float32)
     torch.testing.assert_close(out.cov[0, 0], torch.eye(4, dtype=out.cov.dtype, device=device))
     expected = rec.displacement - (3 * math.sqrt(2) / 5) * rec.raw_samples
@@ -619,6 +617,7 @@ def test_knill_output_uncertainty():
 @pytest.mark.parametrize(
     'dtype,qq,pp,qp,skew',
     [
+        (torch.float64, (1 - 2.3e-7) / 2, 0.5, 0.0, 0),
         (torch.float64, 0.5 - 2**-20, 0.5, 0.0, 0),
         (torch.float16, 0.49, 0.5, 0.0, 0),
         (torch.bfloat16, 0.49, 0.5, 0.0, 0),
@@ -697,6 +696,27 @@ def test_knill_circuit_limits_before_expansion():
     with pytest.raises(ValueError, match='16777216'):
         ec(prep)
     assert prep.state is None
+
+
+def test_knill_restored_grid_settings():
+    # These preparations have the same tensor shapes despite different truncations.
+    ec = qec.KnillGKP(0, 1, 2)
+    fine = _circuit('+i', epsilon=0.6)
+    coarse = _circuit('+i', epsilon=0.4, amp_cutoff=1e-4)
+    restored = _circuit('+i', epsilon=0.4, amp_cutoff=1e-4)
+    restored.load_state_dict(fine.state_dict())
+    _sample_cpu(ec, restored, 0)
+    for wire in ('0', '1'):
+        restored.sources[wire].load_state_dict(coarse.sources[wire].state_dict())
+        with pytest.raises(ValueError, match='amp_cutoff'):
+            ec(restored)
+        restored.sources[wire].load_state_dict(fine.sources[wire].state_dict())
+
+    legacy = {k: v for k, v in fine.state_dict().items() if not k.endswith(('epsilon', 'amp_cutoff'))}
+    restored.load_state_dict(legacy)
+    torch.testing.assert_close(restored(), fine())
+    with pytest.raises(ValueError, match='Unknown grid'):
+        ec(restored)
 
 
 def test_knill_budget_includes_gate_precision():

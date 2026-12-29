@@ -4209,8 +4209,9 @@ class QumodeCircuit(Operation):
                 either angle. With the :math:`e^{-i\phi}` convention, ``'+i'`` uses :math:`\phi=-\pi/2`.
             epsilon: Positive finite-energy damping parameter. Default: 0.05.
             amp_cutoff: Bosonic Gaussian weight threshold. Default: 1e-9 for single-precision ``epsilon``
-                and 1e-12 for double precision. A single-precision logical zero at ``epsilon=0.05`` has
-                831 components. Component counts multiply across independent Bosonic inputs.
+                and 1e-12 for double precision. If either angle requires gradients, the threshold applies
+                to the damping envelope so that zero-weight terms can contribute derivatives. This can
+                increase the component count and change the forward result, especially for loose cutoffs.
             env_cutoff: Bargmann relative peak envelope threshold. Default: 1e-4.
 
         The circuit cutoff controls Fock readout. Other input wires retain their joint marginal.
@@ -4258,11 +4259,12 @@ class QumodeCircuit(Operation):
             env_cutoff: Bargmann relative peak envelope threshold, as in :meth:`qunaught`.
 
         As with :meth:`gkp`, the sources replace inputs before all gates. The beam splitter
-        or SUM runs at the current circuit position.
+        or SUM runs at the current circuit position. Register the pair on the target circuit
+        directly, since adding another circuit only appends its operations.
         """
         wires = self._convert_indices(wires)
-        if len(wires) != 2:
-            raise ValueError('GKP Bell preparation requires two wires')
+        if len(wires) != 2 or any(isinstance(wire, bool) for wire in wires):
+            raise ValueError('GKP Bell preparation requires two integer wires')
         if method == 'qunaught_bs':
             angles = (None, None)
         elif method == 'controlled':

@@ -37,7 +37,8 @@ def _joint_input(
             if isinstance(source, (GKPStateBosonic, QunaughtStateBosonic)):
                 _check_grid_source(source, _MAX_AMP_CUTOFF)
         device = input_cov.device
-        promote = protect_tf32 and _uses_tf32(device)
+        tf32 = protect_tf32 and _uses_tf32(device)
+        promote = tf32
         if max_bytes is not None:
             # Native gates promote their operands even if all registered sources are FP32.
             controls = chain(state.operators.parameters(), state.operators.buffers())
@@ -45,7 +46,17 @@ def _joint_input(
         _check_product([state.init_state, *sources], max_bytes, sampling=sampling, promote=promote)
         # Always run the declared preparation. Correction gates only ever run on separate circuits.
         with torch.autocast(device.type, enabled=False):
-            state = BosonicState(state(), cutoff=state.cutoff)
+            if tf32:
+                # Promote before the first optical gate without changing the caller's CUDA settings.
+                overrides = {
+                    name: t.cdouble() if t.is_complex() else t.double()
+                    for name, t in chain(state.named_parameters(), state.named_buffers())
+                    if t.dtype in (torch.float32, torch.complex64)
+                }
+                prepared = torch.func.functional_call(state, overrides, ())
+            else:
+                prepared = state()
+            state = BosonicState(prepared, cutoff=state.cutoff)
     elif isinstance(state, BosonicState):
         input_cov = state.cov
     elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
