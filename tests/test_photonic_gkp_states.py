@@ -7,21 +7,13 @@ import pickle
 
 import pytest
 import torch
+from photonic_grid import ANGLES, LOGICAL, bell_pair, damping, grid_state
 
 import deepquantum as dq
 import deepquantum.photonic as dqp
 
 EPSILON = math.atanh(0.1)  # 10 dB
 SQRT_PI = math.sqrt(math.pi)
-# Bloch angles and amplitudes of |0> and |1>
-LOGICAL = {
-    '0': (0.0, 0.0, 1, 0),
-    '1': (math.pi, 0.0, 0, 1),
-    '+': (math.pi / 2, 0.0, 1, 1),
-    '-': (math.pi / 2, math.pi, 1, -1),
-    '+i': (math.pi / 2, -math.pi / 2, 1, 1j),
-    '-i': (math.pi / 2, math.pi / 2, 1, -1j),
-}
 
 
 @pytest.fixture(autouse=True, params=[(1.0, 2**-0.5), (2.0, 2**-0.5)], ids=['hbar1', 'hbar2'])
@@ -32,22 +24,6 @@ def photonic_units(request, monkeypatch):
 
 # The ket does not depend on hbar and kappa.
 ket_units = pytest.mark.parametrize('photonic_units', [(1.0, 2**-0.5)], indirect=True, ids=['hbar1'])
-
-
-def damping(squeezing_db):
-    return math.atanh(10 ** (-squeezing_db / 10))
-
-
-def bell_pair(state):
-    cir = dq.QumodeCircuit(2, state.tensor_product(state), backend='bargmann')
-    cir.bs([0, 1], torch.tensor([math.pi / 4, 0.0], dtype=torch.double))
-    return cir()
-
-
-def grid_state(name, **kwargs):
-    if name == 'qunaught':
-        return dqp.QunaughtState(**kwargs)
-    return dqp.GKPState(*LOGICAL[name][:2], **kwargs)
 
 
 def fock_reference(name, cutoff):
@@ -87,8 +63,9 @@ def displacement_mean(state, g):
 
 @pytest.mark.parametrize('name', [*LOGICAL, 'qunaught'])
 def test_ket_matches_damped_wavefunction(name):
-    state = grid_state(name, epsilon=EPSILON, amp_cutoff=1e-9, backend='bargmann')
-    assert type(state) is dqp.BargmannState and not state.den_mat
+    state = grid_state(name, EPSILON, 1e-9)
+    assert type(state) is (dqp.QunaughtStateBargmann if name == 'qunaught' else dqp.GKPStateBargmann)
+    assert not state.den_mat
     torch.testing.assert_close(state.norm(), torch.ones(1, dtype=torch.double))
     torch.testing.assert_close(state.to_fock(40)[0], fock_reference(name, 40), atol=1e-9, rtol=0)
 
@@ -96,8 +73,8 @@ def test_ket_matches_damped_wavefunction(name):
 @pytest.mark.parametrize('name', [*LOGICAL, 'qunaught'])
 def test_representations_agree(name):
     epsilon = torch.tensor(EPSILON, dtype=torch.double)
-    bosonic = grid_state(name, epsilon=epsilon, amp_cutoff=1e-7)
-    bargmann = grid_state(name, epsilon=epsilon, amp_cutoff=1e-7, backend='bargmann')
+    bosonic = grid_state(name, epsilon, 1e-7, 'bosonic')
+    bargmann = grid_state(name, epsilon, 1e-7)
     assert isinstance(bosonic, dqp.BosonicState)
     step = math.sqrt(2) * SQRT_PI if name == 'qunaught' else SQRT_PI
     for g in ([step, 0], [0, step], [2 * SQRT_PI, 0], [0, 2 * SQRT_PI], [SQRT_PI, SQRT_PI], [0.7, -0.4]):
@@ -107,17 +84,17 @@ def test_representations_agree(name):
 
 @pytest.mark.parametrize('name', ['0', 'qunaught'])
 def test_default_truncation(name):
-    ket = grid_state(name, epsilon=EPSILON, backend='bargmann')
-    exact = grid_state(name, epsilon=EPSILON, amp_cutoff=1e-9, backend='bargmann')
+    ket = grid_state(name, epsilon=EPSILON)
+    exact = grid_state(name, EPSILON, 1e-9)
     overlap = ket.polyexp.tensor_product(exact.polyexp.conj()).contract([(0, 1)]).evaluate()
     assert 1 - overlap.abs().item() ** 2 < 1e-8
     assert ket.coeff_c.shape[1] < 16
 
 
 def test_default_gkp_state_is_unchanged():
-    state = dqp.GKPState(0.7, 0.3)
-    explicit = dqp.GKPState(0.7, 0.3, 0.1, 0.05, 5, backend='bosonic')
-    assert type(state) is dqp.GKPState
+    state = dqp.GKPStateBosonic(0.7, 0.3)
+    explicit = dqp.GKPStateBosonic(0.7, 0.3, 0.05, 0.1, 5)
+    assert type(state) is dqp.GKPStateBosonic
     # Reference values from the construction before the backend option was added
     assert state.cutoff == 5 and state.weight.shape[-1] == 135
     assert state.weight.abs().sum().item() == pytest.approx(2.418187, abs=1e-5)
@@ -125,22 +102,15 @@ def test_default_gkp_state_is_unchanged():
         assert torch.equal(getattr(state, name), getattr(explicit, name))
     torch.manual_seed(3)
     theta, phi = torch.rand(1)[0] * 2 * torch.pi, torch.rand(1)[0] * 2 * torch.pi
-    expected = dqp.GKPState(theta, phi)
+    expected = dqp.GKPStateBosonic(theta, phi)
     torch.manual_seed(3)
-    assert torch.equal(dqp.GKPState().weight, expected.weight)
+    assert torch.equal(dqp.GKPStateBosonic().weight, expected.weight)
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
 def test_two_qunaughts_form_a_bell_pair(backend):
-    state = dqp.QunaughtState(epsilon=EPSILON, backend=backend)
-    if backend == 'bosonic':
-        cir = dq.QumodeCircuit(2, [state, dqp.QunaughtState(epsilon=EPSILON)], backend=backend)
-        cir.bs([0, 1], [math.pi / 4, 0.0])
-        bell = dqp.BosonicState(cir())
-    else:
-        cir = dq.QumodeCircuit(2, state.tensor_product(state), backend=backend)
-        cir.bs([0, 1], [math.pi / 4, 0.0])
-        bell = cir()
+    state = grid_state('qunaught', EPSILON, backend=backend)
+    bell = bell_pair(state)
     # The beam splitter maps the qunaught stabilizers onto the logical XX and ZZ correlations.
     stabilizer = displacement_mean(state, [math.sqrt(2) * SQRT_PI, 0]).real
     assert stabilizer > 0.85
@@ -152,10 +122,8 @@ def test_two_qunaughts_form_a_bell_pair(backend):
 
 
 def test_ket_bell_pair_matches_logical_states():
-    qunaught = dqp.QunaughtState(epsilon=EPSILON, amp_cutoff=1e-7, backend='bargmann')
-    cir = dq.QumodeCircuit(2, qunaught.tensor_product(qunaught), backend='bargmann')
-    cir.bs([0, 1], torch.tensor([math.pi / 4, 0.0], dtype=torch.double))
-    bell = cir().to_fock(16)[0]
+    qunaught = dqp.QunaughtStateBargmann(epsilon=EPSILON, env_cutoff=1e-7)
+    bell = bell_pair(qunaught).to_fock(16)[0]
     # Local truncation keeps the state in the span of the truncated |00> and |11>.
     basis = torch.stack([torch.outer(state, state).reshape(-1) for state in (fock_reference(n, 16) for n in '01')], 1)
     coeff = torch.linalg.lstsq(basis, bell.reshape(-1, 1)).solution
@@ -167,7 +135,7 @@ def test_ket_bell_pair_matches_logical_states():
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
 @pytest.mark.parametrize('name', ['+i', 'qunaught'])
 def test_copy_and_restore(name, backend):
-    state = grid_state(name, epsilon=EPSILON, amp_cutoff=0.01, cutoff=7, backend=backend)
+    state = grid_state(name, EPSILON, 0.01, backend, cutoff=7)
     assert state.cutoff == 7
     buffer = io.BytesIO()
     torch.save(state.state_dict(), buffer)
@@ -183,26 +151,25 @@ def test_copy_and_restore(name, backend):
 
 
 def test_precision():
-    ket = dqp.GKPState(0.7, 0.3, epsilon=0.05, backend='bargmann')
-    reference = dqp.GKPState(
+    ket = dqp.GKPStateBargmann(0.7, 0.3, epsilon=0.05)
+    reference = dqp.GKPStateBargmann(
         *torch.tensor([0.7, 0.3], dtype=torch.double),
         epsilon=torch.tensor(0.05, dtype=torch.double),
-        backend='bargmann',
     )
     for actual, expected in zip(ket.buffers(), reference.buffers(), strict=True):
         assert actual.dtype == torch.cdouble
         assert torch.equal(actual, expected)
-    state = dqp.QunaughtState(epsilon=torch.tensor(0.05, dtype=torch.double))
+    state = dqp.QunaughtStateBosonic(epsilon=torch.tensor(0.05, dtype=torch.double))
     assert state.cov.dtype == torch.double and state.mean.dtype == state.weight.dtype == torch.cdouble
 
 
 def test_ket_gradients():
     def moments(theta, phi, epsilon):
-        state = dqp.GKPState(theta, phi, 1e-6, epsilon, backend='bargmann')
+        state = dqp.GKPStateBargmann(theta, phi, epsilon, 1e-6)
         return torch.stack([displacement_mean(state, g).real for g in ([SQRT_PI, 0], [0, SQRT_PI], [0.7, -0.4])])
 
     def qunaught_moment(epsilon):
-        return displacement_mean(dqp.QunaughtState(1e-6, epsilon, backend='bargmann'), [0.7, -0.4]).real
+        return displacement_mean(dqp.QunaughtStateBargmann(epsilon, 1e-6), [0.7, -0.4]).real
 
     for angles in ((0.7, 0.3), (0.0, 0.0)):
         inputs = [torch.tensor(x, dtype=torch.double, requires_grad=True) for x in (*angles, EPSILON)]
@@ -210,26 +177,32 @@ def test_ket_gradients():
     assert torch.autograd.gradcheck(qunaught_moment, inputs[-1:])
 
 
-@pytest.mark.parametrize('state', [dqp.GKPState, dqp.QunaughtState])
-def test_invalid_backend(state):
-    with pytest.raises(ValueError, match='backend'):
-        state(backend='fock')
-
-
-@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+@ket_units
 @pytest.mark.parametrize(
-    'kwargs', [{'epsilon': 0.0}, {'epsilon': math.nan}, {'epsilon': math.inf}, {'amp_cutoff': 0.0}, {'amp_cutoff': 1.0}]
+    'cls,threshold',
+    [
+        (dq.GKPStateBosonic, 'amp_cutoff'),
+        (dq.GKPStateBargmann, 'env_cutoff'),
+        (dq.QunaughtStateBosonic, 'amp_cutoff'),
+        (dq.QunaughtStateBargmann, 'env_cutoff'),
+    ],
 )
-def test_invalid_grid_parameters(backend, kwargs):
-    with pytest.raises(ValueError, match=next(iter(kwargs))):
-        dqp.QunaughtState(backend=backend, **kwargs)
+def test_grid_parameters(cls, threshold):
+    with pytest.raises(TypeError, match='backend'):
+        cls(backend='fock')
+    for value in (0.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match='epsilon'):
+            cls(epsilon=value)
+    for value in (0.0, 1.0):
+        with pytest.raises(ValueError, match=threshold):
+            cls(**{threshold: value})
 
 
 def test_ket_rejects_squeezing_beyond_double_precision():
-    state = dqp.GKPState(0.0, 0.0, epsilon=damping(18), backend='bargmann')
+    state = dqp.GKPStateBargmann(0.0, 0.0, epsilon=damping(18))
     torch.testing.assert_close(state.norm(), torch.ones(1, dtype=torch.double))
     with pytest.raises(ValueError, match='squeezing'):
-        dqp.GKPState(0.0, 0.0, epsilon=0.01, backend='bargmann')
+        dqp.GKPStateBargmann(0.0, 0.0, epsilon=0.01)
 
 
 @ket_units
@@ -237,7 +210,7 @@ def test_ket_rejects_squeezing_beyond_double_precision():
 @pytest.mark.parametrize('name', ['0', '1', '+', 'qunaught'])
 def test_ket_moments_across_squeezing(name, squeezing_db):
     epsilon = damping(squeezing_db)
-    state = grid_state(name, epsilon=epsilon, backend='bargmann')
+    state = grid_state(name, epsilon=epsilon)
     torch.testing.assert_close(state.norm(), torch.ones(1, dtype=torch.double), atol=1e-12, rtol=0)
     # Overlaps of damped position eigenstates follow from the Mehler kernel at twice the damping.
     x = (state.vec_b[0, :, 0].real * math.exp(epsilon) / math.sqrt(2)).detach()
@@ -251,8 +224,7 @@ def test_ket_moments_across_squeezing(name, squeezing_db):
         # exp(-2 eps (n + 1 / 2)) includes the zero-point term.
         return torch.log((weight.conj() @ (overlap + 0j) @ weight).real)
 
-    eps = torch.tensor(epsilon, dtype=torch.double)
-    slope, curvature = torch.func.grad(generating)(eps), torch.func.hessian(generating)(eps)
+    slope, curvature = torch.func.grad(generating)(epsilon), torch.func.hessian(generating)(epsilon)
     mean, var = state.photon_number_mean_var()
     torch.testing.assert_close(mean[0, 0], -slope / 2 - 0.5, rtol=1e-9, atol=0)
     torch.testing.assert_close(var[0, 0], curvature / 4, rtol=1e-8, atol=0)
@@ -261,7 +233,7 @@ def test_ket_moments_across_squeezing(name, squeezing_db):
 @ket_units
 @pytest.mark.parametrize('squeezing_db', [13, 14, 15, 16])
 def test_bell_pair_at_high_squeezing(squeezing_db):
-    qunaught = dqp.QunaughtState(epsilon=damping(squeezing_db), backend='bargmann')
+    qunaught = dqp.QunaughtStateBargmann(epsilon=damping(squeezing_db))
     pair, bell = qunaught.tensor_product(qunaught), bell_pair(qunaught)
     mean, var = qunaught.photon_number_mean_var()
     for state in (pair, bell):
@@ -282,8 +254,8 @@ def test_bell_pair_at_high_squeezing(squeezing_db):
 @ket_units
 @pytest.mark.parametrize('squeezing_db', [14, 16])
 def test_lossy_bell_pair_at_high_squeezing(squeezing_db):
-    epsilon = torch.tensor(damping(squeezing_db), dtype=torch.double, requires_grad=True)
-    qunaught = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+    epsilon = damping(squeezing_db).requires_grad_()
+    qunaught = dqp.QunaughtStateBargmann(epsilon=epsilon)
     mean, var = qunaught.photon_number_mean_var()
     cir = dq.QumodeCircuit(2, bell_pair(qunaught).to_dm(), backend='bargmann', den_mat=True)
     for wire in range(2):
@@ -299,8 +271,8 @@ def test_lossy_bell_pair_at_high_squeezing(squeezing_db):
 @ket_units
 @pytest.mark.parametrize('squeezing_db', [13, 14, 15, 16])
 def test_partial_trace_of_bell_pair(squeezing_db):
-    epsilon = torch.tensor(damping(squeezing_db), dtype=torch.double, requires_grad=True)
-    qunaught = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+    epsilon = damping(squeezing_db).requires_grad_()
+    qunaught = dqp.QunaughtStateBargmann(epsilon=epsilon)
     bell = bell_pair(qunaught)
     input_var = qunaught.photon_number_mean_var()[1].detach()
     mean, var = (x.detach() for x in bell.photon_number_mean_var())
@@ -320,7 +292,7 @@ def test_partial_trace_of_bell_pair(squeezing_db):
 
 @ket_units
 def test_heralded_bell_mode_at_high_squeezing():
-    qunaught = dqp.QunaughtState(epsilon=damping(14), backend='bargmann')
+    qunaught = dqp.QunaughtStateBargmann(epsilon=damping(14))
     cir = dq.QumodeCircuit(2, bell_pair(qunaught), backend='bargmann')
     bell = cir()
     state, probability = cir.post_select([0], [2])
@@ -331,14 +303,14 @@ def test_heralded_bell_mode_at_high_squeezing():
 
 
 @ket_units
-@pytest.mark.parametrize('amp_cutoff', [0.1, 0.01, None])
+@pytest.mark.parametrize('env_cutoff', [0.1, 0.01, 1e-4])
 @pytest.mark.parametrize('name', ['0', '1', '+', 'T'])
-def test_forward_is_independent_of_autograd(name, amp_cutoff):
-    angles = (0.7, 0.3) if name == 'T' else LOGICAL[name][:2]
+def test_forward_is_independent_of_autograd(name, env_cutoff):
+    angles = ANGLES[name]
     theta, phi = (torch.tensor(x, dtype=torch.double, requires_grad=True) for x in angles)
 
     def forward(*args):
-        state = dqp.GKPState(*args, amp_cutoff=amp_cutoff, epsilon=0.1, backend='bargmann')
+        state = dqp.GKPStateBargmann(*args, env_cutoff=env_cutoff, epsilon=0.1)
         return [*state.buffers(), *state.photon_number_mean_var()]
 
     expected = forward(theta, phi)
@@ -351,10 +323,10 @@ def test_forward_is_independent_of_autograd(name, amp_cutoff):
 
 
 @ket_units
-@pytest.mark.parametrize('amp_cutoff', [0.1, 1e-4])
-def test_bloch_angles_combine_fixed_codewords(amp_cutoff):
+@pytest.mark.parametrize('env_cutoff', [0.1, 1e-4])
+def test_bloch_angles_combine_fixed_codewords(env_cutoff):
     zero, one, state = (
-        dqp.GKPState(*angles, amp_cutoff=amp_cutoff, epsilon=0.1, backend='bargmann')
+        dqp.GKPStateBargmann(*angles, env_cutoff=env_cutoff, epsilon=0.1)
         for angles in ((0.0, 0.0), (math.pi, 0.0), (0.7, 0.3))
     )
     assert torch.equal(zero.vec_b, one.vec_b) and torch.equal(zero.vec_b, state.vec_b)
@@ -367,10 +339,10 @@ def test_bloch_angles_combine_fixed_codewords(amp_cutoff):
 
 @ket_units
 @pytest.mark.parametrize('theta', [0.0, math.pi / 2, math.pi, 0.7])
-@pytest.mark.parametrize('amp_cutoff', [0.1, 1e-4])
-def test_angle_gradients_at_logical_states(theta, amp_cutoff):
+@pytest.mark.parametrize('env_cutoff', [0.1, 1e-4])
+def test_angle_gradients_at_logical_states(theta, env_cutoff):
     def readout(theta, phi):
-        state = dqp.GKPState(theta, phi, amp_cutoff, 0.1, backend='bargmann')
+        state = dqp.GKPStateBargmann(theta, phi, 0.1, env_cutoff)
         # The logical Z and X displacements depend on theta to first order at the poles and the equator.
         return torch.stack([displacement_mean(state, g).real for g in ([SQRT_PI, 0], [0, SQRT_PI], [SQRT_PI, SQRT_PI])])
 
@@ -384,11 +356,11 @@ def test_angle_gradients_at_logical_states(theta, amp_cutoff):
 @pytest.mark.parametrize('squeezing_db', [10, 14, 16])
 @pytest.mark.parametrize('name', ['0', 'T', 'qunaught', 'bell'])
 def test_damping_gradient_matches_number_variance(name, squeezing_db):
-    epsilon = torch.tensor(damping(squeezing_db), dtype=torch.double, requires_grad=True)
+    epsilon = damping(squeezing_db).requires_grad_()
     if name in ('0', 'T'):
-        state = dqp.GKPState(*((0.7, 0.3) if name == 'T' else (0.0, 0.0)), epsilon=epsilon, backend='bargmann')
+        state = dqp.GKPStateBargmann(*ANGLES[name], epsilon=epsilon)
     else:
-        state = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+        state = dqp.QunaughtStateBargmann(epsilon=epsilon)
         if name == 'bell':
             state = bell_pair(state)
     # For exp(-epsilon * n) with fixed peaks, the derivative of the total number is -2 Var(n).
@@ -403,20 +375,20 @@ def test_damping_gradient_matches_number_variance(name, squeezing_db):
 def test_logical_zero_downcast():
     def gradient(convert):
         theta = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
-        state = convert(dqp.GKPState(theta, 0.0, epsilon=0.1, backend='bargmann'))
+        state = convert(dqp.GKPStateBargmann(theta, 0.0, epsilon=0.1))
         p = state.marginal(0, math.pi / 2, npoints=41, plot=False)
         return torch.autograd.grad(p.square().sum(), theta)[0]
 
     reference = gradient(lambda g: g.to_dm())
     for convert in (lambda g: g.to_dm().float(), lambda g: g.float().to_dm()):
         torch.testing.assert_close(gradient(convert), reference, atol=1e-5, rtol=0)
-        state = convert(grid_state('0', backend='bargmann'))
+        state = convert(grid_state('0'))
         torch.testing.assert_close(state.norm(), torch.ones(1), atol=1e-5, rtol=0)
 
 
 @ket_units
 def test_grid_product_with_auxiliary_downcast():
-    ket = dqp.QunaughtState(backend='bargmann')
+    ket = dqp.QunaughtStateBargmann()
     photon = dqp.BargmannState([1]).double()
     joint = ket.tensor_product(photon).float()
     reference = ket.float().tensor_product(photon.float())
@@ -425,10 +397,10 @@ def test_grid_product_with_auxiliary_downcast():
 
 @ket_units
 def test_high_squeezing_projectors():
-    q = dqp.QunaughtState(epsilon=0.02, backend='bargmann')
+    q = dqp.QunaughtStateBargmann(epsilon=0.02)
     torch.testing.assert_close(q.to_dm().norm(), q.norm())
     torch.testing.assert_close(q.to_dm().marginal(0, plot=False), q.marginal(0, plot=False))
-    q = dqp.QunaughtState(epsilon=0.04, backend='bargmann')
+    q = dqp.QunaughtStateBargmann(epsilon=0.04)
     torch.testing.assert_close(q.to_dm().tensor_product(q).norm(), q.tensor_product(q).to_dm().norm())
 
 
@@ -436,30 +408,30 @@ def test_high_squeezing_projectors():
 @pytest.mark.parametrize('epsilon', [9.0, 10.0])
 def test_ill_conditioned_normalization(epsilon):
     with pytest.raises(ValueError, match='normalization'):
-        dqp.GKPState(3 * math.pi / 4, math.pi, epsilon=epsilon, amp_cutoff=1e-9, backend='bargmann')
+        dqp.GKPStateBargmann(3 * math.pi / 4, math.pi, epsilon=epsilon, env_cutoff=1e-9)
 
 
 def test_qunaught_default_marginal():
     for eps in (0.05, EPSILON):
-        q = dqp.QunaughtState(epsilon=eps)
+        q = dqp.QunaughtStateBosonic(epsilon=eps)
         density = q.marginal(0, npoints=1001, plot=False)
         assert density.min() >= -torch.finfo(density.dtype).eps
 
 
 @pytest.mark.parametrize('eps', [2.0, 3.0, 4.0])
 def test_qunaught_near_vacuum(eps):
-    q = dqp.QunaughtState(epsilon=torch.tensor(eps, dtype=torch.double))
+    q = dqp.QunaughtStateBosonic(epsilon=torch.tensor(eps, dtype=torch.double))
     cir = dq.QumodeCircuit(1, q, backend='bosonic')
     cir()
     actual = cir.photon_number_mean_var()
-    ref = dqp.QunaughtState(epsilon=eps, amp_cutoff=1e-12, backend='bargmann')
+    ref = dqp.QunaughtStateBargmann(epsilon=eps, env_cutoff=1e-12)
     torch.testing.assert_close(actual, ref.photon_number_mean_var(), atol=1e-12, rtol=0)
     assert all(x.item() >= 0 for x in actual)
 
 
 def test_qunaught_strong_damping_gradient():
     eps = torch.tensor(10.0, dtype=torch.float, requires_grad=True)
-    value = dqp.QunaughtState(epsilon=eps).mean.real.square().sum()
+    value = dqp.QunaughtStateBosonic(epsilon=eps).mean.real.square().sum()
     slope = torch.autograd.grad(value, eps)[0]
     assert value > 0
     torch.testing.assert_close(slope, -2 * eps.tanh() * value, atol=0, rtol=1e-5)

@@ -1733,7 +1733,7 @@ marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)�
 # #### 猫态和GKP态
 
 # %% [markdown]
-# 猫态和GKP态作为常见的Bosonic态，可以通过`CatState`和`GKPState`来实现。
+# 猫态和GKP态作为常见的Bosonic态，可以通过`CatState`和`GKPStateBosonic`来实现。
 #
 # 猫态定义为两个相干态的线性叠加：
 # $$|k^{\alpha}\rangle_{\mathrm{cat}}=\sqrt{\mathcal{N}}\left(|\alpha\rangle+e^{i\pi k}|-{\alpha}\rangle\right)$$
@@ -1751,20 +1751,28 @@ marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)�
 # 此时的GKP态的狄拉克 $\delta$ 函数变为一系列高斯波包，对应的包络为高斯函数。
 # 阻尼算符的作用下线性叠加的每一个高斯态的平均值和协方差也会相应更新。
 # $$\mu_m(\epsilon)=\frac{2e^{-\epsilon}}{1+e^{-2\epsilon}}\mu_m, \ \Sigma_m(\epsilon)=\frac{\hbar}{4\kappa^2}\frac{1-e^{-2\epsilon}}{1+e^{-2\epsilon}}\mathbb{1}$$
-# GKP态的参数说明：
-# `theta`表示Bloch球中的角度 $\theta$，`phi`表示表示Bloch球中的角度 $\phi$，`amp_cutoff`表示高斯包络的振幅截断，只保留截断范围以内的高斯波包，`epsilon`表示阻尼算符的强度，`cutoff`表示Fock态空间的截断数。
+#
+# `theta` 和 `phi` 是 Bloch 球上的两个角度，`epsilon` 控制有限能量阻尼，默认为 0.05。
+#
+# Bosonic 后端用 `amp_cutoff` 筛选归一化前的高斯分量权重，GKP 态的默认阈值为 0.1。
+#
+# `dq.QunaughtStateBosonic(0.15)` 将阻尼设为 0.15，无需指定逻辑态角度。
+#
+# qunaught 态的默认权重阈值在单精度下为 1e-9，在双精度下为 1e-12。
+#
+# `cutoff` 指定 Fock 读出的截断维度。
 
 # %%
 # 猫态实例化
 cat = dq.CatState(r=1, theta=0)
-wigner = cat.wigner(wire=0, qrange=5, prange=5, npoints=100)  # Wigner函数可视化
-marginal = cat.marginal(wire=0, qrange=5)  # 边缘分布p(x)可视化
+wigner = cat.wigner(wire=0, xrange=5, prange=5, npoints=100)  # Wigner函数可视化
+marginal = cat.marginal(wire=0, xrange=5)  # 边缘分布p(x)可视化
 
 # %%
 # GKP态实例化
-gkp_0 = dq.GKPState(theta=0.0, phi=0.0)
-wigner = gkp_0.wigner(wire=0, qrange=10, prange=10, npoints=500)  # Wigner函数可视化
-marginal = gkp_0.marginal(wire=0, qrange=10)  # 边缘分布p(x)可视化
+gkp_0 = dq.GKPStateBosonic(theta=0.0, phi=0.0)
+wigner = gkp_0.wigner(wire=0, xrange=10, prange=10, npoints=500)  # Wigner函数可视化
+marginal = gkp_0.marginal(wire=0, xrange=10)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 单模Fock态的Bosonic表示
@@ -1786,7 +1794,7 @@ wigner = bosonic_fock2.wigner(wire=0, qrange=5, prange=5, npoints=500)
 # ### Bosonic后端构建光量子线路
 
 # %% [markdown]
-# Bosonic后端构建光量子线路时要设置`backend`为`'bosonic'`，初态`init_state`设置可以为真空态`'vac'`，可以是自定义的[cov, mean, weight]，也可以通过`QumodeCircuit.cat`和`QumodeCircuit.gkp`自定义猫态和GKP态作为初态。
+# Bosonic后端构建光量子线路时要设置`backend`为`'bosonic'`，初态`init_state`设置可以为真空态`'vac'`，可以是自定义的[cov, mean, weight]，也可以通过`cir.cat()`、`cir.gkp()` 和 `cir.qunaught()` 在指定模式制备猫态、GKP 态和 qunaught 态。
 #
 # Bosonic后端的量子门和高斯后端是通用的，线路中的协方差矩阵、位移矢量都遵循相同的辛变换规则，但是权重保持不变。
 # Bosonic后端的输出为包含协方差矩阵、位移矢量以及权重的列表。
@@ -1895,6 +1903,25 @@ cir_bargmann.double()
 state_bargmann = cir_bargmann()
 print(state_bargmann)
 print(state_bargmann.to_fock().shape)  # (1, 8, 8)
+
+# %% [markdown]
+# ### 格点态的制备和相空间读出
+#
+# `dq.GKPStateBargmann(theta=0., phi=0., epsilon=0.32)` 和 `dq.QunaughtStateBargmann(0.15)` 分别构造单模 GKP 逻辑零态和 qunaught 态。
+#
+# Bargmann 后端用 `env_cutoff` 筛选各格点相对于同一组中最高峰的阻尼包络，默认为 1e-4。
+#
+# 当 `state.polyexp.log_scale` 存在时，每项系数还包含对应的指数因子，传递完整的态或 `polyexp` 可以保留这些因子。
+#
+# 下面在真空输入上逐个指定模式，再计算模式 0 的 Wigner 函数和模式 1 的动量概率密度。
+
+# %%
+grid_cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+grid_cir.gkp(0, theta=0.0, phi=0.0, epsilon=0.32)
+grid_cir.qunaught(1, epsilon=0.15)
+grid_state = grid_cir()
+grid_wigner = grid_state.wigner(0, npoints=81, plot=False, normalize=False)
+grid_momentum = grid_state.marginal(1, phi=np.pi / 2, npoints=201, plot=False)
 
 # %% [markdown]
 # ### PNR 后选择与继续演化

@@ -2235,7 +2235,6 @@ def _contract_exponent(
     remaining = list(range(nvar))
     exponent, prefactor = mat_a.new_zeros(mat_a.shape[0]), mat_a.new_ones(mat_a.shape[0])
     omega = mat_a.new_tensor([[0, 1], [1, 0]])
-    eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
     for first, second in pairs:
         pair_idx = [remaining.index(first), remaining.index(second)]
         keep_positions = [k for k in range(len(remaining)) if k not in pair_idx]
@@ -2247,11 +2246,12 @@ def _contract_exponent(
         vec_b_i = vec_b[:, idx]
         vec_b_o = vec_b[:, keep_idx]
         rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
+        # Every contraction eliminates a pair. For this 2x2 block det(I - omega A) = -det(omega - A).
+        # The explicit determinant also avoids mixed-precision LU in torch.linalg.det backward.
+        matrix = omega - mat_a_ii
+        a, b, c, d = matrix.flatten(-2).unbind(-1)
+        det = b * c - a * d
         if mat_a.device.type == 'mps':
-            # Every contraction eliminates a pair. Compute the 2x2 solve and
-            # det(I - omega A) = -det(omega - A) together without complex LU.
-            a, b, c, d = (omega - mat_a_ii).flatten(-2).unbind(-1)
-            det = b * c - a * d
             with _validation_values(det) as (values, _):
                 if bool((values == 0).any()):
                     raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables')
@@ -2260,14 +2260,13 @@ def _contract_exponent(
             sol = sol / det[:, None, None]
         else:
             try:
-                sol = torch.linalg.solve(omega - mat_a_ii, rhs)
+                sol = torch.linalg.solve(matrix, rhs)
             except RuntimeError as exc:
                 if 'singular' not in str(exc).lower():
                     raise
                 raise ValueError(
                     'Singular Gaussian integral; the kernel is not integrable over these variables'
                 ) from exc
-            det = torch.linalg.det(eye - omega @ mat_a_ii)
         mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)

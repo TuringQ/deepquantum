@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
+from photonic_grid import ANGLES, bell_pair, damping, grid_state
 from scipy.special import eval_genlaguerre, eval_hermite, gammaln
 
 import deepquantum as dq
@@ -15,15 +16,6 @@ from deepquantum.photonic import bargmann
 PI = math.pi
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 UNITS = [(1.0, 2**-0.5), (2.0, 2**-0.5), (1.0, 1.0), (2.0, 0.3)]
-ANGLES = {
-    '0': (0.0, 0.0),
-    '1': (PI, 0.0),
-    '+': (PI / 2, 0.0),
-    '-': (PI / 2, PI),
-    '+i': (PI / 2, -PI / 2),
-    '-i': (PI / 2, PI / 2),
-    'T': (0.7, 0.3),
-}
 
 
 def double(value, requires_grad=False):
@@ -58,28 +50,6 @@ def density(state, phi, width=6.0, npoints=61, wire=0):
 
 def gaussian(x, mean, var):
     return torch.exp(-((x - mean) ** 2) / (2 * var)) / math.sqrt(2 * PI * var)
-
-
-def grid_state(name, epsilon, amp_cutoff=None, backend='bargmann'):
-    if name == 'qunaught':
-        return dqp.QunaughtState(amp_cutoff, epsilon, backend=backend)
-    # The Bosonic construction uses the default precision for its means and covariance.
-    default = torch.get_default_dtype()
-    torch.set_default_dtype(torch.double)
-    try:
-        return dqp.GKPState(*ANGLES[name], amp_cutoff, epsilon, backend=backend)
-    finally:
-        torch.set_default_dtype(default)
-
-
-def damping(squeezing_db):
-    return double(math.atanh(10 ** (-squeezing_db / 10)))
-
-
-def bell_pair(state):
-    cir = dq.QumodeCircuit(2, state.tensor_product(state), backend='bargmann')
-    cir.bs([0, 1], double([PI / 4, 0.0]))
-    return cir()
 
 
 def conditional_circuit(lossy):
@@ -313,8 +283,8 @@ def bosonic_density(state, phi, grid):
 def test_grid_states_match_bosonic_backend(name, squeezing_db):
     epsilon = damping(squeezing_db)
     # Both references are converged separately, since their truncations have different meanings.
-    amp_cutoff = 1e-9 if squeezing_db < 15 else 1e-7
-    ket = grid_state(name, epsilon, amp_cutoff)
+    threshold = 1e-9 if squeezing_db < 15 else 1e-7
+    ket = grid_state(name, epsilon, threshold)
     bosonic = grid_state(name, epsilon, 1e-12, 'bosonic')
     x, p, wigner = readout(ket)
     expected = bosonic.wigner(0, [-6.0, 5.0], [-4.5, 6.5], [23, 27], plot=False, normalize=False)[0]
@@ -323,7 +293,7 @@ def test_grid_states_match_bosonic_backend(name, squeezing_db):
     torch.testing.assert_close(default, expected, atol=2e-5, rtol=0)
     for phi in (0.0, PI / 4, PI / 2, 1.0):
         grid, values = density(ket, phi, 9.0, 301)
-        torch.testing.assert_close(values, bosonic_density(bosonic, phi, grid), atol=2 * amp_cutoff, rtol=0)
+        torch.testing.assert_close(values, bosonic_density(bosonic, phi, grid), atol=2 * threshold, rtol=0)
 
 
 @pytest.mark.parametrize('name', [*ANGLES, 'qunaught'])
@@ -360,7 +330,7 @@ def test_grid_state_structure(name):
 
 @pytest.mark.parametrize('squeezing_db', [10, 13, 14, 15, 16])
 def test_bell_pair_marginals(squeezing_db):
-    qunaught = dqp.QunaughtState(epsilon=damping(squeezing_db), backend='bargmann')
+    qunaught = dqp.QunaughtStateBargmann(epsilon=damping(squeezing_db))
     bell = bell_pair(qunaught)
     reduced = bell.partial_trace(1)
     torch.testing.assert_close(readout(bell)[2], readout(reduced)[2], atol=1e-13, rtol=0)
@@ -478,8 +448,8 @@ def test_total_count_conditioning():
 def test_correlated_gaussians_match_bosonic_backend():
     epsilon = damping(8)
     states = []
-    for backend, amp_cutoff in (('bargmann', 1e-9), ('bosonic', 1e-12)):
-        cir = dq.QumodeCircuit(1, grid_state('T', epsilon, amp_cutoff, backend), backend=backend)
+    for backend, threshold in (('bargmann', 1e-9), ('bosonic', 1e-12)):
+        cir = dq.QumodeCircuit(1, grid_state('T', epsilon, threshold, backend), backend=backend)
         cir.s(0, double(0.5), double(1.1))
         cir.ps(0, double(0.3))
         states.append(cir() if backend == 'bargmann' else dqp.BosonicState(cir()))
@@ -492,7 +462,7 @@ def test_correlated_gaussians_match_bosonic_backend():
 
 
 def test_screening_keeps_every_relevant_term(monkeypatch):
-    bell = bell_pair(dqp.QunaughtState(epsilon=damping(8), amp_cutoff=1e-3, backend='bargmann'))
+    bell = bell_pair(dqp.QunaughtStateBargmann(epsilon=damping(8), env_cutoff=1e-3))
     values = [(readout(state)[2], density(state, 0.3)[1]) for state in (bell, bell.partial_trace(1))]
     monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', math.inf)
     for state, (wigner, marginal) in zip((bell, bell.partial_trace(1)), values, strict=True):
@@ -588,7 +558,7 @@ def marginal_values(state, phi=0.4, wire=0):
 @pytest.mark.parametrize('theta', [0.0, PI / 2, PI, 0.7])
 def test_gkp_gradients(theta):
     def values(theta, phi, epsilon):
-        state = dqp.GKPState(theta, phi, 1e-3, epsilon, backend='bargmann')
+        state = dqp.GKPStateBargmann(theta, phi, epsilon, 1e-3)
         return state.wigner(0, **small), marginal_values(state), marginal_values(state.to_dm())
 
     assert torch.autograd.gradcheck(values, tuple(double(x, True) for x in (theta, 0.3, 0.1)))
@@ -596,7 +566,7 @@ def test_gkp_gradients(theta):
 
 def test_qunaught_and_angle_gradients():
     def values(epsilon, phi):
-        state = dqp.QunaughtState(1e-3, epsilon, backend='bargmann')
+        state = dqp.QunaughtStateBargmann(epsilon, 1e-3)
         return state.wigner(0, **small), marginal_values(state, phi), marginal_values(state.to_dm(), phi)
 
     assert torch.autograd.gradcheck(values, (double(0.1, True), double(0.3, True)))
@@ -645,7 +615,7 @@ def test_gradients_where_correlations_vanish():
 def test_bell_pair_gradient():
     # The mean photon number of the reduced state follows from the second moments of two marginals.
     epsilon = damping(14).requires_grad_()
-    qunaught = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+    qunaught = dqp.QunaughtStateBargmann(epsilon=epsilon)
     bell = bell_pair(qunaught)
     grid = torch.linspace(-30, 30, 1501, dtype=torch.double)
     second = sum((grid**2 * bell.marginal(0, phi, 30, 1501, plot=False)[0]).sum() for phi in (0.0, PI / 2))
@@ -658,7 +628,7 @@ def test_zero_density_coefficients_keep_derivatives(monkeypatch):
     def slope(threshold):
         monkeypatch.setattr(bargmann, '_MIN_SCREENED_TERMS', threshold)
         theta = double(0.0, True)
-        density = dqp.GKPState(theta, 0.3, 1e-3, 0.1, backend='bargmann').to_dm()
+        density = dqp.GKPStateBargmann(theta, 0.3, 0.1, 1e-3).to_dm()
         value = density.wigner(0, **small)
         return value.detach(), torch.autograd.grad(value.square().sum() + value.sum(), theta)[0]
 
@@ -671,8 +641,8 @@ def test_forward_is_independent_of_gradient_mode():
     epsilon = double(0.1, True)
 
     def values():
-        state = dqp.GKPState(0.7, 0.3, epsilon=epsilon, backend='bargmann')
-        bell = bell_pair(dqp.QunaughtState(0.01, epsilon, backend='bargmann'))
+        state = dqp.GKPStateBargmann(0.7, 0.3, epsilon=epsilon)
+        bell = bell_pair(dqp.QunaughtStateBargmann(epsilon, 0.01))
         return [f(x) for x in (state, state.to_dm(), bell) for f in (lambda s: s.wigner(0, **small), marginal_values)]
 
     expected = values()
@@ -730,7 +700,7 @@ def test_grid_normalization_requires_a_positive_sum():
 
 def test_ranges_and_cutoff_do_not_affect_the_state():
     xrange, prange, npoints = [-3, 4], [-2, 5], [12, 9]
-    state = dqp.GKPState(0.7, 0.3, epsilon=0.1, backend='bargmann')
+    state = dqp.GKPStateBargmann(0.7, 0.3, epsilon=0.1)
     wigner = state.wigner(0, xrange, prange, npoints, plot=False)
     marginal = state.marginal(0, 0.2, xrange, 12, plot=False)
     assert (xrange, prange, npoints) == ([-3, 4], [-2, 5], [12, 9])
@@ -769,7 +739,7 @@ def test_plotting(monkeypatch):
     shown = []
     monkeypatch.setattr(plt, 'show', lambda: shown.append(plt.gcf()))
     epsilon = double(0.1, True)
-    state = dqp.QunaughtState(epsilon=epsilon, backend='bargmann')
+    state = dqp.QunaughtStateBargmann(epsilon=epsilon)
     state.wigner(0, npoints=11, plot=False)
     state.marginal(0, npoints=11, plot=False)
     assert not shown and not plt.get_fignums()
@@ -824,7 +794,7 @@ def test_scaled_grid_gradient(device):
 
     def evaluate(target):
         theta, eps = double(0.7, True), damping(16).requires_grad_()
-        state = dqp.GKPState(theta, 0.3, epsilon=eps, backend='bargmann')
+        state = dqp.GKPStateBargmann(theta, 0.3, epsilon=eps)
         if target is not None:
             state = state.to(device=target, dtype=torch.float)
         w = state.wigner(0, npoints=17, normalize=False, plot=False)

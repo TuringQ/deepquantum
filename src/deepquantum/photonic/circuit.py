@@ -98,8 +98,11 @@ from .state import (
     CatState,
     DistributedFockState,
     FockState,
-    GKPState,
+    GKPStateBargmann,
+    GKPStateBosonic,
     GaussianState,
+    QunaughtStateBargmann,
+    QunaughtStateBosonic,
     combine_bosonic_states,
 )
 from .torontonian_ import torontonian
@@ -217,8 +220,6 @@ class QumodeCircuit(Operation):
         self._out_fock_basis = None  # the output Fock basis states
         self._reset_fock_basis = True  # whether to recompute the output Fock basis states in forward()
         self._init_state_sample = None  # for _sample_mcmc_fock()
-        # Bosonic
-        self._bosonic_states = None  # ModuleList of initial Bosonic states
         # TDM
         self._with_delay = False
         self._nmode_tdm = self.nmode
@@ -421,7 +422,6 @@ class QumodeCircuit(Operation):
 
         cir._lossy = self._lossy or rhs._lossy
         cir._nloss = self._nloss + rhs._nloss
-        cir._bosonic_states = self._bosonic_states
         cir.sources = self.sources
 
         cir._with_delay = self._with_delay or rhs._with_delay
@@ -494,11 +494,13 @@ class QumodeCircuit(Operation):
                 raise ValueError('Supply either state or memory, not both.')
             if not self._with_delay or self.backend not in ('gaussian', 'bargmann'):
                 raise ValueError('memory requires a Gaussian or Bargmann circuit with delay loops.')
-        if self.sources:
+        # A forward state overrides local input states. Physical sources still require their own preparation.
+        has_sources = any(isinstance(s, (ThermalSource, SinglePhotonSource)) for s in self.sources.values())
+        if has_sources and state is not None:
+            raise ValueError('Use either source preparations or a forward state override.')
+        if self.sources and state is None:
             if self._with_delay and self.backend not in ('gaussian', 'bargmann'):
                 raise NotImplementedError('Unroll source preparations with global_circuit() before execution.')
-            if state is not None:
-                raise ValueError('Use either source preparations or a forward state override.')
             state = self._prepare_sources(defer_photons=use_submodes)
         if use_submodes:
             from .submode import _build_submode_circuit
@@ -532,7 +534,7 @@ class QumodeCircuit(Operation):
             if self.backend == 'fock':
                 result = self._forward_fock(data, state, is_prob, sort)
             elif self.backend in ('gaussian', 'bosonic'):
-                result = self._forward_cv(data, state, is_prob, detector, stepwise or bool(self.sources))
+                result = self._forward_cv(data, state, is_prob, detector, stepwise or has_sources)
             else:
                 result = self._forward_bargmann(data, state, is_prob)
         if self.backend in ('gaussian', 'bosonic'):
@@ -755,10 +757,7 @@ class QumodeCircuit(Operation):
             The final Gaussian (Bosonic) state or a dictionary of probabilities.
         """
         if state is None:
-            if self.backend == 'bosonic' and self._bosonic_states is not None:
-                state = combine_bosonic_states(states=self._bosonic_states, cutoff=self.cutoff)
-            else:
-                state = self.init_state
+            state = self.init_state
         elif not isinstance(state, (GaussianState, BosonicState)):
             nmode = self.nmode
             is_list_of_tensors = isinstance(state, list) and state and isinstance(state[0], torch.Tensor)
@@ -4093,21 +4092,37 @@ class QumodeCircuit(Operation):
         if isinstance(init_state, (BargmannState, list)):
             state = init_state
             run = _HardwareRun(self.backend, None, tuple(self.wires), self.nmode, False)
+            grids = {}
             for wire, preparation in self.sources.items():
+                if isinstance(preparation, BargmannState):
+                    grids[int(wire)] = preparation
+                    continue
                 if defer_photons and isinstance(preparation, SinglePhotonSource):
                     continue
                 state = preparation(state, replace(run, wires=(int(wire),)))
+            if grids:
+                # Replace all grid inputs together to check vacuum only once, before expanding the combs.
+                wires = sorted(grids)
+                state, product, *others = BargmannState._common_dtype([state, *(grids[w] for w in wires)])
+                for other in others:
+                    product = product.tensor_product(other)
+                state = state._replace_modes(wires, product)
             return state
         source = copy(init_state)
         source._buffers = init_state._buffers.copy()
-        if self.backend == 'bosonic' and self._bosonic_states is not None:
-            source = combine_bosonic_states(self._bosonic_states, cutoff=self.cutoff)
+        if self.backend == 'bosonic':
+            for wire in sorted(self.sources, key=int):
+                local = self.sources[wire]
+                if isinstance(local, BosonicState):
+                    source = source._replace_mode(int(wire), local)
         state = source.state if self.backend == 'fock' else [source.cov, source.mean]
         if self.backend == 'bosonic':
             state.append(source.weight)
         run = _HardwareRun(self.backend, None, tuple(self.wires), self.nmode, self.basis)
         for wire, preparation in self.sources.items():
             wire = int(wire)
+            if isinstance(preparation, BosonicState):
+                continue
             if isinstance(preparation, ThermalSource):
                 state = preparation(state, replace(run, wires=(wire,)))
             elif self.basis:
@@ -4136,30 +4151,72 @@ class QumodeCircuit(Operation):
         """
         if self.backend != 'bosonic':
             raise NotImplementedError('Cat states require the Bosonic backend.')
-        if str(wires) in self.sources:
-            del self.sources[str(wires)]
-        if self._bosonic_states is None:
-            self._bosonic_states = nn.ModuleList([BosonicState(state='vac', nmode=1, cutoff=self.cutoff)] * self.nmode)
-        cat = CatState(r=r, theta=theta, p=p, cutoff=self.cutoff)
-        self._bosonic_states[wires] = cat
+        self._set_local_state(wires, CatState(r=r, theta=theta, p=p, cutoff=self.cutoff))
+
+    def _set_local_state(self, wire: int, state: BosonicState | BargmannState) -> None:
+        """Register an independent one-mode input, replacing only the source on its wire."""
+        (wire,) = self._convert_indices(wire)
+        device = self.init_state.mat_a.device if self.backend == 'bargmann' else self.init_state.cov.device
+        self.sources[str(wire)] = state.to(device)
+        self._invalidate_state()
+
+    def _prepare_grid(
+        self, wire: int, angles: tuple | None, epsilon: Any, amp_cutoff: float | None, env_cutoff: float | None
+    ) -> None:
+        """Select the standalone constructor and let it supply the numerical defaults."""
+        if self.backend == 'bosonic':
+            if env_cutoff is not None:
+                raise ValueError('Use amp_cutoff for Bosonic grid states, not env_cutoff')
+            constructor = QunaughtStateBosonic if angles is None else GKPStateBosonic
+            options = {} if amp_cutoff is None else {'amp_cutoff': amp_cutoff}
+        elif self.backend == 'bargmann':
+            if amp_cutoff is not None:
+                raise ValueError('Use env_cutoff for Bargmann grid states, not amp_cutoff')
+            constructor = QunaughtStateBargmann if angles is None else GKPStateBargmann
+            options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
+        else:
+            raise NotImplementedError('Grid states require the Bosonic or Bargmann backend.')
+        state = constructor(*(angles or ()), epsilon=epsilon, cutoff=self.cutoff, **options)
+        self._set_local_state(wire, state)
 
     def gkp(
-        self, wires: int, theta: Any = None, phi: Any = None, amp_cutoff: float = 0.1, epsilon: float = 0.05
+        self,
+        wires: int,
+        theta: Any = None,
+        phi: Any = None,
+        amp_cutoff: float | None = None,
+        epsilon: Any = 0.05,
+        *,
+        env_cutoff: float | None = None,
     ) -> None:
-        """Prepare a GKP state on the Bosonic backend.
+        """Prepare a finite-energy GKP input on one wire before gate evolution.
 
-        ``theta`` and ``phi`` are angles in Bloch sphere.
-        ``amp_cutoff`` is the amplitude threshold for keeping the terms.
-        ``epsilon`` is the finite energy damping parameter.
+        Args:
+            wires: Input wire. A pure Bargmann input requires vacuum on this wire.
+            theta: Bloch polar angle in radians. Default: a random angle.
+            phi: Bloch azimuth in radians. Default: a random angle.
+            amp_cutoff: Bosonic Gaussian weight threshold. Default: 0.1.
+            epsilon: Positive finite-energy damping parameter. Default: 0.05.
+            env_cutoff: Bargmann relative peak envelope threshold. Default: 1e-4.
+
+        The circuit cutoff controls Fock readout. Other input wires retain their joint marginal.
         """
-        if self.backend != 'bosonic':
-            raise NotImplementedError('GKP states require the Bosonic backend.')
-        if str(wires) in self.sources:
-            del self.sources[str(wires)]
-        if self._bosonic_states is None:
-            self._bosonic_states = nn.ModuleList([BosonicState(state='vac', nmode=1, cutoff=self.cutoff)] * self.nmode)
-        gkp = GKPState(theta=theta, phi=phi, amp_cutoff=amp_cutoff, epsilon=epsilon, cutoff=self.cutoff)
-        self._bosonic_states[wires] = gkp
+        self._prepare_grid(wires, (theta, phi), epsilon, amp_cutoff, env_cutoff)
+
+    def qunaught(
+        self, wires: int, epsilon: Any = 0.05, *, amp_cutoff: float | None = None, env_cutoff: float | None = None
+    ) -> None:
+        """Prepare a finite-energy qunaught input on one wire before gate evolution.
+
+        Args:
+            wires: Input wire. A pure Bargmann input requires vacuum on this wire.
+            epsilon: Positive finite-energy damping parameter. Default: 0.05.
+            amp_cutoff: Bosonic Gaussian weight threshold. Default: 1e-9 in single precision and 1e-12 in double.
+            env_cutoff: Bargmann relative peak envelope threshold. Default: 1e-4.
+
+        The circuit cutoff controls Fock readout. Other input wires retain their joint marginal.
+        """
+        self._prepare_grid(wires, None, epsilon, amp_cutoff, env_cutoff)
 
     def add(self, op: Operation, encode: bool = False, wires: int | list[int] | None = None) -> None:
         """A method that adds an operation to the photonic quantum circuit.

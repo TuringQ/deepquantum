@@ -15,7 +15,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
+from ..utils import _as_real_tensor, _default_complex_dtype, _promote_pair, _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -1253,6 +1253,30 @@ class BosonicState(nn.Module):
             self.register_buffer(key, value)
         return self
 
+    def _replace_mode(self, wire: int, local: 'BosonicState') -> 'BosonicState':
+        """Replace one mode by an independent built-in source with a shared covariance.
+
+        Each incoming Gaussian retains its marginal on the untouched modes. Its weight is
+        multiplied by every local weight, with the local component index varying fastest.
+        """
+        indices = [wire, wire + self.nmode]
+        cov, local_cov = _promote_pair(self.cov, local.cov)
+        cov = cov.clone()
+        cov[..., indices, :] = 0
+        cov[..., :, indices] = 0
+        cov[..., wire, indices] = local_cov[..., 0, :]
+        cov[..., wire + self.nmode, indices] = local_cov[..., 1, :]
+        count = local.weight.shape[1]
+        if cov.shape[1] != 1:
+            cov = cov.repeat_interleave(count, dim=1)
+        mean, local_mean = _promote_pair(self.mean, local.mean)
+        mean = mean[:, :, None].expand(-1, self.weight.shape[1], count, -1, -1).clone()
+        mean[..., indices, :] = local_mean[:, None]
+        weight = self.weight[:, :, None] * local.weight[:, None, :]
+        result = BosonicState([cov, mean.flatten(1, 2), weight.flatten(1, 2)], self.nmode, self.cutoff)
+        result._normalized_source = self._normalized_source and local._normalized_source
+        return result
+
     def tensor_product(self, state: 'BosonicState') -> 'BosonicState':
         """Get the tensor product of two Bosonic states."""
         return combine_bosonic_states([self, state])
@@ -1374,26 +1398,17 @@ class CatState(BosonicState):
         self._normalized_source = True
 
 
-def _is_bargmann_backend(backend: str) -> bool:
-    """Check the representation requested for a grid state."""
-    if backend not in ('bosonic', 'bargmann'):
-        raise ValueError("backend must be 'bosonic' or 'bargmann'")
-    return backend == 'bargmann'
-
-
-def _check_grid_params(epsilon: Any, amp_cutoff: Any) -> tuple[float, float]:
-    """Return detached damping and truncation values after checking their ranges."""
-    epsilon, amp_cutoff = (float(x.detach() if isinstance(x, torch.Tensor) else x) for x in (epsilon, amp_cutoff))
-    if not 0 < epsilon < math.inf:
+def _check_grid_params(epsilon: Any, threshold: Any, name: str) -> tuple[float, float]:
+    """Validate the damping and the backend-specific threshold without detaching the state parameters."""
+    eps, threshold = (float(x.detach() if isinstance(x, torch.Tensor) else x) for x in (epsilon, threshold))
+    if not 0 < eps < math.inf:
         raise ValueError('epsilon must be finite and positive')
-    if not 0 < amp_cutoff < 1:
-        raise ValueError('amp_cutoff must be between 0 and 1')
-    return epsilon, amp_cutoff
+    if not 0 < threshold < 1:
+        raise ValueError(f'{name} must be between 0 and 1')
+    return eps, threshold
 
 
-def _grid_ket(
-    spacing: float, amplitudes: torch.Tensor, epsilon: Any, amp_cutoff: float, cutoff: int | None
-) -> BargmannState:
+def _grid_ket(spacing: float, amplitudes: torch.Tensor, epsilon: Any, env_cutoff: float) -> BargmannPolyExp:
     r"""Construct the normalized Bargmann ket of a damped grid of position eigenstates.
 
     With :math:`[\hat{q},\hat{p}]=i`, damping the peak at :math:`x_s` gives
@@ -1407,17 +1422,16 @@ def _grid_ket(
         spacing: Distance between neighboring peaks for :math:`\hbar=1`.
         amplitudes: Complex amplitudes of one or two interleaved combs, assigned to the peaks in turn.
         epsilon: The finite energy damping parameter.
-        amp_cutoff: Damping envelope threshold relative to the largest peak of the same comb.
-        cutoff: The default Fock space truncation for readout.
+        env_cutoff: Damping envelope threshold relative to the largest peak of the same comb.
     """
-    eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff)
+    eps, env_cutoff = _check_grid_params(epsilon, env_cutoff, 'env_cutoff')
     # The envelope exp(-x**2 * tanh(epsilon) / 2) selects the peaks. Leaving out the amplitudes keeps the
     # truncated combs fixed for all Bloch angles, including zero amplitudes with nonzero angle derivatives.
     ncomb = len(amplitudes)
-    bound = -2 * math.log(amp_cutoff) / math.tanh(eps) / spacing**2
+    bound = -2 * math.log(env_cutoff) / math.tanh(eps) / spacing**2
     smax = math.isqrt(math.floor(bound + ncomb - 1))
     if (smax * spacing) ** 2 / 2 > -math.log(torch.finfo(torch.double).tiny):
-        raise ValueError('The squeezing exceeds the double-precision range of the ket. Increase epsilon or amp_cutoff')
+        raise ValueError('The squeezing exceeds the double-precision range of the ket. Increase epsilon or env_cutoff')
     # The coefficients exp(-x**2 / 2) underflow in single precision at moderate squeezing.
     epsilon = torch.as_tensor(epsilon, dtype=torch.double)
     s = torch.arange(-smax, smax + 1, device=epsilon.device)
@@ -1429,93 +1443,109 @@ def _grid_ket(
     mat_a = (-torch.exp(-2 * epsilon) + 0j).expand(1, nterm, 1, 1).clone()
     vec_b = (2**0.5 * torch.exp(-epsilon) * x + 0j).reshape(1, nterm, 1)
     coeff_c = (amplitudes * torch.exp(-(x**2) / 2)).reshape(1, nterm)
-    state = BargmannState(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c), cutoff=cutoff)
+    kernel = BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c)
     # Compare the residual with the sum of magnitudes before normalizing a nearly cancelled comb.
-    projector, scale = state.polyexp._projector()
+    projector, scale = kernel._projector()
     overlaps = projector._contract([(0, 1)], scale).coeff_c
-    norm = state._check_trace(overlaps.sum(1), torch.double)
+    norm = BargmannState._check_trace(overlaps.sum(1), torch.double)
     # Require at least half the significant digits to survive the sum.
     tolerance = math.sqrt(torch.finfo(norm.dtype).eps) * overlaps.detach().abs().sum(1)
     with _validation_values(norm <= tolerance) as (unreliable, _):
         if bool(unreliable.any()):
             raise ValueError('Destructive interference prevents reliable normalization in double precision')
-    return state._normalize(norm)
+    return kernel._scale_terms(norm.rsqrt().unsqueeze(1))
 
 
-# ruff: noqa: E741
-class GKPState(BosonicState):
-    r"""Finite-energy single-mode GKP state.
+class GKPStateBargmann(BargmannState):
+    r"""Normalized finite-energy GKP ket in the Bargmann representation.
 
-    Using GKP states to encode qubits, with the qubit state defined by:
-    :math:`\ket{\psi}_{gkp} = \cos\frac{\theta}{2}\ket{0}_{gkp} + e^{-i\phi}\sin\frac{\theta}{2}\ket{1}_{gkp}`
-
-    See https://arxiv.org/abs/2103.05530 Section IV A.
+    The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
+    Both combs retain their peaks even at zero amplitude, preserving angle derivatives.
 
     Args:
-        theta: angle :math:`\theta` in Bloch sphere. Default: ``None``
-        phi: angle :math:`\phi` in Bloch sphere. Default: ``None``
-        amp_cutoff: The amplitude threshold for keeping the terms. With ``backend='bosonic'``, it applies to
-            the Gaussian weights. With ``backend='bargmann'``, it applies to the damping envelope of the peaks
-            of each logical state, relative to its largest peak and independently of the Bloch angles.
-            Default: ``None`` (which means 0.1 for ``'bosonic'`` and 1e-4 for ``'bargmann'``)
-        epsilon: The finite energy damping parameter. Default: 0.05
-        cutoff: The Fock space truncation. Default: ``None``
-        backend: The representation of the state, ``'bosonic'`` or ``'bargmann'``. Default: ``'bosonic'``
+        theta: Bloch polar angle in radians. Default: a random angle.
+        phi: Bloch azimuth in radians. Default: a random angle.
+        epsilon: Positive finite-energy damping in :math:`e^{-\epsilon\hat n}`. Default: 0.05.
+        env_cutoff: Damping envelope threshold relative to the largest peak of each comb. Default: 1e-4.
+        cutoff: Fock dimension for readout only. Default: 5.
 
     Note:
-        With ``backend='bargmann'``, the call returns a normalized double-precision ``BargmannState`` ket
-        instead of a ``GKPState``. The ket keeps the peaks of both logical states, even with zero amplitude.
-        Destructive interference that leaves too few significant digits for normalization raises ``ValueError``.
-        With the default truncation, double precision supports one mode up to about 18 dB of squeezing,
-        :math:`-10\log_{10}\tanh\epsilon`, and products of several modes up to about 16 dB.
+        Construction uses double precision. Destructive interference that prevents reliable
+        normalization raises ``ValueError``. With the default envelope threshold, ket norms and
+        density traces have been tested at 18 dB for one mode and 16 dB for two, using
+        :math:`-10\log_{10}\tanh\epsilon`. See :class:`BargmannState` for ``polyexp.log_scale``.
     """
-
-    def __new__(
-        cls,
-        theta: Any = None,
-        phi: Any = None,
-        amp_cutoff: float | None = None,
-        epsilon: float = 0.05,
-        cutoff: int | None = None,
-        *,
-        backend: str = 'bosonic',
-    ) -> 'GKPState | BargmannState':
-        """Return a Bosonic instance to initialize or a complete ``BargmannState``."""
-        if not _is_bargmann_backend(backend):
-            return super().__new__(cls)
-        theta, phi = (torch.rand(1)[0] * 2 * torch.pi if x is None else x for x in (theta, phi))
-        theta, phi = (torch.as_tensor(x, dtype=torch.double).reshape(()) for x in (theta, phi))
-        amplitudes = torch.stack([torch.cos(theta / 2) + 0j, torch.exp(-1j * phi) * torch.sin(theta / 2)])
-        amp_cutoff = 1e-4 if amp_cutoff is None else amp_cutoff
-        return _grid_ket(math.pi**0.5, amplitudes, epsilon, amp_cutoff, cutoff)
 
     def __init__(
         self,
         theta: Any = None,
         phi: Any = None,
-        amp_cutoff: float | None = None,
-        epsilon: float = 0.05,
+        epsilon: Any = 0.05,
+        env_cutoff: float = 1e-4,
         cutoff: int | None = None,
-        *,
-        backend: str = 'bosonic',
     ) -> None:
+        theta, phi = (torch.rand(1)[0] * 2 * torch.pi if x is None else x for x in (theta, phi))
+        theta, phi = (torch.as_tensor(x, dtype=torch.double).reshape(()) for x in (theta, phi))
+        amplitudes = torch.stack([torch.cos(theta / 2) + 0j, torch.exp(-1j * phi) * torch.sin(theta / 2)])
+        super().__init__(_grid_ket(math.sqrt(math.pi), amplitudes, epsilon, env_cutoff), cutoff=cutoff)
+
+
+class QunaughtStateBargmann(BargmannState):
+    r"""Normalized double-precision Bargmann ket of a finite-energy qunaught.
+
+    The comb spacing is :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`.
+    See :class:`GKPStateBargmann` for squeezing and :class:`BargmannState` for ``polyexp.log_scale``.
+
+    Args:
+        epsilon: Positive finite-energy damping in :math:`e^{-\epsilon\hat n}`. Default: 0.05.
+        env_cutoff: Damping envelope threshold relative to the largest peak. Default: 1e-4.
+        cutoff: Fock dimension for readout only. Default: 5.
+    """
+
+    def __init__(self, epsilon: Any = 0.05, env_cutoff: float = 1e-4, cutoff: int | None = None) -> None:
+        amplitudes = torch.ones(1, dtype=torch.cdouble)
+        super().__init__(_grid_ket(math.sqrt(2 * math.pi), amplitudes, epsilon, env_cutoff), cutoff=cutoff)
+
+
+# ruff: noqa: E741
+class GKPStateBosonic(BosonicState):
+    r"""Finite-energy GKP state represented as a signed sum of Gaussians.
+
+    The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
+    See https://arxiv.org/abs/2103.05530 Section IV A.
+
+    Args:
+        theta: Bloch polar angle in radians. Default: a random angle.
+        phi: Bloch azimuth in radians. Default: a random angle.
+        epsilon: Positive finite-energy damping parameter. Default: 0.05.
+        amp_cutoff: Threshold on absolute Gaussian component weights before normalization. Default: 0.1.
+        cutoff: Fock dimension for readout only. Default: 5.
+    """
+
+    def __init__(
+        self,
+        theta: Any = None,
+        phi: Any = None,
+        epsilon: Any = 0.05,
+        amp_cutoff: float = 0.1,
+        cutoff: int | None = None,
+    ) -> None:
+        eps, threshold = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
         nmode = 1
-        if amp_cutoff is None:
-            amp_cutoff = 0.1
         if theta is None:
             theta = torch.rand(1)[0] * 2 * torch.pi
         if phi is None:
             phi = torch.rand(1)[0] * 2 * torch.pi
-        theta = _as_real_tensor(theta)
-        phi = _as_real_tensor(phi)
         epsilon = _as_real_tensor(epsilon)
-        amp_cutoff = _as_real_tensor(amp_cutoff)
+        theta = _as_real_tensor(theta).to(epsilon.device)
+        phi = _as_real_tensor(phi).to(epsilon.device)
+        amp_cutoff = _as_real_tensor(amp_cutoff).to(epsilon.device)
         self.epsilon = epsilon
         self.amp_cutoff = amp_cutoff
         exp_eps = torch.exp(-2 * epsilon)
-        # gaussian envelope
-        z_max = torch.ceil(torch.sqrt(-4 / torch.pi * torch.log(amp_cutoff) * (1 + exp_eps) / (1 - exp_eps)))
-        coords = torch.arange(-z_max, z_max + 1)
+        # Only the discrete grid size is detached. The weights and peak locations retain gradients.
+        z_max = math.ceil(math.sqrt(-4 * math.log(threshold) / (math.pi * math.tanh(eps))))
+        coords = torch.arange(-z_max, z_max + 1, dtype=exp_eps.dtype, device=epsilon.device)
         grid_x, grid_y = torch.meshgrid(coords, coords, indexing='ij')
         means = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)], dim=1)
 
@@ -1531,7 +1561,13 @@ class GKPState(BosonicState):
         weights /= torch.sum(weights)
         means = means[filt]
         means = means * torch.exp(-epsilon) / (1 + exp_eps) * (torch.pi * dqp.hbar / 2) ** 0.5 / dqp.kappa + 0j
-        covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2) * (1 - exp_eps) / (1 + exp_eps)
+        covs = (
+            torch.eye(2, dtype=exp_eps.dtype, device=epsilon.device)
+            * dqp.hbar
+            / (4 * dqp.kappa**2)
+            * (1 - exp_eps)
+            / (1 + exp_eps)
+        )
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
         self._normalized_source = True
@@ -1603,57 +1639,27 @@ class GKPState(BosonicState):
         return weight
 
 
-class QunaughtState(BosonicState):
-    r"""Finite-energy single-mode qunaught state, also known as a sensor state.
+class QunaughtStateBosonic(BosonicState):
+    r"""Finite-energy qunaught represented as a signed sum of Gaussians.
 
-    Its peaks are spaced by :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`,
-    so it encodes no logical information and has no Bloch angles.
-    A 50:50 beam splitter turns two qunaught states into a Bell pair of square GKP states.
-
-    See https://arxiv.org/abs/2008.12791
+    Its peaks are spaced by :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`.
+    A balanced beam splitter turns two qunaught states into a Bell pair of square GKP states.
+    See https://arxiv.org/abs/2008.12791.
 
     Args:
-        amp_cutoff: The amplitude threshold for keeping the terms. It applies to the Gaussian weights with
-            ``backend='bosonic'``, or to the damping envelope of the peaks with ``backend='bargmann'``.
-            Default: ``None`` uses 1e-9 for single-precision Bosonic inputs, 1e-12 for double-precision
-            Bosonic inputs and 1e-4 for Bargmann inputs. Tighter thresholds retain more Gaussian terms.
-        epsilon: The finite energy damping parameter, as in ``GKPState``. Default: 0.05
-        cutoff: The Fock space truncation. Default: ``None``
-        backend: The representation of the state, ``'bosonic'`` or ``'bargmann'``. Default: ``'bosonic'``
-
-    Note:
-        With ``backend='bargmann'``, the call returns a normalized double-precision ``BargmannState`` ket
-        instead of a ``QunaughtState``. See ``GKPState`` for the supported squeezing.
+        epsilon: Positive finite-energy damping parameter. Default: 0.05.
+        amp_cutoff: Threshold on absolute Gaussian component weights before normalization.
+            Default: ``None`` uses 1e-9 for single precision and 1e-12 for double precision.
+        cutoff: Fock dimension for readout only. Default: 5.
     """
 
-    def __new__(
-        cls,
-        amp_cutoff: float | None = None,
-        epsilon: float = 0.05,
-        cutoff: int | None = None,
-        *,
-        backend: str = 'bosonic',
-    ) -> 'QunaughtState | BargmannState':
-        """Return a Bosonic instance to initialize or a complete ``BargmannState``."""
-        if not _is_bargmann_backend(backend):
-            return super().__new__(cls)
-        amp_cutoff = 1e-4 if amp_cutoff is None else amp_cutoff
-        return _grid_ket((2 * math.pi) ** 0.5, torch.ones(1, dtype=torch.cdouble), epsilon, amp_cutoff, cutoff)
-
-    def __init__(
-        self,
-        amp_cutoff: float | None = None,
-        epsilon: float = 0.05,
-        cutoff: int | None = None,
-        *,
-        backend: str = 'bosonic',
-    ) -> None:
+    def __init__(self, epsilon: Any = 0.05, amp_cutoff: float | None = None, cutoff: int | None = None) -> None:
         # Near vacuum the signed weights cancel to a small positive photon number.
         # Choose the truncation at the input precision before forming the lattice.
         damping = _as_real_tensor(epsilon)
         if amp_cutoff is None:
             amp_cutoff = 1e-12 if damping.dtype == torch.double else 1e-9
-        eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff)
+        eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
         tanh = torch.tanh(damping)
         kmax = math.ceil(math.sqrt(-2 * math.log(amp_cutoff) / (math.pi * math.tanh(eps))))
         coords = torch.arange(-kmax, kmax + 1, device=tanh.device)

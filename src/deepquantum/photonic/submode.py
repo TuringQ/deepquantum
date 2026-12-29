@@ -563,10 +563,6 @@ class _SubmodeCircuit(QumodeCircuit):
         )
         nmode = parent.nmode if factorized else parent.nmode * d
         source = parent.init_state if state is None else state
-        if parent.backend == 'bosonic' and state is None and parent._bosonic_states is not None:
-            from .state import combine_bosonic_states
-
-            source = combine_bosonic_states(parent._bosonic_states, cutoff=parent.cutoff)
         if not isinstance(source, (FockState, GaussianState, BosonicState, BargmannState)):
             if parent.backend == 'fock':
                 source = FockState(source, parent.nmode, parent.cutoff, parent.basis, parent.den_mat)

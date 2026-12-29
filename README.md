@@ -188,6 +188,21 @@ print(cir.photon_number_mean_var(wires=0))
 print(cir.measure_homodyne(wires=1))
 ```
 
+- GKP and qunaught inputs with the Bargmann backend
+
+```python
+cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+cir.gkp(0, theta=0., phi=0., epsilon=0.32)
+cir.qunaught(1, epsilon=0.15)
+state = cir()
+wigner = state.wigner(0, npoints=81, plot=False, normalize=False)
+marginal = state.marginal(1, npoints=201, plot=False)
+```
+
+For standalone states, use `GKPStateBosonic` and `QunaughtStateBosonic` for Gaussian sums, or `GKPStateBargmann` and `QunaughtStateBargmann` for Bargmann kets.
+Both circuit methods select the representation from the backend.
+Use `amp_cutoff` for Bosonic Gaussian weights and `env_cutoff` for the relative envelope of Bargmann peaks.
+
 - Pattern of measurement-based quantum computation
 
 ```python

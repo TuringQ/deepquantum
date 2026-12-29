@@ -234,11 +234,11 @@ def test_steane_signed_gkp_conditioning():
 def test_steane_shared_covariance_with_fresh_ancillas():
     torch.manual_seed(124)
     params = dict(phi=0.0, epsilon=0.7, amp_cutoff=0.2)
-    data = dqp.GKPState(theta=0.0, **params).double()
+    data = dqp.GKPStateBosonic(theta=0.0, **params).double()
     ec = qec.SteaneGKP(0, 1, 2)
     for _ in range(2):
-        plus = dqp.GKPState(theta=math.pi / 2, **params).double()
-        zero = dqp.GKPState(theta=0.0, **params).double()
+        plus = dqp.GKPStateBosonic(theta=math.pi / 2, **params).double()
+        zero = dqp.GKPStateBosonic(theta=0.0, **params).double()
         joint = dq.QumodeCircuit(3, [data, plus, zero], backend='bosonic').init_state
         ncomb = data.weight.shape[1] * plus.weight.shape[1] * zero.weight.shape[1]
         assert ncomb > 1 and joint.cov.shape[1] == 1
