@@ -1,7 +1,7 @@
 r"""Bargmann mathematical representations and numerical helpers.
 
 Quantum states live in :mod:`deepquantum.photonic.state`. This module supplies
-polynomial-exponential algebra, Fock readout, Gaussian conversion and conditional projection.
+polynomial-exponential algebra, Fock and phase-space readout, Gaussian conversion and conditional projection.
 Concrete gate and channel representations live with their operation classes.
 
 Variables use free axes followed by auxiliary axes. Density kernels use ket variables
@@ -11,13 +11,16 @@ before bra variables. Operator kernels use output variables before input variabl
 import math
 from collections.abc import Callable, Iterator
 from functools import lru_cache
+from typing import Any
 
 import torch
+from torch.autograd import forward_ad
 from torch.nn import functional
+from torch.utils.checkpoint import checkpoint
 
 import deepquantum.photonic as dqp
 
-from ..utils import _default_complex_dtype
+from ..utils import _default_complex_dtype, _validation_values
 from .moments import (
     _zero_weight_centered_second,
     check_moment_weight,
@@ -105,6 +108,8 @@ class BargmannPolyExp:
     * Variables are ordered as all free variables followed by all auxiliary variables.
     * Axis layout: ``mat_a (B, L, N, N)``, ``vec_b (B, L, N)``, ``coeff_c (B, L, *aux_shape)``, where ``B`` is
       the batch axis and ``L`` the axis of a coherent linear superposition (summed over).
+    * If ``log_scale`` is present, each term carries an additional real factor
+      ``exp(log_scale[b, l])`` to retain small coefficients through products and contractions.
     * Integrals use the Bargmann measure :math:`d\mu(z)=e^{-|z|^2}d^2z/\pi`.
 
     Algebraic operations do not modify input coefficients in place.
@@ -159,11 +164,17 @@ class BargmannPolyExp:
 
     @classmethod
     def _from_tensors(
-        cls, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, aux_sizes: tuple[int, ...] | None = None
+        cls,
+        mat_a: torch.Tensor,
+        vec_b: torch.Tensor,
+        coeff_c: torch.Tensor,
+        aux_sizes: tuple[int, ...] | None = None,
+        log_scale: torch.Tensor | None = None,
     ) -> 'BargmannPolyExp':
         """Construct an internal result whose tensor layout and dtype are already established."""
         result = cls.__new__(cls)
         result._set_tensors(mat_a, vec_b, coeff_c, aux_sizes)
+        result.log_scale = log_scale
         return result
 
     def _set_tensors(
@@ -184,6 +195,7 @@ class BargmannPolyExp:
             vec_b = vec_b[..., keep]
             coeff_c = coeff_c[(slice(None), slice(None), *(0 if size == 1 else slice(None) for size in aux_shape))]
         self.mat_a, self.vec_b, self.coeff_c = mat_a, vec_b, coeff_c
+        self.log_scale: torch.Tensor | None = None
 
     @property
     def nfree(self) -> int:
@@ -231,11 +243,13 @@ class BargmannPolyExp:
             raise ValueError('Bargmann coefficients require a complex dtype')
         if (dtype is None or dtype == self.dtype) and (device is None or torch.device(device) == self.device):
             return self
+        mat_a = self.mat_a.to(device=device, dtype=dtype)
         return BargmannPolyExp._from_tensors(
-            self.mat_a.to(device=device, dtype=dtype),
+            mat_a,
             self.vec_b.to(device=device, dtype=dtype),
             self.coeff_c.to(device=device, dtype=dtype),
             self.aux_sizes,
+            None if self.log_scale is None else self.log_scale.to(mat_a.real),
         )
 
     def expand_batch(self, batch: int) -> 'BargmannPolyExp':
@@ -249,11 +263,14 @@ class BargmannPolyExp:
             self.vec_b.expand(batch, *self.vec_b.shape[1:]),
             self.coeff_c.expand(batch, *self.coeff_c.shape[1:]),
             self.aux_sizes,
+            None if self.log_scale is None else self.log_scale.expand(batch, -1),
         )
 
     def conj(self) -> 'BargmannPolyExp':
         r"""Complex-conjugate all coefficients, giving the kernel :math:`F^\#` of the bra side."""
-        return BargmannPolyExp._from_tensors(self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj(), self.aux_sizes)
+        return BargmannPolyExp._from_tensors(
+            self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj(), self.aux_sizes, self.log_scale
+        )
 
     def reorder(self, perm: list[int]) -> 'BargmannPolyExp':
         """Reorder free variables: new variable ``i`` is old variable ``perm[i]``."""
@@ -264,7 +281,11 @@ class BargmannPolyExp:
         idx = torch.tensor(list(perm) + list(range(self.nfree, self.nvar)), dtype=torch.long, device=self.device)
         mat_a = self.mat_a[..., idx, :][..., :, idx]
         vec_b = self.vec_b[..., idx]
-        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c, self.aux_sizes)
+        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c, self.aux_sizes, self.log_scale)
+
+    def _term_scales(self) -> torch.Tensor:
+        """Return a real log scale for every term, including unscaled kernels."""
+        return self.log_scale if self.log_scale is not None else self.mat_a.real.new_zeros(self.batch_size, self.nlin)
 
     def tensor_product(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
         """Tensor product ``F(x) G(y)``.
@@ -301,50 +322,174 @@ class BargmannPolyExp:
             idx = torch.tensor(order, dtype=torch.long, device=f.device)
             mat_a = mat_a[..., idx[:, None], idx]
             vec_b = vec_b[..., idx]
+        scale = None
+        if f.log_scale is not None or g.log_scale is not None:
+            scale = _pair_sums(f._term_scales(), g._term_scales())
         return BargmannPolyExp._from_tensors(
-            mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes
+            mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2), f.aux_sizes + g.aux_sizes, scale
         )
+
+    def _envelope(self) -> torch.Tensor:
+        r"""Return the log Gaussian envelope of each term, ignoring auxiliary variables.
+
+        For :math:`x=(b,b^*)`, the squared norm of :math:`\exp(z^TAz/2+b^Tz)` is proportional to
+        :math:`e^{2g}` with
+
+        .. math::
+
+            g = \frac14 x^T \begin{pmatrix} -A & I \\ I & -A^* \end{pmatrix}^{-1} x.
+
+        The coefficient of a normalized state contains a matching factor :math:`e^{-g}`.
+
+        For a density kernel the ket and bra variables together form a vectorized operator.
+        On a projector the two envelopes add, even when a coefficient vanishes.
+        """
+        n = self.nfree
+        mat_a, vec_b = self.mat_a[..., :n, :n].detach(), self.vec_b[..., :n].detach()
+        if self.device.type == 'mps':
+            # The two halves of the solution are conjugates. Solve for real and imaginary
+            # parts of the first half, since older MPS backends lack complex LU.
+            eye = torch.eye(n, dtype=mat_a.real.dtype, device=self.device)
+            top = torch.cat([eye - mat_a.real, mat_a.imag], -1)
+            bottom = torch.cat([mat_a.imag, eye + mat_a.real], -1)
+            matrix = torch.cat([top, bottom], -2)
+            x = torch.cat([vec_b.real, -vec_b.imag], -1).unsqueeze(-1)
+            solution = torch.linalg.solve_ex(matrix.flatten(0, 1), x.flatten(0, 1))[0].reshape_as(x)
+            size = (x * solution).sum((-1, -2)) / 2
+        else:
+            eye = torch.eye(n, dtype=self.dtype, device=self.device).expand_as(mat_a)
+            matrix = torch.cat([torch.cat([-mat_a, eye], -1), torch.cat([eye, -mat_a.conj()], -1)], -2)
+            x = torch.cat([vec_b, vec_b.conj()], -1).unsqueeze(-1)
+            size = (x * torch.linalg.solve_ex(matrix, x)[0]).sum((-1, -2)).real / 4
+        # The contraction itself reports a singular integral.
+        return -torch.where(torch.isfinite(size), size, 0)
+
+    def _unit_terms(self) -> tuple['BargmannPolyExp', torch.Tensor]:
+        """Factor out the detached Gaussian envelope, preserving derivatives of zero amplitudes."""
+        scale = self._envelope()
+        shift = -scale if self.log_scale is None else self.log_scale - scale
+        return self._scale_terms(shift.exp()), scale
+
+    def _for_product(self, dtype: torch.dtype | None = None) -> 'BargmannPolyExp':
+        """Reserve half the exponent range for each factor before multiplication or downcasting.
+
+        A small overlap in the trace does not bound interference. Keep the exponent separately
+        so subsequent contractions can cancel it without losing the off-diagonal terms.
+        """
+        # Fock inputs and undisplaced Gaussians have a unit envelope.
+        if not self.nfree or not _any(self.vec_b[..., : self.nfree] != 0):
+            return self
+        scale = self._envelope()
+        shift = -scale if self.log_scale is None else self.log_scale - scale
+        if not _any(-2 * shift < _min_exponent(dtype or scale.dtype)):
+            return self
+        # An existing scale can already include suppression from a partial trace.
+        # Keep that suppression in log space instead of exponentiating it again.
+        shift = shift.clamp_min(0)
+        kernel = self._scale_terms(shift.exp())
+        kernel.log_scale = self._term_scales() - shift
+        return kernel
+
+    def _projector(self, other: 'BargmannPolyExp | None' = None) -> tuple['BargmannPolyExp', torch.Tensor]:
+        """Form the kernel of ``|self><other|`` for kets, by default with ``other=self``.
+
+        The product of two small coefficients can underflow although the contraction multiplies it by
+        a large exponential. Use unit terms and return the logarithms to add to that exponent.
+        """
+        ket, ket_scale = self._unit_terms()
+        bra, bra_scale = (ket, ket_scale) if other is None else other._unit_terms()
+        return ket.tensor_product(bra.conj()), _pair_sums(ket_scale, bra_scale)
+
+    def _density_kernel(self, traced: tuple[int, ...] | list[int] = ()) -> 'BargmannPolyExp':
+        r"""Form :math:`|\psi\rangle\langle\psi|` and trace out the selected modes."""
+        ket = self._for_product()
+        density = ket.tensor_product(ket.conj())
+        if not traced:
+            return density
+        return density.contract([(w, w + self.nfree) for w in traced])
+
+    def _screening_bound(self) -> 'BargmannPolyExp':
+        """Give zero coefficients the largest magnitude when bounding terms for phase-space readout."""
+        coeff_c = self.coeff_c.detach()
+        size = coeff_c.abs().reshape(self.batch_size, self.nlin, -1).amax(-1)
+        shape = (*size.shape, *([1] * len(self.aux_sizes)))
+        largest = size.amax(-1, keepdim=True).expand_as(size).reshape(shape)
+        coeff_c = torch.where((size == 0).reshape(shape), largest + 0j, coeff_c)
+        return BargmannPolyExp._from_tensors(self.mat_a.detach(), self.vec_b.detach(), coeff_c, self.aux_sizes)
+
+    def _scale_terms(self, factor: torch.Tensor) -> 'BargmannPolyExp':
+        """Multiply the terms by factors of shape ``(B, L)``."""
+        coeff_c = self.coeff_c * factor.reshape(*factor.shape, *([1] * len(self.aux_sizes)))
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes)
+
+    def _scaled_exponential(self, exponent: torch.Tensor, prefactor: torch.Tensor) -> 'BargmannPolyExp':
+        """Keep the real exponential separate until the remaining variables are contracted."""
+        shift = exponent.real.detach()
+        kernel = self._scale_terms(torch.exp(exponent - shift) * prefactor)
+        kernel.log_scale = shift
+        return kernel
 
     def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
         """Integrate pairs of free variables with the Bargmann measure.
 
         The remaining free variables keep their relative order.
         """
+        return self._contract(pairs)
+
+    def _contract(self, pairs: list[tuple[int, int]], log_scale: torch.Tensor | None = None) -> 'BargmannPolyExp':
+        """Integrate pairs of free variables, adding ``log_scale`` of shape ``(B, L)`` to the exponents."""
+        kernel, exponent, prefactor = self._integrate(pairs)
+        if log_scale is not None:
+            exponent = exponent + log_scale
+        if self.log_scale is not None and kernel.nfree:
+            return kernel._scaled_exponential(exponent, prefactor)
+        return kernel._scale_terms(torch.exp(exponent) * prefactor)
+
+    def _integrate(self, pairs: list[tuple[int, int]]) -> tuple['BargmannPolyExp', torch.Tensor, torch.Tensor]:
+        """Integrate pairs of free variables, returning the exponents and determinant factors separately."""
         if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
             raise ValueError('Only free variables can be integrated')
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
         vec_b = self.vec_b.reshape(batch * nlin, nvar)
-        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
+        mat_a, vec_b, exponent, prefactor, _ = _contract_exponent(mat_a, vec_b, pairs)
         nkeep = mat_a.shape[-1]
-        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * len(self.aux_sizes)))
-        return BargmannPolyExp._from_tensors(
-            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c, self.aux_sizes
+        kernel = BargmannPolyExp._from_tensors(
+            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), self.coeff_c, self.aux_sizes
         )
+        exponent = exponent.reshape(batch, nlin)
+        if self.log_scale is not None:
+            exponent = exponent + self.log_scale
+        return kernel, exponent, prefactor.reshape(batch, nlin)
 
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
         for j in range(0, self.nlin, width):
             idx = (rows, slice(j, j + width))
-            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes)
+            scale = None if self.log_scale is None else self.log_scale[idx]
+            yield self._from_tensors(self.mat_a[idx], self.vec_b[idx], self.coeff_c[idx], self.aux_sizes, scale)
 
     def _sum_chunks(
-        self, capacity: int, evaluate: Callable[['BargmannPolyExp'], torch.Tensor], *, projector: bool = False
+        self, capacity: int, evaluate: Callable[..., torch.Tensor], *, projector: bool = False
     ) -> torch.Tensor:
-        """Evaluate rows in blocks, forming ket-bra products within each block when computing a ket norm."""
+        """Evaluate rows in blocks, forming ket-bra products within each block when computing a ket norm.
+
+        With ``projector=True``, ``evaluate`` receives the product and its scales from :meth:`_projector`.
+        """
         rows = max(1, capacity // (self.nlin**2 if projector else self.nlin))
         blocks = []
         for i in range(0, self.batch_size, rows):
             batch = slice(i, i + rows)
-            kernels = self._term_blocks(batch, capacity)
             if projector:
                 # Include cross terms in ket-major order. A row wider than the budget splits the bra too.
-                bras = [part.conj() for part in kernels]
+                bras = list(self._term_blocks(batch, capacity))
                 kets = self._term_blocks(batch, max(1, capacity // self.nlin))
-                kernels = (ket.tensor_product(bra) for ket in kets for bra in bras)
-            block = evaluate(next(kernels))
+                kernels = (ket._projector(bra) for ket in kets for bra in bras)
+            else:
+                kernels = ((part,) for part in self._term_blocks(batch, capacity))
+            block = evaluate(*next(kernels))
             for kernel in kernels:
-                block = block + evaluate(kernel)
+                block = block + evaluate(*kernel)
             blocks.append(block)
         return torch.cat(blocks)
 
@@ -362,8 +507,17 @@ class BargmannPolyExp:
             raise ValueError('One positive cutoff is required for each free variable')
         return self._coefficients(cutoffs, (1,) * self.nfree)
 
+    def _materialize_scales(self) -> 'BargmannPolyExp':
+        """Restore scaled coefficients in double precision for recurrences starting at vacuum."""
+        kernel = self.to(device='cpu') if self.device.type == 'mps' else self
+        kernel = kernel.to(dtype=torch.cdouble)
+        return kernel._scale_terms(kernel.log_scale.exp())
+
     def _coefficients(self, cutoffs: tuple[int, ...], free_sizes: tuple[int, ...]) -> torch.Tensor:
         """Read ordinary Fock axes or the total count of a port and contract the auxiliary axes."""
+        if self.log_scale is not None:
+            values = self._materialize_scales()._coefficients(cutoffs, free_sizes)
+            return values.to(self.dtype).to(self.device)
         batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
         bounds = cutoffs + self.aux_shape
         sizes = free_sizes + self.aux_sizes
@@ -396,6 +550,22 @@ class BargmannPolyExp:
             f'BargmannPolyExp(batch={self.batch_size}, nlin={self.nlin}, nfree={self.nfree}, '
             f'aux_shape={self.aux_shape}, dtype={self.dtype})'
         )
+
+
+def _any(mask: torch.Tensor) -> bool:
+    """Check a mask for true entries, including all mapped samples under vmap."""
+    with _validation_values(mask) as (values, _):
+        return bool(values.any())
+
+
+def _pair_sums(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Add per-term values of two factors in the term order of their tensor product."""
+    return (left.unsqueeze(-1) + right.unsqueeze(-2)).flatten(-2)
+
+
+def _min_exponent(dtype: torch.dtype) -> float:
+    """Smallest exponent of a stored coefficient, leaving a range of e^20 for determinants and moments."""
+    return math.log(torch.finfo(dtype).tiny) + 20
 
 
 # State and gate conversions
@@ -711,7 +881,7 @@ def _select_pnr_orders(
     coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
     idx = torch.tensor(perm, device=source.device, dtype=torch.long)
     return BargmannPolyExp._from_tensors(
-        source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c, source.aux_sizes + sizes
+        source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c, source.aux_sizes + sizes, source.log_scale
     )
 
 
@@ -731,6 +901,9 @@ def _total_photon_probabilities(polyexp: BargmannPolyExp, width: int) -> torch.T
     with :math:`p_0=c` and :math:`n p_n=\sum_{k=1}^n g_k p_{n-k}`, where
     :math:`2g_k=\operatorname{tr}(M^k)+k b^T M^{k-1}Jb`. Sum the terms after solving.
     """
+    if polyexp.log_scale is not None:
+        values = _total_photon_probabilities(polyexp._materialize_scales(), width)
+        return values.to(polyexp.mat_a.real.dtype).to(polyexp.device)
     if width == 1:
         # Vacuum substitutes zero in each measured variable. Prior outcomes still act on the auxiliaries.
         aux = slice(polyexp.nfree, None)
@@ -953,6 +1126,9 @@ def _project_threshold(
             torch.cat([traced.vec_b, projected.vec_b], dim=1),
             torch.cat([traced.coeff_c, -projected.coeff_c], dim=1),
             traced.aux_sizes,
+            None
+            if traced.log_scale is None and projected.log_scale is None
+            else torch.cat([traced._term_scales(), projected._term_scales()], dim=1),
         )
         remaining = [wire for wire in remaining if wire not in group]
     return polyexp
@@ -961,8 +1137,8 @@ def _project_threshold(
 # Moment readout
 
 
-def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
-    r"""Get the normally ordered moment generating function of a density kernel.
+def _moment_kernel(polyexp: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
+    r"""Add sources for the normally ordered moment generating function of a density kernel.
 
     Sources are ordered as creation variables ``s`` followed by annihilation
     variables ``t`` for the selected modes. The generating function is
@@ -978,18 +1154,29 @@ def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> Bargma
     The last equality follows here because left annihilation differentiates
     ket variables and right creation differentiates bra variables. Exponentiating
     these derivatives translates the kernel, including its auxiliary-variable
-    couplings. No Fock cutoff is introduced.
+    couplings. No Fock cutoff is introduced. This function returns the integrand,
+    with the sources before the ket and bra variables.
     """
-    nmode, nwire = polyexp.nfree // 2, len(positions)
-    nsource = 2 * nwire
+    nmode, nsource = polyexp.nfree // 2, 2 * len(positions)
     mat_a = functional.pad(polyexp.mat_a, (nsource, 0, nsource, 0))
     selected = [p + nmode for p in positions] + positions
     mat_a[..., :nsource, :nsource] = polyexp.mat_a[..., selected, :][..., selected]
     mat_a[..., :nsource, nsource:] = polyexp.mat_a[..., selected, :]
     mat_a[..., nsource:, :nsource] = polyexp.mat_a[..., selected]
     vec_b = torch.cat([polyexp.vec_b[..., selected], polyexp.vec_b], dim=-1)
-    joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
-    return joint.contract([(nsource + p, nsource + p + nmode) for p in range(nmode)])
+    return BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c, polyexp.aux_sizes)
+
+
+def _moment_generating(
+    polyexp: BargmannPolyExp, positions: list[int], log_scale: torch.Tensor | None = None
+) -> BargmannPolyExp:
+    """Integrate :func:`_moment_kernel` to get the normally ordered moment generating function.
+
+    ``log_scale`` holds the scales of a kernel from :meth:`BargmannPolyExp._projector`.
+    """
+    nmode, nsource = polyexp.nfree // 2, 2 * len(positions)
+    pairs = [(nsource + p, nsource + p + nmode) for p in range(nmode)]
+    return _moment_kernel(polyexp, positions)._contract(pairs, log_scale)
 
 
 def _bargmann_derivative(polyexp: BargmannPolyExp, positions: tuple[int, ...]) -> torch.Tensor:
@@ -1023,6 +1210,21 @@ def _annihilation_means(generating: BargmannPolyExp, wires: list[int] | None = N
     return torch.stack([_bargmann_derivative(generating, (nwire + i,)) for i in selected], dim=-1)
 
 
+def _quadrature_sources(generating: BargmannPolyExp, sources: torch.Tensor, s0: float) -> BargmannPolyExp:
+    """Replace the normally ordered ladder sources with Weyl-ordered quadrature sources."""
+    m = sources.shape[-1]
+    transform = s0 * sources.to(generating.dtype)
+    if generating.naux:
+        transform = torch.block_diag(
+            transform, torch.eye(generating.naux, dtype=generating.dtype, device=generating.device)
+        )
+    mat_a = transform.mT @ generating.mat_a @ transform
+    order = torch.diag((torch.arange(mat_a.shape[-1], device=mat_a.device) < m).to(mat_a.dtype))
+    return BargmannPolyExp._from_tensors(
+        mat_a + s0**2 * order, generating.vec_b @ transform, generating.coeff_c, generating.aux_sizes
+    )
+
+
 def _homodyne_moments(
     generating: BargmannPolyExp,
     angles: torch.Tensor,
@@ -1045,25 +1247,18 @@ def _homodyne_moments(
     Auxiliary variables and their derivative coefficients retain their original order.
     Centering multiplies this function by :math:`e^{-u^T\langle q\rangle}` using the mean of the whole state.
     """
-    nwire = angles.numel()
-    scale = dqp.hbar**0.5 / (2 * dqp.kappa)
-    phase = scale * torch.exp(1j * angles)
+    scale = _vacuum_std()
+    phase = torch.exp(1j * angles)
     sources = torch.cat([phase.diag(), phase.conj().diag()])
-    if generating.naux:
-        aux = torch.eye(generating.naux, device=phase.device, dtype=phase.dtype)
-        sources = torch.block_diag(sources, aux)
-    mat_a = sources.mT @ generating.mat_a @ sources
-    mat_a.diagonal(dim1=-2, dim2=-1)[..., :nwire] += scale**2
-    vec_b = generating.vec_b @ sources
+    projected = _quadrature_sources(generating, sources, scale)
     if centered:
-        first = 2 * (_annihilation_means(generating) * phase.conj()).real
+        first = 2 * (_annihilation_means(generating) * (scale * phase.conj())).real
         denominator = torch.where(weight == 0, torch.ones_like(weight), weight)
         mean = first / denominator[:, None]
-        vec_b = vec_b - functional.pad(mean[:, None, :], (0, generating.naux))
+        projected.vec_b = projected.vec_b - functional.pad(mean[:, None, :], (0, generating.naux))
     if not generating.naux:
-        moments = wick_moments(mat_a, vec_b, powers) * generating.coeff_c.unsqueeze(-1)
+        moments = wick_moments(projected.mat_a, projected.vec_b, powers) * projected.coeff_c.unsqueeze(-1)
         return moments.sum(1).real
-    projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c, generating.aux_sizes)
     indices = [tuple(i for i, n in enumerate(row) for _ in range(n)) for row in powers]
     return torch.stack([_bargmann_derivative(projected, term) for term in indices], dim=-1).real
 
@@ -1188,6 +1383,625 @@ def _photon_number_moments(
     return combine_factorial_moments(
         fmap, powers, w_eval, normal_ordered=normal_ordered, centered=centered, normalize=normalize
     ).to(out_dtype)
+
+
+# Phase-space readout
+
+# A block of pairs below this size is evaluated without looking for negligible terms.
+_MIN_SCREENED_TERMS = 1024
+# Orders contracted together. A block balances the working memory and the size of the matrix products.
+_ORDER_BLOCK = 32
+
+
+def _quadrature_density(
+    kernel: BargmannPolyExp, den_mat: bool, wire: int, phi: Any, grid: torch.Tensor
+) -> torch.Tensor:
+    r"""Evaluate the density of :math:`x\cos\phi+p\sin\phi` in one mode, with shape ``(batch, len(grid))``."""
+    phi = torch.as_tensor(phi, dtype=grid.dtype, device=grid.device).reshape(())
+    # Older Metal kernels give incorrect complex gradients even when the density is accurate.
+    if kernel.device.type == 'mps' and _needs_complex_grad(kernel, phi):
+        cpu = kernel.to(device='cpu').to(dtype=torch.cdouble)
+        return _quadrature_density(cpu, den_mat, wire, phi.cpu().double(), grid.cpu().double()).float().to(grid.device)
+    phase = torch.exp(1j * phi)
+    if not den_mat and kernel.nfree == 1:
+        return _pure_density(kernel, phase, grid)
+    sources = torch.stack([phase, phase.conj()]).unsqueeze(-1)
+    if kernel.naux:
+        # Stable polynomial coefficients also need the conjugate quadrature, which is integrated out.
+        sources = torch.cat([sources, sources * torch.tensor([[1j], [-1j]], device=grid.device)], dim=-1)
+    return _phase_space_sum(kernel, den_mat, wire, sources, (grid,))
+
+
+def _wigner_function(
+    kernel: BargmannPolyExp, den_mat: bool, wire: int, xvec: torch.Tensor, pvec: torch.Tensor
+) -> torch.Tensor:
+    r"""Evaluate the Wigner function of one mode, with shape ``(batch, len(xvec), len(pvec))``.
+
+    Quadratures follow :math:`\hat x=s_0(\hat a+\hat a^\dagger)` and :math:`\hat p=-is_0(\hat a-\hat a^\dagger)` with
+    :math:`s_0=\sqrt\hbar/(2\kappa)`, so :math:`s_0^2` is the vacuum variance.
+
+    **Generating function.** For the selected quadratures :math:`r`, sources :math:`h` give for each kernel term
+
+    .. math::
+
+        \operatorname{Tr}(\rho\,e^{h^T\hat r}) = c\,e^{E}
+            \exp\!\left(\tfrac12h^TVh+(\mu+Cy)^Th+\tfrac12y^TA_{yy}y+b_y^Ty\right),
+
+    where :math:`y` are the auxiliary derivative variables. The exponential of the operator sum is Weyl ordered.
+    Setting :math:`h=iw` and inverting the Fourier transform gives the Wigner function for :math:`r=(x,p)`,
+    and the probability density for one quadrature :math:`r=x\cos\phi+p\sin\phi`. Each term is
+    :math:`c\,e^{E}\mathcal N(r;\mu+Cy,V)` with a complex mean and covariance.
+
+    **Auxiliary derivatives.** With :math:`\delta=r-\mu`, :math:`P=V^{-1}` and :math:`D=PC`, the
+    dependence on :math:`y` is
+    :math:`\exp(\delta^TDy+\tfrac12y^T(A_{yy}-C^TPC)y+b_y^Ty)`. For any scales :math:`\nu_j`,
+
+    .. math::
+
+        e^{\delta_jd_j} = e^{\nu_j^2d_j^2/2}\sum_a\frac{\mathrm{He}_a(\delta_j/\nu_j)}{\sqrt{a!}}
+            \frac{(\nu_jd_j)^a}{\sqrt{a!}},
+
+    so the :math:`y` derivatives reduce to one set of coefficients per term, independent of the grid.
+    The scale :math:`\nu_j^2=1/(2\operatorname{Re}P_{jj})` turns the polynomials times the Gaussian into orthonormal
+    Hermite functions, whose coefficients are bounded by the norm of the Wigner function.
+
+    **Stable coefficients.** For a Fock state :math:`\ket n`, applying the derivatives along :math:`x` and
+    :math:`p` in turn produces intermediate values of order :math:`2^n`. Each direction mixes the ket and bra
+    variables. The combinations :math:`x\pm ip` separate them, as for the Laguerre functions of the matrix
+    elements :math:`\ket m\bra n`. We form the coefficients for :math:`x\pm ip` and map them to :math:`(x,p)`
+    by one orthogonal matrix for each total order. The density of one quadrature uses the same coefficients
+    and integrates the conjugate quadrature analytically.
+
+    **Exponents.** The coefficient, the overlap of ket and bra and the interference of distant peaks contribute large
+    exponents of both signs. Their sum is bounded, so it is formed before taking the exponential.
+    """
+    # Interference exponents can cancel by hundreds of units. Prepare the Gaussian
+    # factors in double precision, retaining the separable grid product on Metal.
+    if kernel.device.type == 'mps' and (kernel.log_scale is not None or _needs_complex_grad(kernel)):
+        kernel = kernel.to(device='cpu').to(dtype=torch.cdouble)
+    sources = torch.tensor([[1, 1j], [1, -1j]], dtype=kernel.dtype, device=kernel.device)
+    return _phase_space_sum(kernel, den_mat, wire, sources, (xvec, pvec))
+
+
+def _pure_density(kernel: BargmannPolyExp, phase: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    r"""Square the wavefunction of a one-mode ket, using one term per peak instead of ket-bra pairs.
+
+    The Laplace transform :math:`\int dq\,e^{hq}\langle q_\phi|\bar w\rangle` of an unnormalized coherent state is
+
+    .. math::
+
+        (2\pi s_0^2)^{-1/4}\sqrt{4\pi s_0^2}\,
+        \exp\!\left(s_0^2h^2+2s_0h\,e^{-i\phi}w+\tfrac12e^{-2i\phi}w^2\right).
+
+    Contracting :math:`w` with the ket gives the same form of generating function as for a density.
+    """
+    s0, rounding = _vacuum_std(), []
+    ket, scale = kernel._unit_terms()
+    turn = phase.conj()
+    rows = torch.stack([turn**2, 2 * s0 * turn, 2 * s0 * turn, 2 * s0**2 + 0 * turn])
+    projection = BargmannPolyExp._from_tensors(
+        rows.reshape(1, 1, 2, 2),
+        rows.new_zeros(1, 1, 2),
+        rows.new_full((1, 1), (2 * math.pi * s0**2) ** -0.25 * math.sqrt(4 * math.pi) * s0),
+    )
+
+    def amplitude(index: torch.Tensor) -> torch.Tensor:
+        # Free variables are the ket variable, w and the source, followed by the auxiliaries.
+        joint = _select_terms(ket, index).tensor_product(projection)
+        terms = _GaussianTerms(*joint._integrate([(0, 1)]), scale[:, index], rounding)
+        return torch.view_as_real(terms.evaluate((grid,), real=False))
+
+    index, inputs = torch.arange(ket.nlin, device=grid.device), (ket.mat_a, ket.vec_b, ket.coeff_c, phase)
+    values = _sum_blocks(amplitude, index, _block_size(ket, True, (grid,)), inputs)
+    _check_rounding(rounding)
+    return values.square().sum(-1)
+
+
+def _phase_space_sum(
+    kernel: BargmannPolyExp, den_mat: bool, wire: int, sources: torch.Tensor, grids: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    """Sum the phase-space Gaussians of a density kernel, or of all ket-bra pairs of a ket."""
+    if den_mat:
+        nmode, terms = kernel.nfree // 2, kernel.nlin
+        # Separate the size of each stored coefficient. Do not rescale an exact zero, so that a lost coefficient
+        # with a large exponent gives a nonfinite value.
+        size = kernel.coeff_c.detach().abs().reshape(kernel.batch_size, terms, -1).amax(-1)
+        zero = size == 0
+        size = size.clamp_min(torch.finfo(size.dtype).tiny).masked_fill(zero, 1)
+        unit, scale = kernel._scale_terms(1 / size), size.log()
+        if kernel.log_scale is not None:
+            scale = scale + kernel.log_scale
+        index = torch.arange(terms, device=kernel.device)
+
+        def take(index: torch.Tensor, source: BargmannPolyExp) -> tuple[BargmannPolyExp, torch.Tensor]:
+            return _select_terms(source, index), scale[:, index]
+    else:
+        nmode, terms, zero = kernel.nfree, kernel.nlin, None
+        unit, scale = kernel._unit_terms()
+        # Conjugate pairs have equal real parts.
+        rows, columns = torch.triu_indices(terms, terms, device=kernel.device)
+        index = rows * terms + columns
+
+        def take(index: torch.Tensor, source: BargmannPolyExp) -> tuple[BargmannPolyExp, torch.Tensor]:
+            left, right = index // terms, index % terms
+            ket, bra = _select_terms(source, left), _select_terms(source, right)
+            shape = (ket.batch_size, len(index))
+            # Pair the terms along the batch axis instead of forming their outer product.
+            pairs = _regroup_terms(ket, (-1, 1)).tensor_product(_regroup_terms(bra, (-1, 1)).conj())
+            pairs = _regroup_terms(pairs, shape)._scale_terms(torch.where(left == right, 1, 2).expand(shape))
+            return pairs, scale[:, left] + scale[:, right]
+
+    s0, rounding = _vacuum_std(), []
+
+    def gaussians(index: torch.Tensor, source: BargmannPolyExp) -> '_GaussianTerms':
+        density, log_scale = take(index, source)
+        moment = _moment_kernel(density, [wire])
+        generating, exponent, prefactor = moment._integrate([(2 + j, 2 + j + nmode) for j in range(nmode)])
+        return _GaussianTerms(_quadrature_sources(generating, sources, s0), exponent, prefactor, log_scale, rounding)
+
+    def density(index: torch.Tensor) -> torch.Tensor:
+        return gaussians(index, unit).evaluate(grids)
+
+    block, silent = _block_size(kernel, den_mat, grids), None
+    if len(index) > _MIN_SCREENED_TERMS and not kernel.naux:
+        index, silent = _screen_terms(gaussians, unit, index, zero, _block_size(kernel, den_mat, ()))
+    inputs = (kernel.mat_a, kernel.vec_b, kernel.coeff_c, sources)
+    values = _sum_blocks(density, index, block, inputs)
+    if silent is not None and len(silent) and _tracks_derivatives(kernel.coeff_c):
+        # Terms with zero coefficients add exact zeros to the values, but not to the derivatives.
+        values = values + _sum_blocks(density, silent, block, inputs)
+    _check_rounding(rounding)
+    return values
+
+
+def _check_rounding(rounding: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    """Reject polynomial coefficients whose cancellation leaves fewer than about six digits."""
+    if not rounding:
+        return
+    error, size = (torch.stack(x) for x in zip(*rounding, strict=True))
+    with _validation_values(error.sum(0) - 1e-6 * size.amax(0)) as (excess, _):
+        if bool((excess > 0).any()):
+            raise ValueError(
+                'The interference of many photons in several modes cancels to less than about six digits in '
+                'double precision, so the phase-space values would be unreliable'
+            )
+
+
+def _needs_complex_grad(kernel: BargmannPolyExp, *extra: torch.Tensor) -> bool:
+    return any(_tracks_derivatives(t) for t in (kernel.mat_a, kernel.vec_b, kernel.coeff_c, *extra))
+
+
+def _tracks_derivatives(tensor: torch.Tensor) -> bool:
+    """Whether reverse-mode, forward-mode or functorch derivatives may pass through a tensor."""
+    return (
+        (torch.is_grad_enabled() and tensor.requires_grad)
+        or forward_ad._current_level >= 0
+        or torch._C._functorch.maybe_current_level() is not None
+    )
+
+
+def _screen_terms(
+    gaussians: Callable, unit: BargmannPolyExp, index: torch.Tensor, zero: torch.Tensor | None, block: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select the terms that can change the sum in floating-point arithmetic.
+
+    Each term is bounded by its largest magnitude over all of phase space. The bounds of all removed terms add up
+    to less than 1e-2 of the relative rounding error of the largest term. A ket term with a zero coefficient uses
+    the largest coefficient to protect its derivative. Such a scale is unknown for a density kernel, so its terms with
+    zero coefficients are returned separately.
+    """
+    source = unit._screening_bound()
+    with torch.no_grad():
+        bounds = []
+        for part in index.split(block):
+            with _validation_values(gaussians(part, source).bound()) as (values, _):
+                bounds.append(values.reshape(-1, len(part)))
+        bounds = torch.cat(bounds, dim=-1)
+        finite = torch.isfinite(bounds)
+        if zero is None:
+            silent = torch.zeros_like(finite)
+        else:
+            with _validation_values(zero) as (values, _):
+                silent = values.reshape(-1, len(index)).expand_as(finite)
+        largest = bounds.masked_fill(~finite | silent, 0).amax(-1, keepdim=True)
+        threshold = 1e-2 * torch.finfo(bounds.dtype).eps / len(index) * largest
+        # A nonfinite term must reach the final check.
+        silent = (silent & finite).all(0)
+        negligible = (bounds <= threshold).all(0)
+    return index[~(negligible | silent)], index[silent]
+
+
+def _sum_blocks(evaluate: Callable, index: torch.Tensor, block: int, inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """Add blocks of terms. If the inputs carry gradients, recompute a block in the backward pass.
+
+    Otherwise the graph would store the grid tensors of all blocks.
+    """
+    blocks = index.split(block)
+    if len(blocks) == 1:
+        return evaluate(index)
+    recompute = (
+        torch.is_grad_enabled()
+        and any(x.requires_grad for x in inputs)
+        and torch._C._functorch.maybe_current_level() is None
+    )
+    total = None
+    for part in blocks:
+        if recompute:
+            value = checkpoint(evaluate, part, use_reentrant=False, preserve_rng_state=False)
+        else:
+            value = evaluate(part)
+        total = value if total is None else total + value
+    return total
+
+
+def _block_size(kernel: BargmannPolyExp, den_mat: bool, grids: tuple[torch.Tensor, ...]) -> int:
+    """Number of terms whose kernels, polynomials and one-dimensional grid factors fit the chunk target."""
+    sides = 1 if den_mat else 2
+    degree, orders = sides * _polynomial_degree(kernel), math.prod(kernel.aux_shape) ** sides
+    elements = 4 * (sides * kernel.nvar + 2) ** 2 + 8 * (degree + 1) * sum(len(grid) for grid in grids)
+    elements += 4 * orders * (degree + 1 if degree else 1)
+    return _chunk_capacity(kernel.device, elements * kernel.batch_size * kernel.dtype.itemsize)
+
+
+def _vacuum_std() -> float:
+    """Standard deviation of a vacuum quadrature in the current units."""
+    return dqp.hbar**0.5 / (2 * dqp.kappa)
+
+
+def _polynomial_degree(kernel: BargmannPolyExp) -> int:
+    """Total number of auxiliary derivatives. A total count differentiates a ket and a bra variable each time."""
+    return sum((n - 1) * (1 if size == 1 else 2) for n, size in zip(kernel.aux_shape, kernel.aux_sizes, strict=True))
+
+
+def _select_terms(kernel: BargmannPolyExp, index: torch.Tensor) -> BargmannPolyExp:
+    """Gather terms of a superposition."""
+    tensors = (x[:, index] for x in (kernel.mat_a, kernel.vec_b, kernel.coeff_c))
+    return BargmannPolyExp._from_tensors(*tensors, kernel.aux_sizes)
+
+
+def _regroup_terms(kernel: BargmannPolyExp, shape: tuple[int, int]) -> BargmannPolyExp:
+    """Reshape the batch and superposition axes."""
+    tensors = (x.reshape(*shape, *x.shape[2:]) for x in (kernel.mat_a, kernel.vec_b, kernel.coeff_c))
+    return BargmannPolyExp._from_tensors(*tensors, kernel.aux_sizes)
+
+
+def _hermite_functions(argument: torch.Tensor, exponent: torch.Tensor, size: int) -> torch.Tensor:
+    r"""Multiply :math:`\mathrm{He}_a(z)/\sqrt{a!}` by a Gaussian factor and stack the orders after two leading axes."""
+    if argument.device.type == 'mps' and size > _ORDER_BLOCK:
+        # Metal flushes exp(-90) to zero even where higher Hermite orders contribute.
+        # Apply a fraction of the Gaussian decay per block to balance polynomial growth.
+        # Restore the rest on output, keeping both seeds at the same scale.
+        decay = (-exponent.real.detach()).clamp_min(0) / size
+        shift = decay * (size - _ORDER_BLOCK)
+        prev, curr = torch.zeros_like(argument), torch.exp(exponent + shift)
+        blocks = []
+        for start in range(0, size, _ORDER_BLOCK):
+            block = []
+            for a in range(start, min(start + _ORDER_BLOCK, size)):
+                block.append(curr)
+                prev, curr = curr, (argument * curr - math.sqrt(a) * prev) / math.sqrt(a + 1)
+            blocks.append(torch.stack(block, dim=2) * torch.exp(-shift).unsqueeze(2))
+            next_shift = decay * max(size - start - 2 * _ORDER_BLOCK, 0)
+            step = torch.exp(next_shift - shift)
+            prev, curr, shift = prev * step, curr * step, next_shift
+        return torch.cat(blocks, dim=2)
+    factor = torch.exp(exponent)
+    values = [factor]
+    if size > 1:
+        values.append(argument * factor)
+    for a in range(1, size - 1):
+        values.append((argument * values[a] - math.sqrt(a) * values[a - 1]) / math.sqrt(a + 1))
+    return torch.stack(values, dim=2)
+
+
+def _contract_orders(
+    source: torch.Tensor, scaled: torch.Tensor, values: torch.Tensor, size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contract the auxiliaries with a Gaussian times all orders of one or two linear forms.
+
+    Multiplying the Gaussian by a linear form raises its coefficient tensor, which equals lowering the
+    coefficients of the state. With two forms, raise one side and lower the other before one contraction.
+
+    Returns:
+        The coefficients and an estimate of the norm of their rounding errors for each term. Several
+        auxiliaries that couple to the same quadrature can give large contributions with opposite signs, so
+        the estimate follows the same steps with the magnitudes of all contributions.
+    """
+    batch, m = scaled.shape[:2]
+    # Stacking the raised tensors briefly needs two copies. Magnitudes take half the space of complex values.
+    _kernel_capacity(source, 0, (3 * size + 3 * _ORDER_BLOCK) * source[0].numel() * source.element_size())
+    absolute = scaled.detach().abs()
+    raised, raised_size = [values], [values.detach().abs()]
+    for a in range(1, size if m == 2 else 1):
+        raised.append(_shift_axes(raised[-1], scaled[:, 0], 1) / math.sqrt(a))
+        raised_size.append(_shift_axes(raised_size[-1], absolute[:, 0], 1) / math.sqrt(a))
+    raised = torch.stack(raised, dim=1).reshape(batch, len(raised), -1)
+    raised_size = torch.stack(raised_size, dim=1).reshape(raised.shape)
+    level, level_size, blocks, error = source, source.detach().abs(), [], 0
+    for start in range(0, size, _ORDER_BLOCK):
+        lowered, lowered_size = [], []
+        for b in range(start, min(start + _ORDER_BLOCK, size)):
+            if b:
+                level = _shift_axes(level, scaled[:, m - 1], -1) / math.sqrt(b)
+                level_size = _shift_axes(level_size, absolute[:, m - 1], -1) / math.sqrt(b)
+            lowered.append(level)
+            lowered_size.append(level_size)
+        lowered = torch.stack(lowered, dim=1).reshape(batch, len(lowered), -1)
+        lowered_size = torch.stack(lowered_size, dim=1).reshape(lowered.shape)
+        blocks.append(raised @ lowered.mT)
+        error = error + (raised_size @ lowered_size.mT).square().sum((-1, -2))
+    result = torch.cat(blocks, dim=-1)
+    error = torch.finfo(error.dtype).eps * error.sqrt()
+    return result if m == 2 else result.squeeze(1), error
+
+
+@lru_cache(maxsize=256)
+@torch.inference_mode(False)
+def _order_rotation(total: int) -> torch.Tensor:
+    r"""Map orders :math:`(m,n)` of :math:`(x+y)/\sqrt2` and :math:`(x-y)/\sqrt2` to orders of :math:`x` and :math:`y`.
+
+    Normalized monomials of one total order transform like the states of a balanced beam splitter,
+    so the matrix is orthogonal.
+    """
+    order = torch.arange(total, dtype=torch.double)
+    step = torch.sqrt((order + 1) * (total - order)) * math.pi / 4
+    generator = torch.diag(step, -1) - torch.diag(step, 1)
+    sign = 1 - 2 * (torch.arange(total, -1, -1, dtype=torch.double) % 2)
+    return torch.linalg.matrix_exp(-generator) * sign
+
+
+def _rotate_orders(coeff: torch.Tensor) -> torch.Tensor:
+    """Transform coefficients for x + ip and x - ip to the orders of x and p at each total order."""
+    size = coeff.shape[-1]
+    source, targets, blocks = coeff.flatten(1), [], []
+    for total in range(size):
+        first = torch.arange(total + 1, device=coeff.device)
+        targets.append(first * size + total - first)
+        phase = torch.tensor([(1, -1j, -1, 1j)[b % 4] for b in range(total, -1, -1)], device=coeff.device)
+        matrix = _order_rotation(total).to(coeff.real).mT * phase
+        blocks.append(source[:, targets[-1]] @ matrix.to(coeff.dtype))
+    return torch.zeros_like(source).index_copy(1, torch.cat(targets), torch.cat(blocks, dim=1)).reshape(coeff.shape)
+
+
+def _shift_axes(tensor: torch.Tensor, weights: torch.Tensor, step: int) -> torch.Tensor:
+    r"""Apply a linear form of ladder operators to normalized coefficients on the auxiliary axes.
+
+    Lowering maps :math:`c_k` to :math:`\sum_jw_j\sqrt{k_j+1}\,c_{k+e_j}` for ``step=-1``. Raising maps it to
+    :math:`\sum_jw_j\sqrt{k_j}\,c_{k-e_j}` for ``step=1`` and drops orders outside the tensor.
+    """
+    total = 0
+    for j in range(weights.shape[-1]):
+        axis, size = j + 1, tensor.shape[j + 1]
+        weight = weights[:, j, None] * torch.arange(1, size, dtype=weights.real.dtype, device=weights.device).sqrt()
+        weight = weight.reshape(len(weights), *([1] * j), size - 1, *([1] * (tensor.ndim - axis - 1)))
+        term = tensor.narrow(axis, 1 if step < 0 else 0, size - 1) * weight
+        edge = torch.zeros_like(tensor.narrow(axis, 0, 1))
+        total = total + torch.cat([term, edge] if step < 0 else [edge, term], dim=axis)
+    return total
+
+
+class _GaussianTerms:
+    """Phase-space Gaussians times polynomials, obtained from generating functions with one or two sources."""
+
+    def __init__(
+        self,
+        generating: BargmannPolyExp,
+        exponent: torch.Tensor,
+        prefactor: torch.Tensor,
+        log_scale: torch.Tensor,
+        rounding: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> None:
+        self.generating = generating
+        m = self.dim = generating.nfree
+        cov = generating.mat_a[..., :m, :m]
+        self.mean = generating.vec_b[..., :m]
+        # The real part of each covariance is positive. Successive pivots keep every square root on its analytic branch.
+        pivot = cov[..., 0, 0]
+        root = torch.sqrt(pivot)
+        if m == 1:
+            self.precision = (1 / pivot).unsqueeze(-1)
+            self.cross = None
+        else:
+            slope = cov[..., 0, 1] / pivot
+            schur = cov[..., 1, 1] - slope * cov[..., 0, 1]
+            root = root * torch.sqrt(schur)
+            self.precision = torch.stack([1 / pivot + slope**2 / schur, 1 / schur], dim=-1)
+            self.cross = -slope / schur
+        self.prefactor = prefactor / ((2 * math.pi) ** (m / 2) * root)
+        self.exponent = exponent + log_scale
+        self.rounding = rounding
+
+    def _record_rounding(self, coeff: torch.Tensor, error: torch.Tensor) -> None:
+        """Store the summed error estimate of a block of terms and the size of its largest term."""
+        weight = (self.prefactor.detach().abs() * torch.exp(self.exponent.detach().real + self._joint_peak())).flatten()
+        size = weight * coeff.detach().abs().square().flatten(1).sum(-1).sqrt()
+        shape = self.exponent.shape
+        self.rounding.append(((weight * error).reshape(shape).sum(-1), size.reshape(shape).amax(-1)))
+
+    def _peak_exponents(self) -> torch.Tensor:
+        """Largest real exponent of each one-dimensional Gaussian, which is nonzero for a complex mean."""
+        return self._real_peak(self.precision, self.mean)
+
+    @staticmethod
+    def _real_peak(precision: torch.Tensor, mean: torch.Tensor) -> torch.Tensor:
+        """Maximize the real part of a one-dimensional exponent over real arguments."""
+        precision, mean = precision.detach(), mean.detach()
+        linear = (precision * mean).real
+        return linear**2 / (2 * precision.real) - (precision * mean**2).real / 2
+
+    def _joint_peak(self) -> torch.Tensor:
+        """Largest real exponent of each Gaussian over all of phase space."""
+        if self.cross is None:
+            return self._peak_exponents()[..., 0]
+        precision, cross, mean = (x.detach() for x in (self.precision, self.cross, self.mean))
+        (px, pp), (mx, mp) = precision.unbind(-1), mean.unbind(-1)
+        vx, vp = (px * mx + cross * mp).real, (cross * mx + pp * mp).real
+        det = px.real * pp.real - cross.real**2
+        peak = (pp.real * vx**2 - 2 * cross.real * vx * vp + px.real * vp**2) / (2 * det)
+        return peak - (px * mx**2 + 2 * cross * mx * mp + pp * mp**2).real / 2
+
+    def bound(self) -> torch.Tensor:
+        """Largest magnitude of each Gaussian term over all of phase space."""
+        size = self.generating.coeff_c.abs() * self.prefactor.abs()
+        return size * torch.exp(self.exponent.real + self._joint_peak())
+
+    def evaluate(self, grids: tuple[torch.Tensor, ...], real: bool = True) -> torch.Tensor:
+        """Sum all terms on the product grid. A Hermitian kernel only needs the real part."""
+        if len(grids) < self.dim:
+            return self._evaluate_projection(grids[0])
+        target = grids[0]
+        if self.mean.device != target.device:
+            grids = tuple(grid.cpu().double() for grid in grids)
+        offsets = [grid - self.mean[..., j, None] for j, grid in enumerate(grids)]
+        if self.cross is not None and not self._is_separable():
+            return self._evaluate_joint(offsets).to(target.dtype).to(target.device)
+        # A quadratic phase makes the precision complex, while the Hermite functions follow the envelope.
+        root = torch.sqrt(self.precision.real)
+        coeff = self._hermite_coefficients(torch.diag_embed(root + 0j))
+        peaks = self._peak_exponents()
+        factors = [
+            _hermite_functions(
+                math.sqrt(2) * offset * root[..., j, None],
+                -self.precision[..., j, None] * offset**2 / 2 - peaks[..., j, None],
+                coeff.shape[-1],
+            )
+            for j, offset in enumerate(offsets)
+        ]
+        weight = self.prefactor * torch.exp(self.exponent + peaks.sum(-1))
+        coeff = coeff * weight.reshape(*weight.shape, *([1] * self.dim))
+        if self.dim == 1:
+            value = torch.einsum('bla,blax->bx', coeff, factors[0])
+            return value.real if real else value
+        left, right = factors[0], torch.einsum('blac,blcp->blap', coeff, factors[1])
+        # exp(-u) with u = cross * x * p below 1e-5. The quadratic terms also carry its derivatives when cross is zero.
+        x, p = offsets[0].unsqueeze(2), offsets[1].unsqueeze(2)
+        step = -self.cross[..., None, None] * x
+        left = torch.cat([left, left * step, left * step**2 / 2], dim=2).flatten(1, 2)
+        right = torch.cat([right, right * p, right * p**2], dim=2).flatten(1, 2)
+        # The real part of a complex matrix product takes two real products.
+        left, right = torch.cat([left.real, -left.imag], dim=1), torch.cat([right.real, right.imag], dim=1)
+        if left.device != target.device:
+            left, right = left.float().to(target.device), right.float().to(target.device)
+        return left.mT @ right
+
+    def _is_separable(self) -> bool:
+        """Whether the correlation of x and p is negligible wherever a term is above the rounding error."""
+        reach = self.mean.detach().imag.abs() + 9 / self.precision.detach().real.sqrt()
+        with _validation_values(self.cross.detach().abs() * reach.prod(-1)) as (values, _):
+            return bool((values < 1e-5).all())
+
+    def _whitening(self) -> torch.Tensor:
+        """Triangular root of the precision, whose first coordinate is independent of the second quadrature."""
+        px, pp = self.precision.unbind(-1)
+        root = torch.sqrt(pp)
+        first = torch.stack([torch.sqrt(px - self.cross**2 / pp), torch.zeros_like(root)], -1)
+        return torch.stack([first, torch.stack([self.cross / root, root], -1)], -2)
+
+    def _evaluate_projection(self, grid: torch.Tensor) -> torch.Tensor:
+        r"""Integrate the second quadrature of all terms analytically.
+
+        In whitened coordinates only the factor of the second Hermite function remains,
+
+        .. math::
+
+            \int\frac{d\xi}{\sqrt{2\pi}}\frac{\mathrm{He}_b(\sqrt2\xi)}{\sqrt{b!}}e^{-\xi^2/2}
+                = \sqrt{\binom{b}{b/2}2^{-b}}
+
+        for even :math:`b`, and zero for odd :math:`b`.
+        """
+        root = self._whitening()
+        coeff = self._hermite_coefficients(root)
+        size = coeff.shape[-1]
+        integrals = [0.0 if b % 2 else math.sqrt(math.comb(b, b // 2) / 2**b) for b in range(size)]
+        coeff = coeff @ torch.tensor(integrals, dtype=coeff.dtype, device=coeff.device)
+        root = root[..., 0, 0]
+        peak = self._real_peak(root**2, self.mean[..., 0])
+        z = root.unsqueeze(-1) * (grid - self.mean[..., 0, None])
+        values = _hermite_functions(math.sqrt(2) * z, -(z**2) / 2 - peak.unsqueeze(-1), size)
+        # The Gaussian normalization of the integrated quadrature.
+        weight = self.prefactor * torch.exp(self.exponent + peak) * math.sqrt(2 * math.pi)
+        weight = weight / torch.sqrt(self.precision[..., 1])
+        return torch.einsum('bl,bla,blax->bx', weight, coeff, values).real
+
+    def _evaluate_joint(self, offsets: list[torch.Tensor]) -> torch.Tensor:
+        """Evaluate correlated Gaussians on the two-dimensional grid in small groups of terms."""
+        x, p = offsets
+        root = self._whitening()
+        coeff = self._hermite_coefficients(root)
+        orders = coeff.shape[-1]
+        size = (4 + 2 * orders) * x.shape[-1] * p.shape[-1] * len(x) * x.dtype.itemsize
+
+        def block(index: torch.Tensor) -> torch.Tensor:
+            dx, dp = x[:, index, :, None], p[:, index, None, :]
+            r00, r10, r11 = (root[:, index, i, j, None, None] for i, j in ((0, 0), (1, 0), (1, 1)))
+            u, v = r00 * dx, r10 * dx + r11 * dp
+            exponent = self.exponent[:, index, None, None] - (u**2 + v**2) / 2
+            weight = coeff[:, index] * self.prefactor[:, index, None, None]
+            if orders == 1:
+                return (torch.exp(exponent) * weight).sum(1).real
+            left = _hermite_functions(math.sqrt(2) * u, torch.zeros_like(u), orders)[..., 0]
+            right = _hermite_functions(math.sqrt(2) * v, exponent, orders)
+            return torch.einsum('blax,blac,blcxp->bxp', left, weight, right).real
+
+        index = torch.arange(x.shape[1], device=x.device)
+        inputs = (self.precision, self.mean, self.exponent, coeff)
+        return _sum_blocks(block, index, _chunk_capacity(x.device, size), inputs)
+
+    def _hermite_coefficients(self, root: torch.Tensor) -> torch.Tensor:
+        r"""Coefficients of the normalized Hermite polynomials of each term, with one axis per quadrature.
+
+        The polynomials have the arguments :math:`\sqrt2\,\mathrm{root}\,\delta`. The expansion is exact for any lower
+        triangular root and free of large cancellations when :math:`\mathrm{root}^T\mathrm{root}` is close to the real
+        part of :math:`P`.
+        """
+        generating, m = self.generating, self.dim
+        batch, nlin = generating.batch_size, generating.nlin
+        if not generating.naux:
+            return generating.coeff_c.reshape(batch, nlin, *([1] * m))
+        coupling = generating.mat_a[..., :m, m:]
+        precision = torch.diag_embed(self.precision)
+        if self.cross is not None:
+            swap = precision.new_tensor([[0, 1], [1, 0]])
+            precision = precision + self.cross[..., None, None] * swap
+        slope = precision @ coupling
+        if root.device.type == 'mps':
+            # The root has just one or two rows. Avoid complex triangular solves on MPS.
+            last = slope[..., -1, :] / root[..., -1, -1, None]
+            scaled = last.unsqueeze(-2)
+            if m == 2:
+                first = (slope[..., 0, :] - root[..., 1, 0, None] * last) / root[..., 0, 0, None]
+                scaled = torch.stack([first, last], -2)
+            scaled = scaled / math.sqrt(2)
+        else:
+            scaled = torch.linalg.solve_triangular(root.mT, slope, upper=True) / math.sqrt(2)
+        aux = generating.mat_a[..., m:, m:] - coupling.mT @ slope + scaled.mT @ scaled
+        linear = generating.vec_b[..., m:]
+        size = _polynomial_degree(generating) + 1
+        if m == 2:
+            # Derivatives along x + ip and x - ip keep the ket and bra variables apart.
+            x, p = scaled.unbind(-2)
+            scaled = torch.stack([x + 1j * p, x - 1j * p], dim=-2) / math.sqrt(2)
+        if generating.naux > len(generating.aux_shape):
+            # A total count couples a block of variables, so expand it together with the polynomial orders.
+            zero = scaled.new_zeros(batch, nlin, m, m)
+            mat_a = torch.cat([torch.cat([zero, scaled], -1), torch.cat([scaled.mT, aux], -1)], -2)
+            vec_b = torch.cat([torch.zeros_like(self.mean), linear], -1)
+            terms = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c, generating.aux_sizes)
+            coeff = _regroup_terms(terms, (-1, 1))._coefficients((size,) * m, (1,) * m)
+        else:
+            shape = generating.aux_shape
+            values = _fock_coefficients(
+                aux.reshape(-1, *aux.shape[2:]),
+                linear.reshape(-1, linear.shape[-1]),
+                linear.new_ones(batch * nlin),
+                shape,
+            )
+            source = generating.coeff_c.reshape(batch * nlin, *shape)
+            coeff, error = _contract_orders(source, scaled.reshape(batch * nlin, m, -1), values, size)
+            self._record_rounding(coeff, error)
+        if m == 2:
+            coeff = _rotate_orders(coeff)
+        return coeff.reshape(batch, nlin, *((size,) * m))
 
 
 # Conditional Fock readout for Gaussian states
@@ -1404,6 +2218,14 @@ def gaussian_contract(
         ``(K, n)``, ``factor`` has shape ``(K,)`` and ``keep`` lists the original indices of the
         kept variables, in their original order.
     """
+    mat_a, vec_b, exponent, prefactor, keep = _contract_exponent(mat_a, vec_b, pairs)
+    return mat_a, vec_b, torch.exp(exponent) * prefactor, keep
+
+
+def _contract_exponent(
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Integrate as in :func:`gaussian_contract`, returning the exponent and determinant part of ``f`` separately."""
     nvar = mat_a.shape[-1]
     first = [int(i) for i, _ in pairs]
     second = [int(j) for _, j in pairs]
@@ -1411,9 +2233,8 @@ def gaussian_contract(
     if len(set(integrated)) != len(integrated) or any(i < 0 or i >= nvar for i in integrated):
         raise ValueError('Integrated variable pairs must use distinct valid indices')
     remaining = list(range(nvar))
-    factor = mat_a.new_ones(mat_a.shape[0])
+    exponent, prefactor = mat_a.new_zeros(mat_a.shape[0]), mat_a.new_ones(mat_a.shape[0])
     omega = mat_a.new_tensor([[0, 1], [1, 0]])
-    eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
     for first, second in pairs:
         pair_idx = [remaining.index(first), remaining.index(second)]
         keep_positions = [k for k in range(len(remaining)) if k not in pair_idx]
@@ -1425,19 +2246,34 @@ def gaussian_contract(
         vec_b_i = vec_b[:, idx]
         vec_b_o = vec_b[:, keep_idx]
         rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
-        try:
-            sol = torch.linalg.solve(omega - mat_a_ii, rhs)
-        except RuntimeError as exc:
-            if 'singular' not in str(exc).lower():
-                raise
-            raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables') from exc
+        # Every contraction eliminates a pair. For this 2x2 block det(I - omega A) = -det(omega - A).
+        # The explicit determinant also avoids mixed-precision LU in torch.linalg.det backward.
+        matrix = omega - mat_a_ii
+        a, b, c, d = matrix.flatten(-2).unbind(-1)
+        det = b * c - a * d
+        if mat_a.device.type == 'mps':
+            with _validation_values(det) as (values, _):
+                if bool((values == 0).any()):
+                    raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables')
+            u, v = rhs.unbind(-2)
+            sol = torch.stack([b[:, None] * v - d[:, None] * u, c[:, None] * u - a[:, None] * v], -2)
+            sol = sol / det[:, None, None]
+        else:
+            try:
+                sol = torch.linalg.solve(matrix, rhs)
+            except RuntimeError as exc:
+                if 'singular' not in str(exc).lower():
+                    raise
+                raise ValueError(
+                    'Singular Gaussian integral; the kernel is not integrable over these variables'
+                ) from exc
         mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
         mat_a = (mat_a + mat_a.mT) / 2
         vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
-        det = torch.linalg.det(eye - omega @ mat_a_ii)
-        factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
+        exponent = exponent + (vec_b_i * sol[..., -1]).sum(-1) / 2
+        prefactor = prefactor / torch.sqrt(det)
         remaining = [remaining[k] for k in keep_positions]
-    return mat_a, vec_b, factor, remaining
+    return mat_a, vec_b, exponent, prefactor, remaining
 
 
 # Fock coefficient recurrence

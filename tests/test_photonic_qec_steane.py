@@ -20,7 +20,14 @@ def photonic_units(monkeypatch):
 
 
 def test_qec_public_api():
-    assert set(qec.__all__) == {'SteaneGKP', 'KnillGKP', 'KnillMeasurementError', 'gkp_decode', 'DecodeResult'}
+    assert set(qec.__all__) == {
+        'SteaneGKP',
+        'KnillGKP',
+        'KnillMeasurementError',
+        'KnillRecord',
+        'gkp_decode',
+        'DecodeResult',
+    }
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -205,6 +212,28 @@ def test_steane_conditional_mixture_and_reference_modes(wires, hbar, kappa, monk
     torch.testing.assert_close(out.weight[0], posterior + 0j, atol=1e-11, rtol=1e-11)
 
 
+def test_steane_circuit_matches_joint_state():
+    cir = dq.QumodeCircuit(3, 'vac', backend='bosonic', cutoff=9)
+    for wire, label in enumerate(('+i', '+', '0')):
+        cir.gkp(wire, label=label, epsilon=0.7, amp_cutoff=1e-5)
+    cir.loss_t(0, 0.9)
+    ec = qec.SteaneGKP(0, 1, 2)
+    with pytest.raises(MemoryError):
+        qec.SteaneGKP(0, 1, 2, max_bytes=1)(cir)
+    assert cir.state is None
+    joint = dqp.BosonicState(cir(), cutoff=cir.cutoff)
+    cir(state=dqp.BosonicState('vac', nmode=3))
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(19)
+        expected, ref = ec(joint)
+        torch.default_generator.manual_seed(19)
+        out, result = ec(cir)
+    assert out.cutoff == 9 and len(cir.operators) == 1 and not cir.measurements
+    torch.testing.assert_close(result.samples, ref.samples)
+    torch.testing.assert_close(result.displacement, ref.displacement)
+    torch.testing.assert_close((out.cov, out.mean, out.weight), (expected.cov, expected.mean, expected.weight))
+
+
 def test_steane_signed_gkp_conditioning():
     """Condition signed GKP terms analytically at the sampled readouts."""
     torch.manual_seed(27)
@@ -234,11 +263,11 @@ def test_steane_signed_gkp_conditioning():
 def test_steane_shared_covariance_with_fresh_ancillas():
     torch.manual_seed(124)
     params = dict(phi=0.0, epsilon=0.7, amp_cutoff=0.2)
-    data = dqp.GKPState(theta=0.0, **params).double()
+    data = dqp.GKPStateBosonic(theta=0.0, **params).double()
     ec = qec.SteaneGKP(0, 1, 2)
     for _ in range(2):
-        plus = dqp.GKPState(theta=math.pi / 2, **params).double()
-        zero = dqp.GKPState(theta=0.0, **params).double()
+        plus = dqp.GKPStateBosonic(theta=math.pi / 2, **params).double()
+        zero = dqp.GKPStateBosonic(theta=0.0, **params).double()
         joint = dq.QumodeCircuit(3, [data, plus, zero], backend='bosonic').init_state
         ncomb = data.weight.shape[1] * plus.weight.shape[1] * zero.weight.shape[1]
         assert ncomb > 1 and joint.cov.shape[1] == 1

@@ -8,8 +8,10 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 import deepquantum.photonic as dqp
 
+from .._bosonic import _prepare_terms, _validate_budget
 from ..circuit import QumodeCircuit
 from ..state import BosonicState
+from ._input import _JointInput, _joint_input
 from .gkp import DecodeResult, _check_calibration, gkp_decode
 
 
@@ -31,6 +33,8 @@ class SteaneGKP(nn.Module):
         spacing: Logical grid spacing in the circuit's quadrature units.
             Defaults to :math:`\sqrt{\pi\hbar/2}/\kappa` at the time of correction.
         gain: Dimensionless feedback gain for both quadratures.
+        max_bytes: Optional bound on one expanded Bosonic input triple before preparation
+            and measurement. Excludes temporaries and autograd storage.
     """
 
     def __init__(
@@ -41,6 +45,7 @@ class SteaneGKP(nn.Module):
         *,
         spacing: float | None = None,
         gain: float = 1.0,
+        max_bytes: int | None = None,
     ) -> None:
         super().__init__()
         wires = (data_wire, q_ancilla_wire, p_ancilla_wire)
@@ -52,6 +57,8 @@ class SteaneGKP(nn.Module):
         self._spacing = spacing
         _check_calibration(self.spacing, gain)
         self.gain = gain
+        _validate_budget(max_bytes)
+        self.max_bytes = max_bytes
         # A native state has no preparation units. Guard reuse of the same covariance
         # without retaining tensors or writing metadata to the caller's circuit.
         self._covariance_units = WeakTensorKeyDictionary()
@@ -74,14 +81,16 @@ class SteaneGKP(nn.Module):
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._covariance_units = WeakTensorKeyDictionary()
+        self.max_bytes = getattr(self, 'max_bytes', None)
 
-    def forward(self, state: BosonicState | list[torch.Tensor]) -> tuple[BosonicState, DecodeResult]:
+    def forward(self, state: _JointInput) -> tuple[BosonicState, DecodeResult]:
         """Sample and correct one round on a single joint state.
 
         Args:
-            state: A ``BosonicState`` or the ``[cov, mean, weight]`` output of a
+            state: A Bosonic circuit, a ``BosonicState``, or the ``[cov, mean, weight]`` output of a
                 Bosonic circuit, in ``xxpp`` order with batch size one. Keep the
                 photonic units fixed from preparation through optical readout.
+                Circuits run afresh and registered grids require amp_cutoff <= 1e-5.
                 To retain a custom cutoff, supply a ``BosonicState`` with that cutoff.
                 A list of tensors uses the native default. Mixed single and double
                 precision inputs are promoted locally to double precision.
@@ -93,30 +102,11 @@ class SteaneGKP(nn.Module):
         """
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
-        if isinstance(state, BosonicState):
-            input_cov = state.cov
-        elif isinstance(state, list) and len(state) == 3 and all(isinstance(t, torch.Tensor) for t in state):
-            # Wrapping a 2D or 3D covariance creates a fresh view on each call.
-            input_cov = state[0]
-            state = BosonicState(state)
-        else:
-            raise TypeError('Expected a BosonicState or [cov, mean, weight]')
-        previous = self._covariance_units.get(input_cov, units)
-        if not all(math.isclose(a, b, rel_tol=1e-14) for a, b in zip(previous, units, strict=True)):
-            raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
-        n = state.nmode
         data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
-        if max(data, aq, ap) >= n:
-            raise ValueError('Steane wire outside the input state')
-        if any(t.shape[0] != 1 for t in (state.cov, state.mean, state.weight)):
-            raise ValueError('SteaneGKP expects a single joint state (batch size one)')
-        # Homodyne solves with the covariance and the imaginary part of the mean.
-        # Match their precision locally, including the weights and gate parameters.
-        dtype = torch.promote_types(state.cov.dtype, torch.promote_types(state.mean.dtype, state.weight.dtype))
-        complex_dtype = torch.promote_types(dtype, torch.complex64)
-        mean = state.mean.to(complex_dtype)
-        cov = state.cov.to(mean.real.dtype)
-        joint = [cov, mean, state.weight.to(complex_dtype)]
+        state, input_cov, dtype = _joint_input(state, max(data, aq, ap), self.max_bytes, self._covariance_units)
+        n = state.nmode
+        joint = _prepare_terms(state, dtype)
+        cov = joint[0]
         records = []
         # Registered homodynes condition the state. Separate circuits keep
         # the q correction before the second SUM and isolate repeated calls.
