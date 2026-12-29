@@ -405,7 +405,8 @@ class QumodeCircuit(Operation):
     def __add__(self, rhs: 'QumodeCircuit') -> 'QumodeCircuit':
         """Addition of the ``QumodeCircuit``.
 
-        The initial state is the same as the first ``QumodeCircuit``.
+        The combined circuit inherits the first circuit's initial state and source objects.
+        Registering or replacing a source on either circuit leaves the other circuit's registrations unchanged.
         """
         if self.hardware_model is not None or rhs.hardware_model is not None:
             raise ValueError('Compose ideal circuits before attaching HardwareModel.')
@@ -432,7 +433,7 @@ class QumodeCircuit(Operation):
 
         cir._lossy = self._lossy or rhs._lossy
         cir._nloss = self._nloss + rhs._nloss
-        cir.sources = self.sources
+        cir.sources = nn.ModuleDict(self.sources)
 
         cir._with_delay = self._with_delay or rhs._with_delay
         cir._nmode_tdm = self._nmode_tdm + rhs._nmode_tdm - self.nmode
@@ -459,10 +460,11 @@ class QumodeCircuit(Operation):
 
         Args:
             data: The input data for the ``encoders``. Default: ``None``
-            state: The initial state override. On a delay circuit it may include the entire concurrent state,
-                including the spatial inputs. With submodes, supply a spatial input or a native concurrent
-                state in the circuit's common orthogonal basis. Mutually exclusive with ``memory`` and
-                source preparations. Default: ``None``
+            state: Overrides local inputs prepared by ``gkp``, ``qunaught`` or ``cat`` for this forward pass.
+                Mutually exclusive with ``memory`` and physical sources such as ``thermal`` and ``single_photon``.
+                On a delay circuit it may include the entire concurrent state, including the spatial inputs.
+                With submodes, supply a spatial input or a native concurrent state in the circuit's common
+                orthogonal basis. Default: ``None``
             is_prob: For Fock backend, whether to return probabilities or amplitudes.
                 With ``basis=True``, set ``None`` to return the unitary matrix.
                 For Gaussian (Bosonic) backend, whether to return probabilities or the final Gaussian (Bosonic) state.

@@ -1163,11 +1163,12 @@ class TestPhaseSpace:
         with pytest.raises(ValueError):
             getattr(dqp.BargmannState('vac'), method)(**{'wire': 0, 'plot': False, **kwargs})
 
-    def test_plotting(self, monkeypatch):
+    @pytest.mark.parametrize('state_cls', [dqp.QunaughtStateBargmann, dqp.QunaughtStateBosonic])
+    def test_plotting(self, monkeypatch, state_cls):
         shown = []
         monkeypatch.setattr(plt, 'show', lambda: shown.append(plt.gcf()))
         epsilon = double(0.1, True)
-        state = dqp.QunaughtStateBargmann(epsilon=epsilon)
+        state = state_cls(epsilon=epsilon)
         state.wigner(0, npoints=11, plot=False)
         state.marginal(0, npoints=11, plot=False)
         assert not shown and not plt.get_fignums()
@@ -1175,6 +1176,7 @@ class TestPhaseSpace:
         marginal = state.marginal(0, npoints=11, plot=True)
         assert len(shown) == 2
         plt.close('all')
+        assert wigner.requires_grad and marginal.requires_grad
         (wigner.square().sum() + marginal.sum()).backward()
         assert torch.isfinite(epsilon.grad)
 
