@@ -91,7 +91,7 @@ from .qmath import (
     sub_matrix,
     williamson,
 )
-from .source import SinglePhotonSource, Submodes, ThermalSource, _CatSource
+from .source import SinglePhotonSource, Submodes, ThermalSource, _CatSource, _GridSource
 from .state import (
     BargmannState,
     BosonicState,
@@ -4361,7 +4361,7 @@ class QumodeCircuit(Operation):
             run = _HardwareRun(self.backend, None, tuple(self.wires), self.nmode, False)
             local_states = {}
             for wire, preparation in self.sources.items():
-                if isinstance(preparation, _CatSource):
+                if isinstance(preparation, (_CatSource, _GridSource)):
                     preparation = preparation(state)
                 if isinstance(preparation, BargmannState):
                     local_states[int(wire)] = preparation
@@ -4435,7 +4435,7 @@ class QumodeCircuit(Operation):
             raise NotImplementedError('Cat states require the Bosonic or Bargmann backend.')
         self._set_local_state(wires, CatState(r=r, theta=theta, p=p, cutoff=self.cutoff))
 
-    def _set_local_state(self, wire: int, state: BosonicState | BargmannState) -> None:
+    def _set_local_state(self, wire: int, state: BosonicState | BargmannState | _GridSource) -> None:
         """Register an independent one-mode input, replacing only the source on its wire."""
         (wire,) = self._convert_indices(wire)
         device = self.init_state.mat_a.device if self.backend == 'bargmann' else self.init_state.cov.device
@@ -4454,6 +4454,14 @@ class QumodeCircuit(Operation):
         elif self.backend == 'bargmann':
             if amp_cutoff is not None:
                 raise ValueError('Use env_cutoff for Bargmann grid states, not amp_cutoff')
+            controls = (epsilon, *(angles or ()))
+            if any(isinstance(x, nn.Parameter) or (isinstance(x, torch.Tensor) and x.requires_grad) for x in controls):
+                source = _GridSource(angles, epsilon, env_cutoff)
+                # Validate the same cutoffs and normalization before replacing the previous input.
+                with torch.no_grad():
+                    source(self.init_state)
+                self._set_local_state(wire, source)
+                return
             constructor = QunaughtStateBargmann if angles is None else GKPStateBargmann
             options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
         else:
@@ -4473,6 +4481,9 @@ class QumodeCircuit(Operation):
         env_cutoff: float | None = None,
     ) -> None:
         r"""Prepare a finite-energy GKP input on one wire before gate evolution.
+
+        On Bargmann circuits, differentiable angles and damping rebuild the ket on every forward
+        pass. Gradients hold the selected peaks fixed. Random angles are drawn once at registration.
 
         Args:
             wires: Input wire. A pure Bargmann input requires vacuum on this wire.
@@ -4501,6 +4512,9 @@ class QumodeCircuit(Operation):
         self, wires: int, epsilon: Any = 0.05, *, amp_cutoff: float | None = None, env_cutoff: float | None = None
     ) -> None:
         """Prepare a finite-energy qunaught input on one wire before gate evolution.
+
+        On Bargmann circuits, differentiable damping rebuilds the ket on every forward pass.
+        Gradients hold the selected peaks fixed.
 
         Args:
             wires: Input wire. A pure Bargmann input requires vacuum on this wire.

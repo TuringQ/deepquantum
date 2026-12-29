@@ -7,6 +7,12 @@ import torch
 
 import deepquantum.photonic as dqp
 
+DEVICES = [
+    'cpu',
+    pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')),
+    pytest.param('mps', marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')),
+]
+
 
 @pytest.fixture(autouse=True)
 def double_precision():
@@ -192,9 +198,7 @@ def test_outer_gkp_peaks_are_finite(dtype, den_mat):
         x = math.sqrt(2 * torch.pi) * k / eps.cosh()
         _, density = cir.post_select_homodyne(0, x)
         expected = _comb_density(x, theta, phi, eps, 10)
-        torch.testing.assert_close(
-            density[0].double(), expected, rtol=2e-4 if dtype == torch.float else 1e-10, atol=1e-10
-        )
+        torch.testing.assert_close(density[0].double(), expected, rtol=2e-4 if dtype == torch.float else 1e-10, atol=0)
 
 
 def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
@@ -209,6 +213,16 @@ def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
     conditional, p = prepare.post_select(0, 1)
     torch.testing.assert_close(conditional.norm(), torch.ones(1))
     torch.testing.assert_close(conditional.to_fock(8) * p.sqrt(), state.to_fock(8)[:, 1, :])
+    counted, _ = prepare.post_select(0, 1, normalize=False)
+    reader = dqp.QumodeCircuit(1, counted)
+    reader()
+    _, joint = reader.post_select_homodyne(0, 0.22, phi=0.37)
+    marginal = conditional.marginal(0, phi=0.37, xrange=[0, 0.44], npoints=3, plot=False)[:, 1]
+    torch.testing.assert_close(joint, p * marginal)
+    torch.testing.assert_close(
+        torch.autograd.grad(joint, theta_bs, retain_graph=True),
+        torch.autograd.grad(p * marginal, theta_bs, retain_graph=True),
+    )
     y1, y2 = torch.tensor([0.9, -0.37])
     weighted, d1 = prepare.post_select_homodyne(0, y1, normalize=False)
     second = dqp.QumodeCircuit(1, weighted)
@@ -228,7 +242,8 @@ def test_invalid_grid_input_keeps_the_previous_source():
     cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
     cir.cat(0, 0.72, 0.35)
     before = cir()
-    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0), (0.001, 1e-6)]:
+    invalid = torch.tensor(-0.1, requires_grad=True)
+    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0), (0.001, 1e-6), (0.1, invalid)]:
         with pytest.raises(ValueError, match='epsilon|env_cutoff'):
             cir.gkp(0, label='+i', env_cutoff=threshold, epsilon=epsilon)
         assert cir.state is before
@@ -245,17 +260,19 @@ def test_weak_cat_cancellation(den_mat):
     torch.testing.assert_close(state.to_dm().to_fock(2)[0, 1, 1].real, torch.tensor(1.0), atol=1e-10, rtol=0)
 
 
+@pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat):
+def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, device):
     pair = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
     pair.qunaught(0, 0.34, env_cutoff=0.03)
     pair.gkp(1, label='+i')
-    joint = pair.float()()
+    joint = pair.float().to(device)()
     assert joint.polyexp.log_scale is not None
     retained, p = pair.post_select_homodyne(0, 0.25, phi=0.15)
     reference = dqp.QunaughtStateBargmann(0.34, env_cutoff=0.03)
     expected = reference.marginal(0, phi=0.15, xrange=[0, 0.5], npoints=3, plot=False)
-    torch.testing.assert_close(p.double(), expected[:, 1], rtol=1e-4, atol=1e-7)
+    assert p.device.type == retained.device.type == device
+    torch.testing.assert_close(p.cpu().double(), expected[:, 1], rtol=1e-4, atol=1e-7)
     torch.testing.assert_close(retained.norm(), torch.ones_like(p), atol=1e-5, rtol=1e-4)
     # The retained comb's tenth peak is beyond the range of unscaled complex64 coefficients.
     eps = torch.tensor(0.05)
@@ -264,4 +281,50 @@ def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat):
     next_step()
     _, outer = next_step.post_select_homodyne(0, x)
     exact = _comb_density(x, torch.tensor(math.pi / 2), torch.tensor(-math.pi / 2), eps, 10)
-    torch.testing.assert_close(outer[0].double(), exact, atol=0, rtol=1e-3)
+    torch.testing.assert_close(outer[0].cpu().double(), exact, atol=0, rtol=2e-4)
+
+
+def test_trainable_grid_draws_missing_angles_only_once():
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    epsilon = torch.nn.Parameter(torch.tensor(0.32), requires_grad=False)
+    cir.gkp(0, epsilon=epsilon)
+    first = cir().to_fock(5)
+    epsilon.requires_grad_()
+    second = cir().to_fock(5)
+    torch.testing.assert_close(first, second)
+    assert torch.isfinite(torch.autograd.grad(second.real.sum(), epsilon)[0])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('source', ['gkp', 'label', 'qunaught'])
+def test_grid_controls_are_live_across_forward_and_backward(source, device):
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    epsilon = torch.nn.Parameter(torch.tensor(0.32))
+    theta = torch.tensor(0.63, requires_grad=True)
+    if source == 'gkp':
+        cir.gkp(0, theta, 0.24, epsilon=epsilon, env_cutoff=0.02)
+    elif source == 'label':
+        cir.gkp(0, label='+i', epsilon=epsilon, env_cutoff=0.02)
+    else:
+        cir.qunaught(0, epsilon, env_cutoff=0.02)
+    assert next(cir.parameters()) is epsilon
+    cir.to(device)
+    epsilon = next(cir.parameters())
+    variables = (epsilon, theta) if source == 'gkp' else (epsilon,)
+    for damping in (0.32, 0.48):
+        with torch.no_grad():
+            epsilon.fill_(damping)
+        cir()
+        _, density = cir.post_select_homodyne(0, 0.27, phi=0.37)
+        assert density.device.type == epsilon.device.type == device
+        eps = epsilon.cpu().double()
+        if source == 'qunaught':
+            expected = dqp.QunaughtStateBargmann(eps, env_cutoff=0.02)
+        else:
+            angles = (theta, 0.24) if source == 'gkp' else (math.pi / 2, -math.pi / 2)
+            expected = dqp.GKPStateBargmann(*angles, eps, env_cutoff=0.02)
+        reference = expected.marginal(0, phi=0.37, xrange=[0.0, 0.54], npoints=3, plot=False)[:, 1]
+        torch.testing.assert_close(density.cpu(), reference.to(density.dtype))
+        grads = torch.autograd.grad(density, variables)
+        for actual, target in zip(grads, torch.autograd.grad(reference, variables), strict=True):
+            torch.testing.assert_close(actual.to(density.dtype), target.to(density.dtype))

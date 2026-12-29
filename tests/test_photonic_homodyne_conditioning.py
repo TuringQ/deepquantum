@@ -436,3 +436,26 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     _, joint = full.post_select_homodyne(samples=records, lo=lo)
     torch.testing.assert_close(torch.autograd.grad(density.log(), power)[0], slope)
     torch.testing.assert_close(torch.autograd.grad(joint.log().sum(), power)[0], slope)
+
+
+@pytest.mark.parametrize('source', ['cat', 'gkp', 'qunaught'])
+def test_fresh_bargmann_sources_match_two_step_conditioning(source):
+    control = torch.tensor(0.36, requires_grad=True)
+    loop = dqp.QumodeCircuitTDM(1, 'vac', backend='bargmann')
+    if source == 'cat':
+        loop.cat(0, control, 0.82, p=1)
+    elif source == 'gkp':
+        loop.gkp(0, theta=1.08, phi=control, epsilon=0.45, env_cutoff=0.1)
+    else:
+        loop.qunaught(0, epsilon=control, env_cutoff=0.1)
+    loop.delay(0, inputs=[0.4, -0.24])
+    loop.homodyne(0, 0.13)
+    records = torch.tensor([0.3, 0.105])
+    memory = loop.tdm_memory(loop(samples=records))
+    weight = loop.densities.prod(-1)
+    full = loop.global_circuit(2)
+    full()
+    retained, joint = full.post_select_homodyne(samples=records)
+    torch.testing.assert_close(weight, joint)
+    torch.testing.assert_close(memory.to_fock(5), retained.to_fock(5))
+    torch.testing.assert_close(torch.autograd.grad(weight, control), torch.autograd.grad(joint, control))

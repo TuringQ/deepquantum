@@ -11,7 +11,7 @@ import deepquantum.photonic as dqp
 from ..qmath import partial_trace
 from .bargmann import BargmannPolyExp, _gaussian_bargmann
 from .qmath import _normalize_coefficients
-from .state import BargmannState, _cat_overlap
+from .state import BargmannState, GKPStateBargmann, QunaughtStateBargmann, _cat_overlap
 
 if TYPE_CHECKING:
     from .hardware import _HardwareRun
@@ -193,6 +193,58 @@ class _CatSource(nn.Module):
         b = torch.stack([alpha, -alpha])
         kernel = BargmannPolyExp._from_tensors(alpha.new_zeros(1, 2, 1, 1), b[None, :, None], c[None])
         return BargmannState(kernel, cutoff=state.cutoff)
+
+
+class _GridSource(nn.Module):
+    """Rebuild a differentiable grid ket from its controls on each circuit pass."""
+
+    def __init__(self, angles: tuple | None, epsilon: Any, env_cutoff: float | None) -> None:
+        super().__init__()
+        self.options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
+        controls = {'epsilon': epsilon}
+        if angles is not None:
+            controls['theta'], controls['phi'] = angles
+        for name, value in controls.items():
+            if value is None and name != 'epsilon':
+                # Circuit angles are sampled once, including when only damping is trained.
+                value = torch.rand(()) * 2 * torch.pi
+            if isinstance(value, nn.Parameter):
+                self.register_parameter(name, value)
+            else:
+                if not isinstance(value, torch.Tensor):
+                    value = torch.as_tensor(value, dtype=torch.double)
+                self.register_buffer(name, value)
+        # The grid constructors default to double even when their controls are float.
+        self.register_buffer('_precision', torch.ones((), dtype=torch.double), persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> '_GridSource':
+        # Match GKPStateBargmann(...).float(): round the prepared ket, keeping external
+        # controls at their input precision. Optimizer parameters follow normal module casts.
+        controls = [value for name, value in self.named_buffers() if name != '_precision']
+        device = fn(self._precision.new_empty(0, dtype=torch.float)).device
+
+        def convert(value: torch.Tensor) -> torch.Tensor:
+            if device.type == 'mps' and value.dtype == torch.double:
+                return fn(value.float())
+            if any(value is control for control in controls):
+                return value.to(device)
+            return fn(value)
+
+        return super()._apply(convert, recurse)
+
+    def forward(self, state: BargmannState) -> BargmannState:
+        """Apply the standalone constructor at the requested output precision."""
+        device = self._precision.device
+        if device.type == 'mps':
+            device = torch.device('cpu')
+        epsilon = self.epsilon.to(device)
+        if hasattr(self, 'theta'):
+            grid = GKPStateBargmann(
+                self.theta.to(device), self.phi.to(device), epsilon, cutoff=state.cutoff, **self.options
+            )
+        else:
+            grid = QunaughtStateBargmann(epsilon, cutoff=state.cutoff, **self.options)
+        return grid.to(self._precision)
 
 
 class ThermalSource(nn.Module):
