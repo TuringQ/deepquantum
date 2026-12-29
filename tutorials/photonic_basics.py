@@ -1801,13 +1801,22 @@ wigner = bosonic_fock2.wigner(wire=0, xrange=5, prange=5, npoints=500)
 # %% [markdown]
 # Bosonic后端构建光量子线路时要设置`backend`为`'bosonic'`，初态`init_state`设置可以为真空态`'vac'`，可以是自定义的[cov, mean, weight]，也可以通过`cir.cat()`、`cir.gkp()` 和 `cir.qunaught()` 在指定模式制备猫态、GKP 态和 qunaught 态。
 #
+# 在 Bosonic 和 Bargmann 线路上，`cir.gkp()` 都支持用 `label` 选择标准逻辑态，可选值为 `'0'`、`'1'`、`'+'`、`'-'`、`'+i'` 和 `'-i'`。
+# 由于逻辑一态的振幅采用 $e^{-i\phi}$ 的相位约定，`label='+i'` 对应 $\theta=\pi/2$、$\phi=-\pi/2$。
+#
+# 指定 `label` 时不能同时传入 `theta` 或 `phi`。
+# 也可以直接传入角度，例如 `cir.gkp(1, theta=0.5, phi=0.3, epsilon=0.32)`。
+# 不指定标签时，每个省略的角度都会随机初始化。
+#
+# `wires`、`theta` 和 `phi` 可以按位置传入，`label`、`epsilon` 和截断参数必须使用关键字。
+#
 # Bosonic后端的量子门和高斯后端是通用的，线路中的协方差矩阵、位移矢量都遵循相同的辛变换规则，但是权重保持不变。
 # Bosonic后端的输出为包含协方差矩阵、位移矢量以及权重的列表。
 
 # %%
 cir = dq.QumodeCircuit(nmode=2, init_state='vac', backend='bosonic')
 cir.cat(wires=0, r=1)  # 设置猫态
-cir.gkp(wires=1, theta=0.0, phi=0.0)  # 设置GKP态
+cir.gkp(1, label='0', epsilon=0.32, amp_cutoff=1e-5)  # GKP 逻辑零态
 cir.s(wires=0, r=1)
 cir.s(wires=1, r=1)
 cir.d(wires=0, r=1)
@@ -1852,11 +1861,17 @@ print(state_measured[0].shape)
 #
 # Bosonic 后端暂不支持通过 `is_prob=True` 生成 Fock 概率表。
 # 可以在线路演化后调用 `photon_number_mean_var`，直接计算每个模式的光子数均值和方差。
+#
+# 下面分别在三个模式上注册独立的 GKP 输入，执行 `cir()` 时才构造联合态。
+# 在单精度、`epsilon=0.32` 下，默认 `amp_cutoff=1e-9` 对应 3,379,229 个联合分量，示例使用 `1e-5`，将分量数降至 388,125。
+#
+# 与默认截断下分别计算的单模结果相比，本例各模光子数均值和方差的最大相对偏差分别约为 0.023% 和 0.107%。
+# 改变输入、线路或观测量时，应逐步收紧截断，检查结果是否收敛。
 
 # %%
-cir = dq.QumodeCircuit(nmode=2, init_state='vac', backend='bosonic')
-cir.cat(wires=0, r=1, theta=0.0)
-cir.gkp(wires=1, theta=0.0, phi=0.0)
+cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
+for wire, label in enumerate(('+i', '+', '0')):
+    cir.gkp(wire, label=label, epsilon=0.32, amp_cutoff=1e-5)
 cir()
 mean, variance = cir.photon_number_mean_var()
 print(mean, variance)
@@ -1925,7 +1940,7 @@ print(state_bargmann.to_fock().shape)  # (1, 8, 8)
 
 # %%
 grid_cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
-grid_cir.gkp(0, theta=0.0, phi=0.0, epsilon=0.32)
+grid_cir.gkp(0, label='0', epsilon=0.32, env_cutoff=1e-4)
 grid_cir.qunaught(1, epsilon=0.15)
 grid_state = grid_cir()
 grid_wigner = grid_state.wigner(0, npoints=81, plot=False, normalize=False)

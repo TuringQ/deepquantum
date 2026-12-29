@@ -112,6 +112,16 @@ if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
 
 
+# The logical |1> amplitude uses exp(-i * phi).
+_GKP_ANGLES = {
+    '0': (0.0, 0.0),
+    '1': (math.pi, 0.0),
+    '+': (math.pi / 2, 0.0),
+    '-': (math.pi / 2, math.pi),
+    '+i': (math.pi / 2, -math.pi / 2),
+    '-i': (math.pi / 2, math.pi / 2),
+}
+
 _PASSIVE = (
     PhaseShift,
     BeamSplitter,
@@ -4184,25 +4194,34 @@ class QumodeCircuit(Operation):
         wires: int,
         theta: Any = None,
         phi: Any = None,
-        amp_cutoff: float | None = None,
-        epsilon: Any = 0.05,
         *,
+        label: str | None = None,
+        epsilon: Any = 0.05,
+        amp_cutoff: float | None = None,
         env_cutoff: float | None = None,
     ) -> None:
-        """Prepare a finite-energy GKP input on one wire before gate evolution.
+        r"""Prepare a finite-energy GKP input on one wire before gate evolution.
 
         Args:
             wires: Input wire. A pure Bargmann input requires vacuum on this wire.
-            theta: Bloch polar angle in radians. Default: a random angle.
-            phi: Bloch azimuth in radians. Default: a random angle.
+            theta: Bloch polar angle in radians. Sampled randomly if both ``theta`` and ``label`` are omitted.
+            phi: Bloch azimuth in radians. Sampled randomly if both ``phi`` and ``label`` are omitted.
+            label: Logical state ``'0'``, ``'1'``, ``'+'``, ``'-'``, ``'+i'`` or ``'-i'``. Mutually exclusive with
+                either angle. With the :math:`e^{-i\phi}` convention, ``'+i'`` uses :math:`\phi=-\pi/2`.
+            epsilon: Positive finite-energy damping parameter. Default: 0.05.
             amp_cutoff: Bosonic Gaussian weight threshold. Default: 1e-9 for single-precision ``epsilon``
                 and 1e-12 for double precision. A single-precision logical zero at ``epsilon=0.05`` has
                 831 components. Component counts multiply across independent Bosonic inputs.
-            epsilon: Positive finite-energy damping parameter. Default: 0.05.
             env_cutoff: Bargmann relative peak envelope threshold. Default: 1e-4.
 
         The circuit cutoff controls Fock readout. Other input wires retain their joint marginal.
         """
+        if label is not None:
+            if theta is not None or phi is not None:
+                raise ValueError('GKP label cannot be combined with theta or phi')
+            if not isinstance(label, str) or label not in _GKP_ANGLES:
+                raise ValueError(f'GKP label must be one of {tuple(_GKP_ANGLES)}')
+            theta, phi = _GKP_ANGLES[label]
         self._prepare_grid(wires, (theta, phi), epsilon, amp_cutoff, env_cutoff)
 
     def qunaught(

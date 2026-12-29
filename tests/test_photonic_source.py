@@ -2,6 +2,7 @@ import math
 
 import pytest
 import torch
+from photonic_grid import LOGICAL
 
 import deepquantum.photonic as dqp
 
@@ -866,6 +867,41 @@ def test_grid_inputs_match_standalone_states(backend, dtype):
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+@pytest.mark.parametrize('label', [*LOGICAL, None])
+def test_gkp_label_matches_angles(backend, label):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    if backend == 'bosonic':
+        constructor, options = dqp.GKPStateBosonic, {'amp_cutoff': 1e-5}
+    else:
+        constructor, options = dqp.GKPStateBargmann, {'env_cutoff': 1e-4}
+    # Both paths must draw the same random angles when no label is specified.
+    with torch.random.fork_rng(devices=[]):
+        cir.gkp(0, label=label, epsilon=0.32, **options)
+    angles = () if label is None else LOGICAL[label][:2]
+    expected = constructor(*angles, epsilon=0.32, **options)
+    torch.testing.assert_close(cir.sources['0'].state_dict(), expected.state_dict())
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir.gkp(0, label='0', epsilon=0.32)
+    previous = cir.sources['0']
+    for kwargs in (
+        {'label': 'T'},
+        {'label': ''},
+        {'label': 0},
+        {'label': '+', 'theta': 0.0},
+        {'label': '-', 'phi': 0.0},
+    ):
+        with pytest.raises(ValueError, match='label'):
+            cir.gkp(0, **kwargs)
+    with pytest.raises(TypeError):
+        cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
+    assert cir.sources['0'] is previous
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
 def test_grid_replacement_and_other_sources(backend):
     cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
     if backend == 'bosonic':
@@ -874,7 +910,7 @@ def test_grid_replacement_and_other_sources(backend):
     else:
         cir.single_photon(0)
         expected = 1.0
-    cir.gkp(1, 0.0, 0.0, epsilon=0.3)
+    cir.gkp(1, label='0', epsilon=0.3)
     cir()
     assert cir.photon_number_mean_var(0)[0].item() == pytest.approx(expected)
     cir.qunaught(1, 0.3)
@@ -907,7 +943,7 @@ def test_bosonic_grid_preserves_joint_marginal():
     mean = torch.arange(24).reshape(2, 2, 6, 1) + 0j
     weight = torch.tensor([[0.2, 0.8], [0.4, 0.6]]) + 0j
     cir = dqp.QumodeCircuit(3, [cov, mean, weight], backend='bosonic')
-    cir.gkp(1, 0.0, 0.0, 0.1, 0.32)
+    cir.gkp(1, 0.0, 0.0, epsilon=0.32, amp_cutoff=0.1)
     local = dqp.GKPStateBosonic(0.0, 0.0, 0.32, amp_cutoff=0.1)
     new_cov, new_mean, new_weight = cir()
     count = local.weight.shape[1]

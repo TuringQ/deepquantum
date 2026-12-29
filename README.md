@@ -181,7 +181,7 @@ print(cir.measure_homodyne(wires=1))
 ```python
 cir = dq.QumodeCircuit(2, 'vac', backend='bosonic')
 cir.cat(0, 0.5, 0.0)
-cir.gkp(1, 0.5, 0.5)
+cir.gkp(1, theta=0.5, phi=0.5, epsilon=0.32, amp_cutoff=1e-5)
 cir.bs([0, 1], [0.2, 0.3])
 print(cir())
 print(cir.photon_number_mean_var(wires=0))
@@ -192,17 +192,25 @@ print(cir.measure_homodyne(wires=1))
 
 ```python
 cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
-cir.gkp(0, theta=0., phi=0., epsilon=0.32)
+cir.gkp(0, label='+i', epsilon=0.32, env_cutoff=1e-4)
 cir.qunaught(1, epsilon=0.15)
 state = cir()
 wigner = state.wigner(0, npoints=81, plot=False, normalize=False)
 marginal = state.marginal(1, npoints=201, plot=False)
 ```
 
+On either backend, `cir.gkp()` accepts a logical label (`'0'`, `'1'`, `'+'`, `'-'`, `'+i'`, `'-i'`) or Bloch angles.
+For example, `label='+i'` selects `theta=π/2` and `phi=-π/2`. Omit both angles when using a label. Without a label, each omitted angle is sampled randomly.
+Only `wires`, `theta` and `phi` can be passed positionally. Pass `label`, `epsilon` and the backend-specific threshold by keyword.
+
 For standalone states, use `GKPStateBosonic` and `QunaughtStateBosonic` for Gaussian sums, or `GKPStateBargmann` and `QunaughtStateBargmann` for Bargmann kets.
 Both circuit methods select the representation from the backend.
+
 Bosonic `amp_cutoff` filters absolute Gaussian weights before normalization. For both states it defaults to `1e-9` for single-precision `epsilon` and `1e-12` for double precision. Python floats use the PyTorch default dtype at construction.
-A single-precision logical zero at `epsilon=0.05` retains 831 components. Counts multiply across independent modes. A larger threshold saves memory but can yield negative photon means or variances.
+A single-precision logical zero at `epsilon=0.05` retains 831 components. The circuit registers inputs separately and multiplies their component counts when it forms the joint state.
+For three FP32 inputs `('+i', '+', '0')` at `epsilon=0.32`, setting `amp_cutoff=1e-5` reduces the count from 3,379,229 to 388,125.
+Check convergence for the observables you need. A loose threshold can yield negative photon means or variances.
+
 Bargmann `env_cutoff` filters the relative peak envelope of each comb and defaults to `1e-4`.
 
 - Pattern of measurement-based quantum computation
