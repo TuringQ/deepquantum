@@ -55,7 +55,16 @@ def _check_qubit_gates():
         cir.to(torch.double)
     data = torch.tensor([0.12, 0.29], dtype=torch.double, requires_grad=True)
     data_ref = data.detach().clone().requires_grad_()
-    _assert_state_matches(circuit(data), reference(data_ref))
+    dense = reference(data_ref)
+    _assert_state_matches(circuit(data), dense)
+    # Check a nonuniform marginal before using the same state for adjoint differentiation.
+    counts = circuit.measure(wires=[3, 0], shots=32, with_prob=True, block_size=2)
+    if dist.get_rank() == 0:
+        probs = dense.abs().square().reshape(2, 4, 2).sum(1).flatten()
+        assert sum(count for count, _ in counts.values()) == 32
+        for key, (_, prob) in counts.items():
+            assert isinstance(key, str) and isinstance(prob, float)
+            assert prob == pytest.approx(probs[int(key, 2)].item())
     value = circuit.expectation().sum()
     value_ref = reference.expectation().sum()
     value.backward()
@@ -193,11 +202,13 @@ def _check_measurements():
     for circuit in (qubit, photonic):
         state = circuit()
         original = state.amps.clone()
+        buffer = state.buffer.clone()
         for nwires in range(1, 5):
             for wires in combinations(range(4), nwires):
                 # Match dense measurement's ascending wire order, even for an unsorted request.
                 result = circuit.measure(shots=16, with_prob=True, wires=list(reversed(wires)))
                 torch.testing.assert_close(state.amps, original)
+                torch.testing.assert_close(state.buffer, buffer)
                 if state.rank == 0:
                     actual = {}
                     for key, (count, prob) in result.items():
@@ -207,6 +218,9 @@ def _check_measurements():
                     assert actual == {tuple(bits[wire] for wire in wires): (16, 1.0)}
                 else:
                     assert result == {}
+
+    # Full counts need only reach rank zero when probabilities are omitted.
+    assert qubit.measure(shots=3) == ({'1001': 3} if dist.get_rank() == 0 else {})
 
     nglobal = photonic.init_state.nmode_global
     if nglobal > 1:

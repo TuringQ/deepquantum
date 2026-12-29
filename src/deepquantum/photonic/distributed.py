@@ -1,14 +1,12 @@
 """Distributed operations"""
 
-from collections import Counter
-
 import torch
 import torch.distributed as dist
 from torch.autograd.function import FunctionCtx
 
 from ..communication import _needs_shard_grad, _share_with_shards, comm_exchange_arrays
-from ..distributed import _promote_distributed, get_local_targets
-from ..qmath import block_sample, decimal_to_list, evolve_state, inverse_permutation, list_to_decimal
+from ..distributed import _promote_distributed, _sample_shards, get_local_targets
+from ..qmath import decimal_to_list, evolve_state, inverse_permutation, list_to_decimal
 from .state import DistributedFockState, FockState
 
 
@@ -136,25 +134,6 @@ def dist_gate(state: DistributedFockState, targets: list[int], matrix: torch.Ten
     return state
 
 
-def _local_marginal(amps: torch.Tensor, traced: list[int]) -> torch.Tensor:
-    """Sum squared amplitudes over the unobserved local modes."""
-    if len(traced) == amps.ndim and amps.is_contiguous() and not amps.is_conj() and amps.numel() >= 256:
-        # For a rank-only measurement we need one number. Short reductions
-        # avoid both a shard-sized probability tensor and the accumulation
-        # error of a single very long float32 norm.
-        flat = torch.view_as_real(amps).view(-1) if amps.is_complex() else amps.view(-1)
-        end = flat.numel() // 256 * 256
-        blocks = torch.linalg.vector_norm(flat[:end].view(-1, 256), dim=-1)
-        mass = blocks.square_().sum()
-        if end < flat.numel():
-            mass += flat[end:].square().sum()
-        return mass
-    probs = amps.real.square()
-    if amps.is_complex():
-        probs.addcmul_(amps.imag, amps.imag)
-    return probs.sum(traced) if traced else probs
-
-
 def measure_dist(
     state: DistributedFockState,
     shots: int = 1024,
@@ -166,57 +145,18 @@ def measure_dist(
     if isinstance(wires, int):
         wires = [wires]
     wires = sorted(wires) if wires else list(range(state.nmode))
-    # The leading digits of a Fock index are fixed by the rank. Project them
-    # onto the requested wires and trace out only the unrequested local axes.
-    cutoff = state.cutoff
-    digits = decimal_to_list(state.rank, cutoff, state.nmode_global)
-    prefix = [digits[i] for i in wires if i < state.nmode_global]
-    traced = [i for i in range(state.nmode_local) if i + state.nmode_global not in wires]
-    probs = _local_marginal(state.amps.detach(), traced).reshape(-1)
-    offset = list_to_decimal(prefix, cutoff) * probs.numel()
-
-    if len(wires) <= state.nmode_local or len(prefix) == len(wires):
-        # The marginal fits in a single real shard or a table of rank weights.
-        if prefix:
-            table = probs.new_zeros(cutoff ** len(wires))
-            table[offset : offset + probs.numel()] = probs
-            probs = table
-        dist.reduce(probs, dst=0)
-        if state.rank != 0:
-            return {}
-        counts = Counter(block_sample(probs, shots, block_size))
-        if with_prob:
-            values = probs[list(counts)]
-    else:
-        # Sample the rank first, then its conditional distribution. Each shot
-        # belongs to exactly one rank, so combining indices needs no full table.
-        masses = probs.new_empty(state.world_size)
-        dist.all_gather_into_tensor(masses, probs.sum().reshape(1))
-        if state.rank == 0:
-            ranks = torch.multinomial(masses, shots, replacement=True)
-        else:
-            ranks = masses.new_empty(shots, dtype=torch.long)
-        dist.broadcast(ranks, src=0)
-        mine = ranks == state.rank
-        nshot = int(mine.sum())
-        indices = ranks.zero_()
-        if nshot:
-            samples = block_sample(probs, nshot, block_size)
-            indices[mine] = indices.new_tensor(samples) + offset
-        dist.all_reduce(indices)
-        counts = Counter(indices.tolist())
-        if with_prob:
-            # Different ranks can share a measured prefix. Sum their probabilities
-            # for each distinct outcome, including ranks that drew no shots.
-            keys = indices.new_tensor(list(counts)) - offset
-            valid = (keys >= 0) & (keys < probs.numel())
-            values = probs[keys.clamp(0, probs.numel() - 1)].masked_fill_(~valid, 0)
-            dist.reduce(values, dst=0)
-        if state.rank != 0:
-            return {}
-
+    counts, values = _sample_shards(
+        state,
+        wires,
+        shots,
+        with_prob,
+        block_size,
+        nglobal=state.nmode_global,
+        nlocal=state.nmode_local,
+        cutoff=state.cutoff,
+    )
     results = {}
     for i, (key, count) in enumerate(counts.items()):
-        pattern = FockState(decimal_to_list(key, cutoff, len(wires)))
-        results[pattern] = (count, values[i]) if with_prob else count
+        pattern = FockState(decimal_to_list(key, state.cutoff, len(wires)))
+        results[pattern] = (count, values[i]) if values is not None else count
     return results
