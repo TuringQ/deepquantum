@@ -128,6 +128,15 @@ def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
     torch.testing.assert_close(actual, expected.reshape_as(actual) if backend == 'fock' else expected)
 
 
+def test_bosonic_marginal_underflowed_cat_weight():
+    # The interference weights underflow to zero in FP32 while the complex Gaussian overflows.
+    cat = dqp.CatState(8.0, 0.0).float()
+    assert cat.weight[0, 2] == 0
+    density = cat.marginal(0, phi=math.pi / 2, xrange=1, npoints=3, plot=False)
+    vacuum = dqp.BosonicState('vac', nmode=1).float()
+    torch.testing.assert_close(density, vacuum.marginal(0, xrange=1, npoints=3, plot=False))
+
+
 def test_gkp_mixed_angle_precision_and_gradient():
     def mean(theta):
         cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
@@ -137,8 +146,10 @@ def test_gkp_mixed_angle_precision_and_gradient():
 
     theta = torch.tensor(0.35, dtype=torch.float32, requires_grad=True)
     value = mean(theta)
-    torch.testing.assert_close(value, mean(theta.item()), atol=1e-12, rtol=0)
-    slope = (mean(theta.item() + 1e-6) - mean(theta.item() - 1e-6)) / 2e-6
+    # Use the same envelope truncation for all three double-precision reference points.
+    reference = theta.detach().double().requires_grad_()
+    torch.testing.assert_close(value, mean(reference), atol=1e-12, rtol=0)
+    slope = (mean(reference + 1e-6) - mean(reference - 1e-6)) / 2e-6
     torch.testing.assert_close(torch.autograd.grad(value, theta)[0], slope.float())
 
 

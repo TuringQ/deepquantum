@@ -206,9 +206,14 @@ Only `wires`, `theta` and `phi` can be passed positionally. Pass `label`, `epsil
 For standalone states, use `GKPStateBosonic` and `QunaughtStateBosonic` for Gaussian sums, or `GKPStateBargmann` and `QunaughtStateBargmann` for Bargmann kets.
 Both circuit methods select the representation from the backend.
 
-Bosonic `amp_cutoff` filters absolute Gaussian weights before normalization. For both states it defaults to `1e-9` for single-precision `epsilon` and `1e-12` for double precision. Python floats use the PyTorch default dtype at construction.
-A single-precision logical zero at `epsilon=0.05` retains 831 components. The circuit registers inputs separately and multiplies their component counts when it forms the joint state.
-For three FP32 inputs `('+i', '+', '0')` at `epsilon=0.32`, setting `amp_cutoff=1e-5` reduces the count from 3,379,229 to 388,125.
+Bosonic `amp_cutoff` defaults to `1e-9` for single-precision `epsilon` and `1e-12` for double precision. A Python float for `epsilon` uses the current PyTorch default dtype.
+For qunaught and fixed GKP inputs, the threshold applies to absolute Gaussian weights before normalization.
+If `theta` or `phi` requires gradients, GKP applies it to the damping envelope so that terms with zero weight can still contribute derivatives.
+This can change the forward result, especially with loose cutoffs. Keep the same angles trainable when comparing nearby points.
+At `epsilon=0.05` in FP32, logical zero retains 831 components with fixed angles and 1,649 with trainable angles.
+
+The circuit registers inputs separately and multiplies their component counts when it forms the joint state.
+For three FP32 inputs `('+i', '+', '0')` at `epsilon=0.32`, setting `amp_cutoff=1e-5` reduces the count from 2,646,977 to 388,125.
 Check convergence for the observables you need. A loose threshold can yield negative photon means or variances.
 
 Bargmann `env_cutoff` filters the relative peak envelope of each comb and defaults to `1e-4`.

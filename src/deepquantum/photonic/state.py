@@ -1322,9 +1322,9 @@ class BosonicState(nn.Module):
         xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
         xlist.append(npoints)
         assert len(xlist) == 3
-        xvec = torch.linspace(*xlist)
+        xvec = torch.linspace(*xlist, dtype=self.cov.dtype, device=self.cov.device)
         if not isinstance(wire, torch.Tensor):
-            wire = torch.tensor(wire).reshape(1)
+            wire = torch.tensor(wire, device=self.cov.device).reshape(1)
         idx = torch.cat([wire, wire + self.nmode])  # xxpp order
         cov = self.cov[..., idx[:, None], idx]
         mean = self.mean[..., idx, :]
@@ -1334,14 +1334,21 @@ class BosonicState(nn.Module):
         cov = cov[..., 0, 0].unsqueeze(1)
         mean = mean[..., 0, 0].unsqueeze(1)
         prefactor = 1 / (torch.sqrt(2 * torch.pi * cov))  # (batch, 1, ncomb)
-        # (batch, npoints, ncomb)
-        log_marg_vals = torch.log(self.weight.unsqueeze(1) * prefactor) - 0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
-        marginal_vals = torch.exp(log_marg_vals).sum(2).real
+        # Keep nonzero weights in log space for complex means. A zero weight can still have
+        # a nonzero derivative, so multiply it outside the exponential and never take log(0).
+        coeff = self.weight.unsqueeze(1) * prefactor
+        zero = coeff == 0
+        log_coeff = torch.where(zero, 1, coeff).log()
+        exponent = log_coeff - 0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
+        # A complex mean can make the unweighted Gaussian overflow after its weight underflows.
+        overflow = zero & (exponent.real >= math.log(torch.finfo(cov.dtype).max))
+        gaussian = exponent.masked_fill(overflow, -torch.inf).exp()
+        marginal_vals = (torch.where(zero, coeff, 1) * gaussian).sum(2).real
         if plot:
             plt.subplots(1, 1, figsize=(12, 10))
             plt.xlabel('Quadrature q')
             plt.ylabel('Wave function')
-            plt.plot(xvec.cpu(), marginal_vals[k].cpu())
+            plt.plot(xvec.cpu(), marginal_vals[k].detach().cpu())
             plt.show()
         return marginal_vals
 
@@ -1527,12 +1534,16 @@ class GKPStateBosonic(BosonicState):
         theta: Bloch polar angle in radians. Default: a random angle.
         phi: Bloch azimuth in radians. Default: a random angle.
         epsilon: Positive finite-energy damping parameter. Default: 0.05.
-        amp_cutoff: Threshold on absolute Gaussian component weights before normalization.
+        amp_cutoff: Threshold on absolute Gaussian weights before normalization. When either angle
+            requires gradients, the threshold applies to the damping envelope alone.
             Default: ``None`` uses 1e-9 for single-precision ``epsilon`` and 1e-12 for double precision.
         cutoff: Fock dimension for readout only. Default: 5.
 
     Note:
-        With single-precision ``epsilon=0.05``, logical zero retains 831 components by default.
+        Trainable angles retain terms with zero weight but nonzero derivatives. This can change
+        the forward approximation, especially for loose cutoffs. Keep ``requires_grad`` consistent
+        when comparing nearby angles. At single-precision ``epsilon=0.05``, logical zero retains
+        831 components with fixed angles and 1649 with trainable angles at the default cutoff.
         Component counts multiply across independent modes. A larger ``amp_cutoff`` reduces cost
         but can produce negative photon statistics when positive and negative weights cancel.
     """
@@ -1547,12 +1558,15 @@ class GKPStateBosonic(BosonicState):
     ) -> None:
         epsilon, eps, threshold = _bosonic_grid_params(epsilon, amp_cutoff)
         nmode = 1
-        if theta is None:
-            theta = torch.rand(1)[0] * 2 * torch.pi
-        if phi is None:
-            phi = torch.rand(1)[0] * 2 * torch.pi
-        theta = _as_real_tensor(theta).to(epsilon.device)
-        phi = _as_real_tensor(phi).to(epsilon.device)
+
+        def angle_input(value):
+            if value is None:
+                return torch.rand(1)[0] * 2 * torch.pi
+            if isinstance(value, (list, tuple)):
+                (value,) = value
+            return value
+
+        theta, phi = angle_input(theta), angle_input(phi)
         self.epsilon = epsilon
         exp_eps = torch.exp(-2 * epsilon)
         self.amp_cutoff = exp_eps.new_tensor(threshold)
@@ -1562,14 +1576,15 @@ class GKPStateBosonic(BosonicState):
         grid_x, grid_y = torch.meshgrid(coords, coords, indexing='ij')
         means = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)], dim=1)
 
-        k = means[:, 0]
-        l = means[:, 1]
-        # Promote mixed angles together without extracting Python scalars from the input tensors.
-        angles = torch.stack([theta.reshape(()), phi.reshape(())])
-        thetas, phis = angles[:, None].expand(2, len(k))
-        weights = self._update_weight(k, l, thetas, phis)
-
-        filt = abs(weights) > self.amp_cutoff
+        # Compute the envelope on the floating-point grid before converting indices to integers.
+        radius_sq = means.square().sum(-1)
+        envelope = torch.exp(-0.25 * torch.pi * radius_sq * (1 - exp_eps) / (1 + exp_eps))
+        coefficients = self._lattice_coefficients(theta, phi, envelope)
+        row, col = means.long().remainder(4).unbind(-1)
+        weights = coefficients[row, col] * envelope
+        # Only angular derivatives can survive at a zero of a logical coefficient.
+        trainable = any(isinstance(a, torch.Tensor) and a.requires_grad for a in (theta, phi))
+        filt = (envelope if trainable else weights.abs()) > self.amp_cutoff
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
         means = means[filt]
@@ -1585,71 +1600,35 @@ class GKPStateBosonic(BosonicState):
         super().__init__(state, nmode, cutoff)
         self._normalized_source = True
 
-    def _update_weight(self, k: torch.Tensor, l: torch.Tensor, theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
-        """Compute the updated coefficients c_{k, l}(theta, phi) for given k, l, theta, and phi.
+    @staticmethod
+    def _lattice_coefficients(theta: Any, phi: Any, envelope: torch.Tensor) -> torch.Tensor:
+        """Return the 4-by-4 periodic coefficients in Eq. (43) and Appendix B of arXiv:2103.05530."""
+        dtype = envelope.dtype
+        for angle in (theta, phi):
+            if isinstance(angle, torch.Tensor):
+                dtype = torch.promote_types(dtype, angle.dtype)
 
-        See https://arxiv.org/abs/2103.05530 Eq.(43) and (B1)
-        """
-        # Ensure that k and l are integers
-        k = k.long()
-        l = l.long()
+        def sincos(angle: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            if isinstance(angle, torch.Tensor):
+                angle = angle.to(device=envelope.device, dtype=dtype).reshape(())
+                return angle.sin(), angle.cos()
+            # Preserve exact zeros of the logical labels before rounding Python angles to FP32.
+            sine = 0.0 if angle == math.pi else math.sin(angle)
+            cosine = 0.0 if abs(angle) == math.pi / 2 else math.cos(angle)
+            return envelope.new_tensor([sine, cosine], dtype=dtype).unbind()
 
-        k_mod_2 = k % 2
-        l_mod_2 = l % 2
-        k_mod_4 = k % 4
-        l_mod_4 = l % 4
-
-        result = torch.zeros_like(theta)
-
-        # Case 1: k mod 2 == 0 and l mod 2 == 0
-        mask1 = (k_mod_2 == 0) & (l_mod_2 == 0)
-        result[mask1] = 1
-
-        # Case 2: k mod 4 == 0 and l mod 2 == 1
-        mask2 = (k_mod_4 == 0) & (l_mod_2 == 1)
-        result[mask2] = torch.cos(theta[mask2])
-
-        # Case 3: k mod 4 == 2 and l mod 2 == 1
-        mask3 = (k_mod_4 == 2) & (l_mod_2 == 1)
-        result[mask3] = -torch.cos(theta[mask3])
-
-        # Case 4: k mod 4 == 3 and l mod 4 == 0
-        mask4_1 = (k_mod_4 == 3) & (l_mod_4 == 0)
-        result[mask4_1] = torch.sin(theta[mask4_1]) * torch.cos(phi[mask4_1])
-
-        # Case 5: k mod 4 == 1 and l mod 4 == 0
-        mask4_2 = (k_mod_4 == 1) & (l_mod_4 == 0)
-        result[mask4_2] = torch.sin(theta[mask4_2]) * torch.cos(phi[mask4_2])
-
-        # Case 6: k mod 4 == 3 and l mod 4 == 2
-        mask4_3 = (k_mod_4 == 3) & (l_mod_4 == 2)
-        result[mask4_3] = -torch.sin(theta[mask4_3]) * torch.cos(phi[mask4_3])
-
-        # Case 7: k mod 4 == 1 and l mod 4 == 2
-        mask4_4 = (k_mod_4 == 1) & (l_mod_4 == 2)
-        result[mask4_4] = -torch.sin(theta[mask4_4]) * torch.cos(phi[mask4_4])
-
-        # Case 8: k mod 4 == 3 and l mod 4 == 3
-        mask5_1 = (k_mod_4 == 3) & (l_mod_4 == 3)
-        result[mask5_1] = -torch.sin(theta[mask5_1]) * torch.sin(phi[mask5_1])
-
-        # Case 9: k mod 4 == 1 and l mod 4 == 1
-        mask5_2 = (k_mod_4 == 1) & (l_mod_4 == 1)
-        result[mask5_2] = -torch.sin(theta[mask5_2]) * torch.sin(phi[mask5_2])
-
-        # Case 10: k mod 4 == 3 and l mod 4 == 1
-        mask5_3 = (k_mod_4 == 3) & (l_mod_4 == 1)
-        result[mask5_3] = torch.sin(theta[mask5_3]) * torch.sin(phi[mask5_3])
-
-        # Case 11: k mod 4 == 1 and l mod 4 == 3
-        mask5_4 = (k_mod_4 == 1) & (l_mod_4 == 3)
-        result[mask5_4] = torch.sin(theta[mask5_4]) * torch.sin(phi[mask5_4])
-
-        exp_eps = torch.exp(-2 * self.epsilon)
-        prefactor = torch.exp(-0.25 * torch.pi * (l**2 + k**2) * (1 - exp_eps) / (1 + exp_eps))
-
-        weight = result * prefactor  # update coefficient
-        return weight
+        sin_theta, z = sincos(theta)
+        sin_phi, cos_phi = sincos(phi)
+        x, y = sin_theta * cos_phi, sin_theta * sin_phi
+        one = torch.ones_like(z)
+        return torch.stack(
+            [
+                torch.stack([one, z, one, z]),
+                torch.stack([x, -y, -x, y]),
+                torch.stack([one, -z, one, -z]),
+                torch.stack([x, y, -x, -y]),
+            ]
+        )
 
 
 class QunaughtStateBosonic(BosonicState):

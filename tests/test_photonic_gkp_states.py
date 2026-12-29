@@ -101,6 +101,66 @@ def test_default_gkp_cutoff_follows_damping_precision(dtype, threshold):
         assert torch.equal(getattr(state, name), getattr(explicit, name))
 
 
+@ket_units
+@pytest.mark.parametrize('tensor_angles', [False, True])
+def test_double_gkp_weights_independent_of_default_dtype(tensor_angles):
+    eps = torch.tensor(0.05, dtype=torch.double)
+    angles = torch.tensor(ANGLES['T'], dtype=torch.double) if tensor_angles else ANGLES['T']
+    state = dqp.GKPStateBosonic(*angles, eps, amp_cutoff=1e-5)
+    reference = grid_state('T', eps, 1e-5, 'bosonic')
+    torch.testing.assert_close(state.weight, reference.weight, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('eps', [3.0, 5.0])
+def test_double_gkp_photon_number_near_vacuum(eps):
+    epsilon = torch.tensor(eps, dtype=torch.double)
+    state = dqp.GKPStateBosonic(*ANGLES['T'], epsilon)
+    cir = dq.QumodeCircuit(1, state, backend='bosonic')
+    cir()
+    reference = dqp.GKPStateBargmann(*ANGLES['T'], epsilon, env_cutoff=1e-13)
+    torch.testing.assert_close(
+        cir.photon_number_mean_var()[0], reference.photon_number_mean_var()[0], rtol=1e-4, atol=0
+    )
+
+
+@ket_units
+@pytest.mark.parametrize('dtype', [torch.float, torch.double])
+def test_bosonic_label_component_counts(dtype):
+    epsilon = torch.tensor(0.32, dtype=dtype, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+    # Training only epsilon must still discard the zero logical coefficients.
+    axial, diagonal = (139, 137) if dtype == torch.float else (179, 177)
+    for label in LOGICAL:
+        cir.gkp(0, label=label, epsilon=epsilon)
+        weight = cir.sources['0'].weight
+        assert weight.real.dtype == dtype
+        assert weight.numel() == (diagonal if label in ('+i', '-i') else axial)
+
+
+@pytest.mark.parametrize('name', ANGLES)
+@pytest.mark.parametrize('dtype', [torch.float, torch.double])
+def test_bosonic_angle_gradients_and_forward(name, dtype):
+    def readout(state):
+        density = state.marginal(0, phi=0.7, xrange=5, npoints=81, plot=False)
+        observable = torch.linspace(-1, 2, 81, dtype=density.dtype).square()
+        wigner = state.wigner(0, xrange=4, prange=4, npoints=21, normalize=False, plot=False)
+        # Sample away from both axes to probe the imaginary logical amplitude.
+        return (density * observable).sum(), wigner[0, 10, 10] + 0.37 * wigner[0, 13, 12]
+
+    def gradients(values, angles):
+        return torch.stack([torch.autograd.grad(x, angles, retain_graph=True)[0] for x in values]).double()
+
+    angles = torch.tensor(ANGLES[name], dtype=dtype, requires_grad=True)
+    eps = torch.tensor(0.3, dtype=dtype)
+    actual = readout(dqp.GKPStateBosonic(*angles, eps))
+    fixed = readout(dqp.GKPStateBosonic(*angles.detach(), eps))
+    torch.testing.assert_close(actual, fixed, atol=5e-6 if dtype == torch.float else 1e-9, rtol=0)
+
+    ref_angles = torch.tensor(ANGLES[name], dtype=torch.double, requires_grad=True)
+    expected = readout(dqp.GKPStateBargmann(*ref_angles, epsilon=0.3, env_cutoff=1e-9))
+    torch.testing.assert_close(gradients(actual, angles), gradients(expected, ref_angles), atol=3e-6, rtol=1e-5)
+
+
 def test_explicit_gkp_cutoff_and_random_angles():
     # The previous approximation remains available with an explicit weight threshold.
     state = dqp.GKPStateBosonic(0.7, 0.3, amp_cutoff=0.1)
