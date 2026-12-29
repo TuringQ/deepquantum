@@ -1116,12 +1116,12 @@ def test_single_gaussian_zero_weight_derivatives_are_linear():
         torch.testing.assert_close(fn(torch.tensor(0.3)), torch.tensor(0.3), msg=fn.__name__)
 
 
-def _poisson_raw_moment(lam: float | torch.Tensor, order: int) -> float | torch.Tensor:
+def _poisson_raw_moments(lam: float | torch.Tensor, order: int) -> list[float | torch.Tensor]:
     # Touchard recurrence E[n^(k+1)] = lam * sum_i C(k, i) E[n^i], independent of the implementation.
     moments = [1.0]
     for k in range(order):
         moments.append(lam * sum(math.comb(k, i) * moments[i] for i in range(k + 1)))
-    return moments[order]
+    return moments
 
 
 def _weighted_coherent(backend, w, alpha):
@@ -1190,7 +1190,7 @@ def test_thermal_mixture_overflow_preserves_other_orders_and_gradients(device):
     ref = n.detach().cpu().double().requires_grad_()
     moments = _thermal_raw_moments(torch.stack([ref, torch.ones_like(ref)], -1), 8)
     w = weights.cpu().double()
-    for orders, normalize in [([1, 4, 8], False), ([8, 7, 4, 4], True)]:
+    for orders, normalize in [([1, 4, 8], False), ([8, 7, 4, 4, 2, 1], True)]:
         expected = torch.stack([(w * moments[k]).sum(1) for k in orders], -1)
         if normalize:
             expected = expected / w.sum(1, keepdim=True)
@@ -1257,6 +1257,27 @@ def test_double_thermal_overflow_preserves_reverse_and_forward_derivatives(backe
     slope = torch.autograd.grad(result[1], x, create_graph=True)[0]
     torch.testing.assert_close(slope, expected[1])
     torch.testing.assert_close(torch.autograd.grad(slope, x)[0], 36 * x + 12)
+
+
+def test_thermal_mixture_isolates_overflow_in_values_and_weight_tangents():
+    """The sixth moment can overflow in the weight JVP even when the primal needs no scaling."""
+    n = torch.tensor([1e9, 1.0], dtype=torch.double)
+    cov = (1 + 2 * n[:, None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 2, 1, dtype=torch.cdouble)
+    powers = [(k,) for k in range(1, 7)]
+
+    def read(w):
+        weights = torch.stack([w, torch.ones_like(w)])
+        return photon_number_moments_bosonic(cov, mean, weights, [0], powers=powers, normalize=False)[0]
+
+    bright, dim = torch.stack(_thermal_raw_moments(n, 6)[1:]).unbind(1)
+    # At zero weight all values fit. The same scale as a weight or a
+    # tangent makes only the sixth entry exceed double precision.
+    scale = n.new_tensor(1e253)
+    value, tangent = torch.func.jvp(read, (n.new_zeros(()),), (scale,))
+    torch.testing.assert_close(value, dim)
+    torch.testing.assert_close(tangent, scale * bright)
+    torch.testing.assert_close(read(scale), scale * bright + dim)
 
 
 def test_thermal_moment_with_stirling_coefficients_larger_than_double():
@@ -1368,13 +1389,13 @@ def test_large_mps_mixture_preserves_weak_poisson_terms():
     mean = torch.stack([2 * x, torch.zeros_like(x)], -1).cfloat().unsqueeze(-1)
     cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to('mps')
     alpha = a.detach().cpu().double().requires_grad_()
-    raw = _poisson_raw_moment(alpha.square(), 20)
-    slope = torch.autograd.grad(raw.sum(), alpha)[0]
+    raw = torch.stack(_poisson_raw_moments(alpha.square(), 20)[1:], -1)
+    slope = torch.autograd.grad(raw[:, -1].sum(), alpha)[0]
     for w in (0.5, 1e-20):
         cir(state=[cov, mean, a.new_tensor([w, 1 - w]).expand(len(a), -1)])
-        value = cir.photon_number_moments(powers=[(20,)], normalize=False)
-        grad = torch.autograd.grad(value.sum(), a, retain_graph=True)[0]
-        torch.testing.assert_close(value[:, 0].cpu().double(), w * raw, rtol=1e-5, atol=0)
+        value = cir.photon_number_moments(powers=[(k,) for k in range(1, 21)], normalize=False)
+        grad = torch.autograd.grad(value[:, -1].sum(), a, retain_graph=True)[0]
+        torch.testing.assert_close(value.cpu().double(), w * raw, rtol=1e-5, atol=0)
         torch.testing.assert_close(grad.cpu().double(), w * slope, rtol=1e-5, atol=0)
 
 
@@ -1391,8 +1412,8 @@ def test_weighted_raw_marginals_with_joint_products(device):
 
     alpha, weight = a.detach().cpu().double(), w.detach().cpu().double()
     lam = alpha.square()
-    raw = _poisson_raw_moment(lam, 40)
-    slope = 2 * (_poisson_raw_moment(lam, 41) - lam * raw) / alpha
+    raw, following = _poisson_raw_moments(lam, 41)[-2:]
+    slope = 2 * (following - lam * raw) / alpha
     for rows in [[(40, 0)], [(0, 1), (40, 0), (1, 1), (0, 0), (40, 0)]]:
         values = cir.photon_number_moments(powers=rows, normalize=False)
         expected = {(40, 0): weight * raw, (0, 1): weight, (1, 1): weight * lam, (0, 0): weight}
@@ -1773,8 +1794,8 @@ def test_weighted_bright_coherent_moments_and_gradient(device):
     cir(state=[cov, mean, torch.tensor([[1e-6]], device=device)])
     # The Poisson raw moment is a polynomial in lambda = alpha**2.
     # Its derivative w.r.t. lambda is (M_{k+1} - lambda M_k) / lambda.
-    moment = _poisson_raw_moment(100.0, 20)
-    slope = 0.2 * (_poisson_raw_moment(100.0, 21) - 100 * moment)
+    moment, following = _poisson_raw_moments(100.0, 21)[-2:]
+    slope = 0.2 * (following - 100 * moment)
     result = cir.photon_number_moments(powers=[(0,), (1,), (20,)], normalize=False)
     expected = torch.tensor([[1e-6, 1e-4, 1e-6 * moment]], device=device)
     torch.testing.assert_close(result, expected, rtol=1e-5, atol=0)
@@ -1795,7 +1816,7 @@ def test_weighted_coherent_factorial_moments(backend, alpha, order):
 def test_single_gaussian_weighted_moments_beyond_float32(backend, alpha, order):
     # The unweighted moment exceeds float32 but the weighted one fits, so the weight must be applied
     # before casting to the output dtype; a zero weight gives zero, not 0 * inf.
-    expected = _poisson_raw_moment(alpha**2, order)
+    expected = _poisson_raw_moments(alpha**2, order)[-1]
     assert expected > torch.finfo(torch.float32).max > 1e-6 * expected
     cir = _weighted_coherent(backend, torch.tensor(1e-6), alpha)
     got = cir.photon_number_moments(powers=[(order,)], normalize=False)
