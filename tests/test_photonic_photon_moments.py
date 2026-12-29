@@ -86,6 +86,74 @@ def test_squeezed_and_tmsv_exact_correlations(backend):
     torch.testing.assert_close(g2_2[0], expected_g2_2)
 
 
+@pytest.mark.parametrize('squeezed', [False, True])
+def test_gaussian_fourth_moment_of_one_mode(squeezed):
+    """The marginal count is Poisson for a coherent state and geometric for a two-mode squeezed vacuum."""
+    r = torch.tensor(0.45, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    if squeezed:
+        cir.s2([0, 1], r, 0.0)
+        n = r.sinh().square()
+        raw = n + 14 * n**2 + 36 * n**3 + 24 * n**4
+        central = n + 10 * n**2 + 18 * n**3 + 9 * n**4
+    else:
+        cir.d(0, r, 0.0)
+        n = r.square()
+        raw = n + 7 * n**2 + 6 * n**3 + n**4
+        central = n + 3 * n**2
+    cir.double()
+    cir()
+    for centered, expected in [(False, raw), (True, central)]:
+        marginal = cir.photon_number_moments(powers=[(4, 0)], centered=centered)
+        selected = cir.photon_number_moments(wires=[0], powers=[(4,)], centered=centered)
+        torch.testing.assert_close(marginal, selected)
+        torch.testing.assert_close(marginal.squeeze(), expected, atol=1e-12, rtol=1e-11)
+        grad = torch.autograd.grad(marginal.sum(), r, retain_graph=True)[0]
+        torch.testing.assert_close(grad, torch.autograd.grad(expected, r, retain_graph=True)[0])
+    if squeezed:
+        joint = cir.photon_number_moments(powers=[(2, 2)])
+        torch.testing.assert_close(joint.squeeze(), raw)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('centered', [False, True])
+def test_gaussian_single_mode_matches_joint_recurrence(device, centered, monkeypatch):
+    monkeypatch.setattr(dqp, 'hbar', 0.5)
+    monkeypatch.setattr(dqp, 'kappa', 1.0)
+    dtype = torch.double if device == 'cpu' else torch.float
+    cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    cir.thermal(0, 0.4)
+    cir.s(1, encode=True)
+    cir.d(1, encode=True)
+    cir.bs([0, 1], [0.39, -0.21])
+    cir.to(dtype)
+    cir.to(device)
+    data = torch.tensor(
+        [[0.31, 0.41, 0.73, 0.27], [0.18, -0.2, 0.35, 0.6]], device=device, dtype=dtype, requires_grad=True
+    )
+    cir(data)
+    rows = [(4, 0), (0, 0), (2, 0), (8, 0), (1, 0), (4, 0), (3, 0)]
+    values = cir.photon_number_moments([1, 0], powers=rows, centered=centered)
+    # Adding a marginal on the other wire forces the general multimode calculation.
+    joint = cir.photon_number_moments([1, 0], powers=[*rows, (0, 4)], centered=centered)
+    tol = 3e-5 if device == 'mps' else 1e-11
+    torch.testing.assert_close(values, joint[:, :-1], rtol=tol, atol=tol)
+    grad = torch.autograd.grad(values.sum(), data, retain_graph=True)[0]
+    expected = torch.autograd.grad(joint[:, :-1].sum(), data)[0]
+    torch.testing.assert_close(grad, expected, rtol=tol, atol=tol)
+
+
+def test_gaussian_kernel_keeps_complex_displacements():
+    """The continued Gaussian kernel uses d^T d, including the imaginary displacement."""
+    t = torch.tensor(1.0, dtype=torch.double, requires_grad=True)
+    mean = torch.stack([t.new_tensor(2.0), 1j * t]).reshape(2, 1)
+    raw = photon_number_moments_gaussian(torch.eye(2, dtype=t.dtype), mean, [0], powers=[(2,)])
+    n = 1 - t.square() / 4
+    expected = n + n.square()
+    torch.testing.assert_close(raw.squeeze(), expected)
+    torch.testing.assert_close(torch.autograd.grad(raw.sum(), t)[0], torch.autograd.grad(expected, t)[0])
+
+
 @pytest.mark.parametrize('den_mat', [False, True])
 def test_fock_number_state_non_gaussian_moments(den_mat):
     # Prepare |2, 1> on Bargmann and Fock backends.
@@ -465,6 +533,10 @@ def test_photon_number_moments_device_dtype_and_grad(device, dtype, backend):
             # Parameter gradient without vmap avoids upstream PyTorch MPS scatter/vmap limitations while
             # verifying full forward + backward parity of photon_number_moments on Apple GPUs.
             params = torch.tensor([0.35, 0.2], device=target_device, dtype=dtype, requires_grad=True)
+            if backend == 'fock':
+                # Exercise both squeezing phase derivatives in the same CPU/MPS comparison.
+                cir.s(0, params[0], params[1])
+                cir.s2([0, 1], params[1], params[0])
             cir.bs([0, 1], [params[0], params[1]])
             cir.loss_db(0, 0.5)
             cir.to(device=target_device, dtype=dtype)
@@ -565,13 +637,24 @@ def test_bargmann_tdm_loop_photon_number_moments_matches_global():
     torch.testing.assert_close(p_loop, p_g, atol=1e-12, rtol=1e-11)
 
 
-@pytest.mark.parametrize('method', ['photon_number_moments', 'photon_number_mean_var'])
-def test_distributed_moment_guard(method):
-    """Expose the distributed readout limitation at the public method boundary."""
-    cir = dq.DistributedQumodeCircuit(1, 'vac', cutoff=2)
-    cir()
-    with pytest.raises(NotImplementedError, match='distributed'):
-        getattr(cir, method)()
+def test_distributed_moments_without_process_group():
+    """A single shard retains the Fock weight and the cutoff of the supplied state."""
+    state = dq.DistributedFockState([(0.5, [2, 1]), (0.5j, [0, 0])], cutoff=3)
+    cir = dq.DistributedQumodeCircuit(2, state)
+    # The trainable phase leaves photon counts unchanged. Inference reuses the local storage.
+    cir.ps(0, torch.tensor(0.35, requires_grad=True))
+    amps = state.amps
+    assert cir().amps is amps and not amps.requires_grad
+    with torch.no_grad():
+        assert not cir(with_grad=True).amps.requires_grad
+    cov, mean = cir.photon_number_moments([1, 0])
+    torch.testing.assert_close(mean, torch.tensor([[0.5, 1.0]]))
+    torch.testing.assert_close(cov, torch.tensor([[[0.25, 0.5], [0.5, 1.0]]]))
+    factorial = cir.photon_number_moments([1, 0], powers=[(0, 0), (1, 2)], normal_ordered=True, normalize=False)
+    torch.testing.assert_close(factorial, torch.tensor([[0.5, 0.5]]))
+    mean, var = cir.photon_number_mean_var([1, 0])
+    torch.testing.assert_close(mean, torch.tensor([[0.5, 0.25]]))
+    torch.testing.assert_close(var, torch.tensor([[0.75, 0.1875]]))
 
 
 def test_photon_number_moments_validation_and_unsupported():
@@ -1033,12 +1116,12 @@ def test_single_gaussian_zero_weight_derivatives_are_linear():
         torch.testing.assert_close(fn(torch.tensor(0.3)), torch.tensor(0.3), msg=fn.__name__)
 
 
-def _poisson_raw_moment(lam: float, order: int) -> float:
+def _poisson_raw_moments(lam: float | torch.Tensor, order: int) -> list[float | torch.Tensor]:
     # Touchard recurrence E[n^(k+1)] = lam * sum_i C(k, i) E[n^i], independent of the implementation.
     moments = [1.0]
     for k in range(order):
         moments.append(lam * sum(math.comb(k, i) * moments[i] for i in range(k + 1)))
-    return moments[order]
+    return moments
 
 
 def _weighted_coherent(backend, w, alpha):
@@ -1056,8 +1139,9 @@ def _weighted_coherent(backend, w, alpha):
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('components', [1, 2])
 @pytest.mark.parametrize(('nbar', 'weight'), [(10, 1e-6), (20, 1e-8)])
-def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
+def test_weighted_thermal_moments_and_gradient(device, components, nbar, weight):
     # Thermal factorial moments are j! nbar**j. Convert with exact integer Stirling numbers.
     order = 20
     stirling = [1]
@@ -1068,14 +1152,282 @@ def test_weighted_thermal_moments_and_gradient(device, nbar, weight):
     slope = weight * sum(j * term for j, term in enumerate(terms)) / nbar
 
     n = torch.tensor(float(nbar), device=device, requires_grad=True)
-    cov = (2 * n + 1) * torch.eye(2, device=device)[None, None]
-    mean = torch.zeros(1, 1, 2, 1, dtype=torch.cfloat, device=device)
+    cov = (1 + 2 * torch.stack([n, 0 * n]).repeat(2)).diag()[None, None]
+    mean = torch.zeros(1, 1, 4, 1, dtype=torch.cfloat, device=device)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    weights = torch.tensor([[weight], [0.0]], device=device).expand(-1, components) / components
+    cir(state=[cov, mean, weights])
+    for wires, rows in [([0], [(order,)]), ([0, 1], [(order, 0), (0, 1)])]:
+        result = cir.photon_number_moments(wires, powers=rows, normalize=False)[:, 0]
+        assert result[0].item() == pytest.approx(expected, rel=1e-5)
+        assert result[1].item() == 0
+        assert torch.autograd.grad(result.sum(), n, retain_graph=True)[0].item() == pytest.approx(slope, rel=1e-5)
+
+
+def _thermal_raw_moments(nbar, order):
+    # For geometric photon counts, N conditioned on N > 0 has the law of 1 + N.
+    moments = [1]
+    for k in range(1, order + 1):
+        moments.append(nbar * sum(math.comb(k, j) * moments[j] for j in range(k)))
+    return moments
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_thermal_mixture_overflow_preserves_other_orders_and_gradients(device):
+    """The eighth moment can exceed float32 while its slope and the seventh moment still fit."""
+    n = torch.tensor([3e4, 1.8e4, 3e4, 1e6, 1e5], device=device, requires_grad=True)
+    weights = n.new_tensor([[0.5, 0.5], [0.5, 0.5], [1e-6, 0.5], [0.0, 1.0], [0.5, 0.5]])
+    mean = torch.zeros(len(n), 2, 2, 1, dtype=torch.cfloat, device=device)
+    eye = torch.eye(2, device=device)
+
+    def read(x, orders, normalize):
+        occupation = torch.stack([x, torch.ones_like(x)], -1)
+        cov = (1 + 2 * occupation[..., None, None]) * eye
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+        cir(state=[cov, mean, weights])
+        return cir.photon_number_moments(powers=[(k,) for k in orders], normalize=normalize)
+
+    ref = n.detach().cpu().double().requires_grad_()
+    moments = _thermal_raw_moments(torch.stack([ref, torch.ones_like(ref)], -1), 8)
+    w = weights.cpu().double()
+    for orders, normalize in [([1, 4, 8], False), ([8, 7, 4, 4, 2, 1], True)]:
+        expected = torch.stack([(w * moments[k]).sum(1) for k in orders], -1)
+        if normalize:
+            expected = expected / w.sum(1, keepdim=True)
+        actual = read(n, orders, normalize)
+        assert actual.device == n.device and actual.dtype == n.dtype
+        torch.testing.assert_close(actual.cpu(), expected.float(), rtol=1e-5, atol=0)
+        for order in dict.fromkeys(orders):
+            j = orders.index(order)
+            slope = torch.autograd.grad(expected[:, j].sum(), ref, retain_graph=True)[0]
+            grad = torch.autograd.grad(actual[:, j].sum(), n, retain_graph=True)[0]
+            torch.testing.assert_close(grad.cpu(), slope.float(), rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_zero_weight_thermal_component_beyond_double_range(device):
+    """A bright component with zero mass still has a nonzero weight derivative."""
+    n = torch.tensor([[1e35, 1.0], [1e20, 1.0]], device=device, requires_grad=True)
+    weight = n.new_tensor([[0.0, 1.0], [0.5, 0.5]], requires_grad=True)
+    cov = (1 + 2 * n[..., None, None]) * torch.eye(2, device=device)
+    mean = torch.zeros(2, 2, 2, 1, dtype=torch.cfloat, device=device)
     cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
-    cir(state=[cov, mean, torch.tensor([[weight], [0.0]], device=device)])
-    result = cir.photon_number_moments(powers=[(order,)], normalize=False)
-    assert result[0].item() == pytest.approx(expected, rel=1e-5)
-    assert result[1].item() == 0
-    assert torch.autograd.grad(result.sum(), n)[0].item() == pytest.approx(slope, rel=1e-5)
+    cir(state=[cov, mean, weight])
+
+    raw = _thermal_raw_moments(1, 20)[20]
+    for options, expected in [
+        ({}, raw),
+        ({'normal_ordered': True}, math.factorial(20)),
+        ({'centered': True}, (1 + raw) / 2),
+    ]:
+        result = cir.photon_number_moments(powers=[(1,), (20,)], **options)
+        assert result[0, 1].item() == pytest.approx(expected, rel=1e-5)
+        assert result[1, 1].isposinf()
+        dn, dw = torch.autograd.grad(result[0, 1], (n, weight), retain_graph=True)
+        assert dn[0, 0] == 0 and dw[0, 1] == 0
+        assert (dn[1] == 0).all() and (dw[1] == 0).all()
+        grad = torch.autograd.grad(result[:, 0].sum(), weight, retain_graph=True)[0]
+        expected_grad = torch.zeros_like(n) if options.get('centered') else n - (n * weight).sum(1, keepdim=True)
+        torch.testing.assert_close(grad, expected_grad)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_double_thermal_overflow_preserves_reverse_and_forward_derivatives(backend):
+    """The third moment overflows double precision, but its first two derivatives fit."""
+    x = torch.tensor(1e150, dtype=torch.double, requires_grad=True)
+
+    def read(n):
+        cov = (1 + 2 * n) * torch.eye(2, dtype=n.dtype)
+        mean = n.new_zeros(2, 1)
+        powers = [(1,), (3,), (2,)]
+        if backend == 'gaussian':
+            return photon_number_moments_gaussian(cov, mean, [0], powers=powers)[0]
+        return photon_number_moments_bosonic(
+            cov.expand(2, -1, -1), mean.cdouble().expand(2, -1, -1), n.new_full((2,), 0.5), [0], powers=powers
+        )[0]
+
+    # Thermal third moment M_3 = 6 n^3 + 6 n^2 + n.
+    y, tangent = torch.func.jvp(read, (x.detach(),), (torch.ones_like(x),))
+    assert y[1].isposinf()
+    torch.testing.assert_close(y[0], x)
+    torch.testing.assert_close(y[2], 2 * x.square() + x)
+    expected = torch.stack([torch.ones_like(x), 18 * x.square() + 12 * x + 1, 4 * x + 1])
+    torch.testing.assert_close(tangent, expected)
+    result = read(x)
+    slope = torch.autograd.grad(result[1], x, create_graph=True)[0]
+    torch.testing.assert_close(slope, expected[1])
+    torch.testing.assert_close(torch.autograd.grad(slope, x)[0], 36 * x + 12)
+
+
+def test_thermal_mixture_isolates_overflow_in_values_and_weight_tangents():
+    """The sixth moment can overflow in the weight JVP even when the primal needs no scaling."""
+    n = torch.tensor([1e9, 1.0], dtype=torch.double)
+    cov = (1 + 2 * n[:, None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 2, 1, dtype=torch.cdouble)
+    powers = [(k,) for k in range(1, 7)]
+
+    def read(w):
+        weights = torch.stack([w, torch.ones_like(w)])
+        return photon_number_moments_bosonic(cov, mean, weights, [0], powers=powers, normalize=False)[0]
+
+    bright, dim = torch.stack(_thermal_raw_moments(n, 6)[1:]).unbind(1)
+    # At zero weight all values fit. The same scale as a weight or a
+    # tangent makes only the sixth entry exceed double precision.
+    scale = n.new_tensor(1e253)
+    value, tangent = torch.func.jvp(read, (n.new_zeros(()),), (scale,))
+    torch.testing.assert_close(value, dim)
+    torch.testing.assert_close(tangent, scale * bright)
+    torch.testing.assert_close(read(scale), scale * bright + dim)
+
+
+def test_thermal_moment_with_stirling_coefficients_larger_than_double():
+    # S(250, 60) exceeds float64. The dim sample's moment and the bright
+    # sample's second-moment derivative both fit.
+    n = torch.tensor([0.001, 1e307], dtype=torch.double, requires_grad=True)
+    occupation = torch.stack([n, torch.zeros_like(n)], -1)
+    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    cov = vacuum * (1 + 2 * occupation[..., None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 2, 2, 1, dtype=torch.cdouble)
+    weights = n.new_full((2, 2), 0.5)
+    values = photon_number_moments_bosonic(cov, mean, weights, [0], powers=[(250,), (2,)])
+
+    # Sum the geometric photon-count law in log space to avoid constructing m**250.
+    m = torch.arange(1, 257, dtype=n.dtype)
+    log_terms = 250 * m.log() + m * (n[0].log() - n[0].log1p())
+    expected = 0.5 * log_terms.exp().sum() / (1 + n[0])
+    torch.testing.assert_close(values[0, 0], expected, rtol=1e-10, atol=0)
+    assert values[1].isposinf().all()
+    grad = torch.autograd.grad(values[0, 0], n, retain_graph=True)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(expected.sum(), n)[0], rtol=1e-10, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(values[:, 1].sum(), n)[0], 2 * n + 0.5)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_thermal_second_moment_with_extreme_component_weights(device):
+    """The second moment can fit even if a component overflows before weighting."""
+    n = torch.tensor([[1e20, 1.0], [1e20, 1.0], [0.125, 1.0]], device=device, requires_grad=True)
+    weights = n.new_tensor([[1e-6, 1.0], [0.0, 1.0], [1e-37, 1e-37]])
+    cov = (1 + 2 * n[..., None, None]) * torch.eye(2, device=device)
+    mean = torch.zeros(3, 2, 2, 1, dtype=torch.cfloat, device=device)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, weights])
+
+    x = n.detach().cpu().double().requires_grad_()
+    w = weights.cpu().double()
+    w = w / w.sum(1, keepdim=True)
+    first = (x * w).sum(1)
+    factorial = (2 * x.square() * w).sum(1)
+    for options, expected in [
+        ({'centered': False}, factorial + first),
+        ({'normal_ordered': True}, factorial),
+        ({'centered': True}, factorial + first - first.square()),
+    ]:
+        second, actual_mean = cir.photon_number_moments(**options)
+        torch.testing.assert_close(actual_mean[:, 0].cpu(), first.float())
+        explicit = cir.photon_number_moments(powers=[(2,)], **options)
+        slope = torch.autograd.grad(expected.sum(), x, retain_graph=True)[0]
+        for value in (second[:, 0, 0], explicit[:, 0]):
+            torch.testing.assert_close(value.cpu(), expected.float())
+            grad = torch.autograd.grad(value.sum(), n, retain_graph=True)[0]
+            torch.testing.assert_close(grad.cpu(), slope.float(), rtol=1e-5, atol=0)
+
+
+def test_double_thermal_covariance_before_and_after_weighting():
+    """The variance can fit when squaring the quadrature covariance would overflow."""
+    n = torch.tensor([1e154, 1e200], dtype=torch.double, requires_grad=True)
+    x = torch.stack([n, torch.ones_like(n)], 1)
+    cov = (1 + 2 * x[..., None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 2, 2, 1, dtype=torch.cdouble)
+    weights = n.new_tensor([[1.0, 0.0], [1e-250, 0.5]])
+    variance, first = photon_number_moments_bosonic(cov, mean, weights, [0])
+    # The second row is dominated by 2*w*n**2 / (w + 0.5), while its mean is close to one.
+    torch.testing.assert_close(first[:, 0], n.new_tensor([1e154, 1.0]))
+    torch.testing.assert_close(variance[:, 0, 0], n.new_tensor([1e308, 4e150]))
+    slope = torch.autograd.grad(variance.sum(), n)[0]
+    torch.testing.assert_close(slope, n.new_tensor([2e154, 8e-50]), rtol=1e-12, atol=0)
+
+
+def test_double_thermal_batch_preserves_tiny_gradients():
+    n = torch.tensor([1e200, 1e300], dtype=torch.double, requires_grad=True)
+    cov = (1 + 2 * n[:, None, None, None]) * torch.eye(2, dtype=n.dtype)
+    mean = torch.zeros(2, 1, 2, 1, dtype=torch.cdouble)
+    weight = n.new_full((2, 1), 1e-30)
+    result = photon_number_moments_bosonic(cov, mean, weight, [0], powers=[(1,), (3,)], normalize=False)
+    torch.testing.assert_close(result[:, 0], weight[:, 0] * n)
+    assert result[:, 1].isposinf().all()
+    slope = torch.autograd.grad(result[:, 0].sum(), n)[0]
+    torch.testing.assert_close(slope, weight[:, 0], rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_thermal_second_moment_with_overflowing_higher_order(device, backend):
+    n = torch.tensor(1e5, device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend)
+    cir.thermal(0, n)
+    cir.to(device)
+    cir()
+    for options, expected in [
+        ({}, 2 * n**2 + n),
+        ({'normal_ordered': True}, 2 * n**2),
+        ({'centered': True}, n**2 + n),
+    ]:
+        result = cir.photon_number_moments(powers=[(12,), (2,)], **options)
+        assert result[0, 0].isposinf()
+        torch.testing.assert_close(result[0, 1], expected)
+        grad = torch.autograd.grad(result[0, 1], n, retain_graph=True)[0]
+        torch.testing.assert_close(grad, torch.autograd.grad(expected, n)[0])
+
+
+@_requires_mps
+def test_large_mps_mixture_preserves_weak_poisson_terms():
+    # A vacuum component keeps the total weight near one. For a tiny coherent
+    # component, w * alpha**4 can underflow before multiplication by S(20, 2).
+    a = torch.tensor([2.0**-15, 0.125], device='mps').repeat(1024).requires_grad_()
+    x = torch.stack([a, torch.zeros_like(a)], -1)
+    cov = torch.eye(2, device='mps').expand(len(a), 2, 2, 2)
+    mean = torch.stack([2 * x, torch.zeros_like(x)], -1).cfloat().unsqueeze(-1)
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to('mps')
+    alpha = a.detach().cpu().double().requires_grad_()
+    raw = torch.stack(_poisson_raw_moments(alpha.square(), 20)[1:], -1)
+    slope = torch.autograd.grad(raw[:, -1].sum(), alpha)[0]
+    for w in (0.5, 1e-20):
+        cir(state=[cov, mean, a.new_tensor([w, 1 - w]).expand(len(a), -1)])
+        value = cir.photon_number_moments(powers=[(k,) for k in range(1, 21)], normalize=False)
+        grad = torch.autograd.grad(value[:, -1].sum(), a, retain_graph=True)[0]
+        torch.testing.assert_close(value.cpu().double(), w * raw, rtol=1e-5, atol=0)
+        torch.testing.assert_close(grad.cpu().double(), w * slope, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_weighted_raw_marginals_with_joint_products(device):
+    """Preserve weak Poisson terms and their gradients when other powers share the request."""
+    a = torch.tensor([2.0**-12, 2.0**-40], device=device, requires_grad=True)
+    w = torch.tensor([1e-20, 0.0], device=device, requires_grad=True)
+    x = torch.stack([a, torch.ones_like(a)], -1)
+    cov = torch.eye(4, device=device).expand(2, 2, 4, 4)
+    mean = torch.cat([2 * x, torch.zeros_like(x)], -1).cfloat()[:, None, :, None].expand(-1, 2, -1, -1)
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, w[:, None].expand(-1, 2) / 2])
+
+    alpha, weight = a.detach().cpu().double(), w.detach().cpu().double()
+    lam = alpha.square()
+    raw, following = _poisson_raw_moments(lam, 41)[-2:]
+    slope = 2 * (following - lam * raw) / alpha
+    for rows in [[(40, 0)], [(0, 1), (40, 0), (1, 1), (0, 0), (40, 0)]]:
+        values = cir.photon_number_moments(powers=rows, normalize=False)
+        expected = {(40, 0): weight * raw, (0, 1): weight, (1, 1): weight * lam, (0, 0): weight}
+        torch.testing.assert_close(
+            values.cpu().double(), torch.stack([expected[row] for row in rows], -1), rtol=4e-5, atol=0
+        )
+        da, dw = torch.autograd.grad(values[:, rows.index((40, 0))].sum(), (a, w), retain_graph=True)
+        torch.testing.assert_close(da.cpu().double(), weight * slope, rtol=4e-5, atol=0)
+        torch.testing.assert_close(dw.cpu().double(), raw, rtol=4e-5, atol=0)
+
+    cir(state=[cov, mean, w.new_full((2, 2), 5e-31)])
+    normalized = cir.photon_number_moments(powers=[(40, 0)])
+    torch.testing.assert_close(normalized[:, 0].cpu().double(), raw, rtol=4e-5, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(normalized.sum(), a)[0].cpu().double(), slope, rtol=4e-5, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
@@ -1093,6 +1445,21 @@ def test_equal_bright_mixture_eighth_central_moment(device):
     slope = 200 * (420 * lam**3 + 1470 * lam**2 + 238 * lam + 1)
     assert result.item() == pytest.approx(expected, rel=1e-5)
     assert torch.autograd.grad(result.sum(), alpha)[0].item() == pytest.approx(slope, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_extreme_coherent_central_moments(device):
+    """A Poisson variable's second and third central moments equal its mean."""
+    alpha = torch.tensor(1e16, device=device, requires_grad=True)
+    x = torch.stack([alpha, -alpha])
+    cov = torch.eye(2, device=device).expand(1, 2, 2, 2)
+    mean = torch.stack([2 * x, torch.zeros_like(x)], -1).cfloat()[None, :, :, None]
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, alpha.new_full((1, 2), 0.5)])
+    values = cir.photon_number_moments(powers=[(40,), (2,), (3,)], centered=True)
+    assert values[0, 0].isposinf()
+    torch.testing.assert_close(values[0, 1:], alpha.square().expand(2))
+    torch.testing.assert_close(torch.autograd.grad(values[0, 1:].sum(), alpha)[0], 4 * alpha)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
@@ -1232,8 +1599,23 @@ def test_factorial_moment_wire_permutation_and_gradient(device, backend, normali
 
 @pytest.mark.parametrize('device', _cpu_mps)
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
-@pytest.mark.parametrize('r', [0.22, 0.24])
-def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
+def test_joint_factorial_balances_factors_beyond_double_range(device, backend):
+    """Each marginal scales as 2**(±1440), but the product and both derivatives fit float32."""
+    alpha = torch.tensor([2.0**60, 2.0**-60], device=device, requires_grad=True)
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend).to(device)
+    cir.d(0, alpha[0], 0.0)
+    cir.d(1, alpha[1], 0.0)
+    cir()
+    value = cir.photon_number_moments(powers=[(12, 12)], normal_ordered=True)
+    torch.testing.assert_close(value, torch.ones_like(value))
+    grad = torch.autograd.grad(value.sum(), alpha)[0]
+    torch.testing.assert_close(grad, 24 / alpha, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+@pytest.mark.parametrize(('r', 'k'), [(0.22, 28), (0.24, 28), (0.1, 40)])
+def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r, k):
     """Check the value and squeezing derivative against the common geometric photon count."""
     squeeze = torch.tensor(r, device=device, requires_grad=True)
     cir = dq.QumodeCircuit(2, 'vac', backend=backend).to(device)
@@ -1241,7 +1623,6 @@ def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
     cir()
 
     # The counts coincide and their common geometric distribution has kth factorial moment k! nbar**k.
-    k = 28
     nbar = math.sinh(r) ** 2
     expected = math.factorial(k) * nbar**k * (k + (k + 1) * nbar)
     slope = expected * math.sinh(2 * r) * (k / nbar + (k + 1) / (k + (k + 1) * nbar))
@@ -1250,6 +1631,8 @@ def test_squeezed_joint_factorial_permutation_and_gradient(device, backend, r):
         assert value.item() == pytest.approx(expected, rel=2e-4, abs=0)
         grad = torch.autograd.grad(value.sum(), squeeze, retain_graph=True)[0]
         assert grad.item() == pytest.approx(slope, rel=2e-4, abs=0)
+    together = cir.photon_number_moments(powers=[(k, 1), (1, k)], normal_ordered=True)
+    torch.testing.assert_close(together, torch.full_like(together, expected), rtol=2e-4, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
@@ -1303,6 +1686,34 @@ def test_factorial_amplitude_gradient_on_separate_wires(device):
         assert bright.item() == pytest.approx(1e34, rel=1e-5)
         grad = torch.autograd.grad(bright, alpha, retain_graph=True)[0]
         assert grad.item() == pytest.approx(4e34, rel=1e-5)
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+@pytest.mark.parametrize(
+    ('k', 'samples'),
+    [(12, [(1024, 1 / 32, 1e-6), (16384, 1 / 32, 1e-20), (1, 1 / 64, 1e-30)]), (16, [(32768, 1 / 8192, 1e-30)])],
+)
+def test_joint_thermal_factorial_marginal_scales(device, k, samples):
+    """An individual thermal factor can overflow or underflow before the joint product is formed."""
+    data = torch.tensor(samples, device=device)
+    n = data[:, :2].contiguous().requires_grad_()
+    alpha = torch.zeros_like(n, requires_grad=True)
+    cov = (1 + 2 * n.repeat(1, 2)).diag_embed()[:, None]
+    mean = torch.cat([2 * alpha, torch.zeros_like(alpha)], -1).cfloat()[:, None, :, None]
+    cir = dq.QumodeCircuit(2, 'vac', backend='bosonic').to(device)
+    cir(state=[cov, mean, data[:, 2:]])
+
+    # Independent geometric counts have joint factorial moment w k! m! n0**k n1**m.
+    m = 8
+    ref = torch.tensor(samples, dtype=torch.double)
+    expected = ref[:, 2] * math.factorial(k) * math.factorial(m) * ref[:, 0] ** k * ref[:, 1] ** m
+    slope = expected[:, None] * torch.tensor([k, m]) / ref[:, :2]
+    for wires, row in [([0, 1], (k, m)), ([1, 0], (m, k))]:
+        y = cir.photon_number_moments(wires, powers=[row], normal_ordered=True, normalize=False)
+        da, dn = torch.autograd.grad(y.sum(), (alpha, n), retain_graph=True)
+        torch.testing.assert_close(y[:, 0].cpu().double(), expected, rtol=2e-4, atol=0)
+        torch.testing.assert_close(dn.cpu().double(), slope, rtol=2e-4, atol=0)
+        torch.testing.assert_close(da, torch.zeros_like(da), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('device', _cpu_mps)
@@ -1383,8 +1794,8 @@ def test_weighted_bright_coherent_moments_and_gradient(device):
     cir(state=[cov, mean, torch.tensor([[1e-6]], device=device)])
     # The Poisson raw moment is a polynomial in lambda = alpha**2.
     # Its derivative w.r.t. lambda is (M_{k+1} - lambda M_k) / lambda.
-    moment = _poisson_raw_moment(100.0, 20)
-    slope = 0.2 * (_poisson_raw_moment(100.0, 21) - 100 * moment)
+    moment, following = _poisson_raw_moments(100.0, 21)[-2:]
+    slope = 0.2 * (following - 100 * moment)
     result = cir.photon_number_moments(powers=[(0,), (1,), (20,)], normalize=False)
     expected = torch.tensor([[1e-6, 1e-4, 1e-6 * moment]], device=device)
     torch.testing.assert_close(result, expected, rtol=1e-5, atol=0)
@@ -1405,7 +1816,7 @@ def test_weighted_coherent_factorial_moments(backend, alpha, order):
 def test_single_gaussian_weighted_moments_beyond_float32(backend, alpha, order):
     # The unweighted moment exceeds float32 but the weighted one fits, so the weight must be applied
     # before casting to the output dtype; a zero weight gives zero, not 0 * inf.
-    expected = _poisson_raw_moment(alpha**2, order)
+    expected = _poisson_raw_moments(alpha**2, order)[-1]
     assert expected > torch.finfo(torch.float32).max > 1e-6 * expected
     cir = _weighted_coherent(backend, torch.tensor(1e-6), alpha)
     got = cir.photon_number_moments(powers=[(order,)], normalize=False)
@@ -1427,6 +1838,19 @@ def test_single_gaussian_normalized_moments_have_zero_weight_gradient(backend):
         for value in (explicit.sum(), second.sum() + first.sum(), factorial.sum()):
             assert value.requires_grad
             assert torch.autograd.grad(value, w, retain_graph=True)[0].item() == 0
+
+
+@pytest.mark.parametrize('backend, alpha', [('fock', 0.4), ('gaussian', 1e170), ('bosonic', 0.4), ('bargmann', 0.4)])
+def test_first_central_moment_gradient(backend, alpha):
+    """A higher-order column in the same query would hide a detached zero."""
+    # The Gaussian raw mean overflows, but the first central moment remains exactly zero.
+    r = torch.tensor(alpha, dtype=torch.double, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend, cutoff=3, basis=False)
+    cir.d(0, r, 0.0)
+    cir()
+    first = cir.photon_number_moments(powers=[(1,)], centered=True, normalize=False)
+    assert first.item() == 0
+    assert torch.autograd.grad(first, r)[0].item() == 0
 
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
@@ -1454,7 +1878,7 @@ def test_zero_weight_centered_moment_gradients(backend, diag_probs, expected_var
     p_cen = moments(t, orders)
     assert torch.count_nonzero(p_cen) == 0
     (g0,) = torch.autograd.grad(p_cen[0, 0], t, retain_graph=True)
-    (g1,) = torch.autograd.grad(p_cen[0, 1], t, retain_graph=True)
+    (g1,) = torch.autograd.grad(moments(t, [(1,)]), t)
     (g2,) = torch.autograd.grad(p_cen[0, 2], t, retain_graph=True)
     (g4,) = torch.autograd.grad(p_cen[0, 3], t)
     torch.testing.assert_close(g0, torch.tensor(1.0, dtype=torch.double))

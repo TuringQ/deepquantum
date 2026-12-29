@@ -1701,6 +1701,10 @@ class DistributedQubitCircuit(QubitCircuit):
     ) -> dict | None:
         """Measure the final state.
 
+        On multiple ranks, sampling leaves the state and communication buffer
+        unchanged. Rank zero returns the counts and any requested probabilities.
+        Other ranks return an empty dictionary.
+
         Args:
             shots: The number of shots for the measurement. Default: ``None`` (which means ``self.shots``)
             with_prob: Whether to show the true probability of the measurement. Default: ``False``

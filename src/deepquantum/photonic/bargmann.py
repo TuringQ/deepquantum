@@ -10,7 +10,7 @@ before bra variables. Operator kernels use output variables before input variabl
 
 import math
 from collections.abc import Callable, Iterator
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any
 
 import torch
@@ -22,15 +22,19 @@ import deepquantum.photonic as dqp
 
 from ..utils import _default_complex_dtype, _validation_values
 from .moments import (
+    _cast_photon_moments,
+    _needs_wide_moments,
+    _second_from_powers,
+    _wide_tensor,
     _zero_weight_centered_second,
     check_moment_weight,
     combine_factorial_moments,
     component_centered_moments,
     component_second_moments,
+    component_wick_moments,
     ladder_photon_second_moments,
     required_factorial_orders,
     single_gaussian_moments,
-    weighted_photon_wick,
     wick_moments,
 )
 from .qmath import quadrature_to_ladder
@@ -1290,6 +1294,22 @@ def _photon_number_moments(
         G(s,t)\right|_{s=t=0}
         = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i}\hat a_i^{k_i}\right].
     """
+    if not generating.naux and _needs_wide_moments(
+        generating.mat_a, generating.vec_b, powers, generating.coeff_c, normal_ordered=normal_ordered
+    ):
+        if generating.dtype == torch.complex128:
+            read = partial(_photon_number_moments, generating, weight=weight, normalize=normalize)
+            return _second_from_powers(read, generating.nfree // 2, normal_ordered, centered)
+        wide = generating.to(device='cpu') if generating.device.type == 'mps' else generating
+        result = _photon_number_moments(
+            wide.to(dtype=torch.complex128),
+            powers,
+            _wide_tensor(weight),
+            normal_ordered=normal_ordered,
+            centered=centered,
+            normalize=normalize,
+        )
+        return _cast_photon_moments(result, weight.real)
     nwire = generating.nfree // 2
     weight_real = weight.real
     out_dtype = weight_real.dtype
@@ -1297,10 +1317,6 @@ def _photon_number_moments(
     def eval_factorial(
         gen: BargmannPolyExp, w_eval: torch.Tensor, orders: list[tuple[int, ...]]
     ) -> dict[tuple[int, ...], torch.Tensor]:
-        if not gen.naux:
-            paired = [order + order for order in orders]
-            vals = weighted_photon_wick(gen.mat_a, gen.vec_b, paired, gen.coeff_c).sum(1)
-            return {order: vals[..., idx] for idx, order in enumerate(orders)}
         result: dict[tuple[int, ...], torch.Tensor] = {}
         for order in orders:
             positions = tuple(i for i, k in enumerate(order) for _ in range(k)) + tuple(
@@ -1378,6 +1394,16 @@ def _photon_number_moments(
     # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
     # precision as the factorial moments instead of upcasting the lower-precision state weight.
     w_eval = _generating_weight(gen_eval)
+    if not gen_eval.naux:
+        return component_wick_moments(
+            gen_eval.mat_a,
+            gen_eval.vec_b,
+            gen_eval.coeff_c,
+            w_eval,
+            powers,
+            normal_ordered=normal_ordered,
+            normalize=normalize,
+        ).to(out_dtype)
     factorial_orders = required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
     fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
     return combine_factorial_moments(

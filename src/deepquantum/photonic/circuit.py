@@ -850,8 +850,13 @@ class QumodeCircuit(Operation):
         elif stepwise:
             cov, mean = operators([cov, mean])
         else:
-            sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
-            cov = sp_mat @ cov @ sp_mat.mT
+            if not operators:
+                # An identity matmul spreads an overflowing diagonal adjoint to
+                # unrelated entries through 0 * inf. Keep the output independent.
+                cov = cov.clone()
+            else:
+                sp_mat, cov = _promote_pair(self._get_symplectic(operators, cov), cov)
+                cov = sp_mat @ cov @ sp_mat.mT
             mean = self._get_displacement(mean, operators)
         return [cov.squeeze(0), mean.squeeze(0)]
 
@@ -3025,6 +3030,9 @@ class QumodeCircuit(Operation):
 
         Fock readout uses the first and second moments without dividing by the
         retained state weight, then computes variance as second minus first squared.
+        On distributed Fock circuits, all ranks must call this method with the
+        same wires. For gradients, run the distributed circuit with ``with_grad=True``
+        and differentiate the same loss on every rank.
         Bargmann readout divides by the state weight. The stored state is not modified.
 
         Args:
@@ -3034,8 +3042,6 @@ class QumodeCircuit(Operation):
         Returns:
             Two tensors with shape ``(batch, len(wires))`` for the mean and variance.
         """
-        if isinstance(self, DistributedQumodeCircuit):
-            raise NotImplementedError('photon_number_mean_var does not support distributed circuits')
         if (submode_circuit := self._spatial_submode_readout()) is not None:
             return submode_circuit.spatial_photon_number_mean_var(wires)
 
@@ -3151,8 +3157,12 @@ class QumodeCircuit(Operation):
         Note:
             Counts resolve photon number regardless of the detector setting. Fock states require
             ``basis=False`` and use the circuit cutoff. Gaussian, Bosonic and Bargmann states need no
-            cutoff. Only Bargmann supports delay loops, on the current spatial outputs. Distributed
-            circuits, matrix product states and orthogonal submodes are unsupported.
+            cutoff. Only Bargmann supports delay loops, on the current spatial outputs.
+            Matrix product states and orthogonal submodes are unsupported.
+
+            On distributed Fock circuits, all ranks must request the same moments.
+            Normalization and centering use the full state. For gradients, run the circuit
+            with ``with_grad=True`` and differentiate the same loss on every rank.
 
             With ``normalize=False``, raw and factorial moments add over exclusive branches. At zero
             weight, central moments of order two and above vanish. Forward mode gives the right
@@ -3160,10 +3170,13 @@ class QumodeCircuit(Operation):
             because this derivative is generally nonlinear in the direction. For a single Gaussian
             component the moment is linear in its weight and the reverse derivative exists.
 
-            At high orders, intermediate gradients can overflow even for finite results. Signed or
-            complex components can also lose precision through cancellation. Use ``cir.to(torch.float64)``
-            before the forward pass where supported. At zero Fock probability, reverse gradients outside
-            the probability dtype's range are set to zero. Forward tangents are preserved.
+            For Gaussian components at risk of overflow, the moment calculation uses double
+            precision, on CPU for Apple MPS. Results retain the input device and real dtype.
+            A moment outside that dtype's range can be infinite even when its derivative and
+            lower orders are finite. Signed or complex terms can lose precision through
+            cancellation. Use ``cir.to(torch.float64)`` before the forward pass where supported.
+            At zero Fock probability, reverse gradients outside the probability dtype's range
+            are set to zero. Forward tangents are preserved.
 
         Examples:
             >>> import deepquantum as dq
@@ -3175,8 +3188,6 @@ class QumodeCircuit(Operation):
             >>> cir.photon_number_moments(powers=[(3, 0), (2, 1)]).tolist()
             [[116.0, 20.0]]
         """
-        if isinstance(self, DistributedQumodeCircuit):
-            raise NotImplementedError('photon_number_moments does not support distributed circuits')
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
             raise NotImplementedError(
                 'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
@@ -3623,7 +3634,7 @@ class QumodeCircuit(Operation):
 
     def _get_output_state(
         self,
-    ) -> 'torch.Tensor | BargmannState | dqp.SubmodeResult | list[torch.Tensor] | tuple[torch.Tensor, ...]':
+    ) -> 'torch.Tensor | DistributedFockState | BargmannState | dqp.SubmodeResult | Sequence[torch.Tensor]':
         """Get the quantum state retained by the latest forward pass."""
         state = self.state if self._state_raw is None else self._state_raw
         if state is None:
@@ -4975,7 +4986,8 @@ class QumodeCircuit(Operation):
 class DistributedQumodeCircuit(QumodeCircuit):
     """Photonic quantum circuit for a distributed Fock state.
 
-    Distributed states do not support ``photon_number_mean_var`` or ``photon_number_moments``.
+    Call ``photon_number_mean_var`` and ``photon_number_moments`` collectively on all
+    ranks. These methods reduce the requested statistics without gathering the state.
 
     Args:
         nmode: The number of modes in the circuit.
@@ -5000,46 +5012,63 @@ class DistributedQumodeCircuit(QumodeCircuit):
             chi=None,
         )
 
+    @torch.no_grad()
     def set_init_state(self, init_state: Any = None) -> None:
-        """Set the initial state of the circuit."""
+        """Set the initial state. Each forward pass rebuilds the shard in its own gradient mode."""
+        self._invalidate_state()
         if isinstance(init_state, DistributedFockState):
+            assert self.nmode == init_state.nmode
             self.init_state = init_state
         else:
             self.init_state = DistributedFockState(init_state, self.nmode, self.cutoff)
-            self.cutoff = self.init_state.cutoff
+        self.cutoff = self.init_state.cutoff
 
-    @torch.no_grad()
     def forward(
-        self, data: torch.Tensor | None = None, state: DistributedFockState | None = None
+        self, data: torch.Tensor | None = None, state: DistributedFockState | None = None, *, with_grad: bool = False
     ) -> DistributedFockState:
-        """Perform a forward pass of the photonic quantum circuit and return the final state.
+        """Evolve the local Fock shard, reusing its storage by default.
 
-        This method applies the ``operators`` of the photonic quantum circuit to the initial state or the given state
-        and returns the resulting state. If ``data`` is given, it is used as the input for the ``encoders``.
-        The ``data`` must be a 1D tensor.
+        Use the same gradient setting, gate parameters and input list on every rank.
+        With ``with_grad=True``, differentiating the same photon-number loss on all ranks gives
+        global gradients for these shared inputs and local gradients for ``state.amps``.
 
         Args:
-            data: The input data for the ``encoders``. Default: ``None``
+            data: The 1D input tensor for the ``encoders``. Default: ``None``
             state: The initial state for the photonic quantum circuit. Default: ``None``
+            with_grad: Record this forward pass for backpropagation when PyTorch gradient
+                recording is enabled. Saved intermediate states can grow with circuit depth.
+                Default: ``False``
         """
-        if state is None:
-            self.init_state.reset()
-        else:
-            self.init_state = state
-        self.encode(data)
-        if self.hardware_model is None:
-            self.state = self.operators(self.init_state)
-        else:
-            self._validate_hardware_model(self.hardware_model)
-            if self.init_state.world_size > 1 and self.hardware_model._generator is None:
-                raise ValueError('Distributed hardware simulation requires the same HardwareModel seed on every rank.')
-            self.state = self.hardware_model(self.init_state, self.operators, self.backend, self.wires)
-        return self.state
+        with torch.set_grad_enabled(with_grad and torch.is_grad_enabled()):
+            if state is None:
+                self.init_state.reset()
+            else:
+                self.init_state = state
+            self.encode(data)
+            if self.hardware_model is None:
+                out = self.operators(self.init_state)
+            else:
+                self._validate_hardware_model(self.hardware_model)
+                if self.init_state.world_size > 1 and self.hardware_model._generator is None:
+                    raise ValueError(
+                        'Distributed hardware simulation requires the same HardwareModel seed on every rank.'
+                    )
+                out = self.hardware_model(self.init_state, self.operators, self.backend, self.wires)
+            if not torch.is_grad_enabled() and out.amps.requires_grad:
+                # An empty circuit can pass a caller's leaf through no_grad unchanged.
+                out = copy(out)
+                out._buffers = out._buffers.copy()
+                out.amps = out.amps.detach()
+            self.state = out
+            return out
 
     def measure(
         self, shots: int = 1024, with_prob: bool = False, wires: int | list[int] | None = None, block_size: int = 2**24
     ) -> dict | None:
         """Measure the final state.
+
+        On multiple ranks, sampling and the returned probabilities are detached from
+        autograd. The state remains available for differentiable photon-number readout.
 
         Args:
             shots: The number of times to sample from the quantum state. Default: 1024
