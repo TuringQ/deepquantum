@@ -1717,9 +1717,9 @@ print(cir.samples)
 #
 # 通过`BosonicState.cov`、`BosonicState.mean`、`BosonicState.weight`可以得到对应的协方差矩阵、位移矢量和权重。
 #
-# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`qrange`和`prange`分别表示两个正交方向的取值范围，当`qrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
+# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`xrange`和`prange`分别表示两个正交方向的取值范围，当`xrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
 #
-# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`qrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
+# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`xrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
 
 # %%
 bosonic_state_1 = dq.BosonicState(state='vac', nmode=2)
@@ -1730,17 +1730,17 @@ print('state_1_cov_mean', bosonic_state_1.cov, bosonic_state_1.mean, bosonic_sta
 print('state_2_cov_mean', bosonic_state_2.cov, bosonic_state_2.mean, bosonic_state_2.weight)
 
 # %%
-qrange = 5
+xrange = 5
 prange = 5
 npoints = 100
-wigner = bosonic_state_1.wigner(wire=0, qrange=qrange, prange=prange, npoints=npoints)  # Wigner函数可视化
-marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)可视化
+wigner = bosonic_state_1.wigner(wire=0, xrange=xrange, prange=prange, npoints=npoints)  # Wigner函数可视化
+marginal = bosonic_state_1.marginal(wire=0, xrange=xrange)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 猫态和GKP态
 
 # %% [markdown]
-# 猫态和GKP态作为常见的Bosonic态，可以通过`CatState`和`GKPState`来实现。
+# 猫态和GKP态作为常见的Bosonic态，可以通过`CatState`和`GKPStateBosonic`来实现。
 #
 # 猫态定义为两个相干态的线性叠加：
 # $$|k^{\alpha}\rangle_{\mathrm{cat}}=\sqrt{\mathcal{N}}\left(|\alpha\rangle+e^{i\pi k}|-{\alpha}\rangle\right)$$
@@ -1758,20 +1758,37 @@ marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)�
 # 此时的GKP态的狄拉克 $\delta$ 函数变为一系列高斯波包，对应的包络为高斯函数。
 # 阻尼算符的作用下线性叠加的每一个高斯态的平均值和协方差也会相应更新。
 # $$\mu_m(\epsilon)=\frac{2e^{-\epsilon}}{1+e^{-2\epsilon}}\mu_m, \ \Sigma_m(\epsilon)=\frac{\hbar}{4\kappa^2}\frac{1-e^{-2\epsilon}}{1+e^{-2\epsilon}}\mathbb{1}$$
-# GKP态的参数说明：
-# `theta`表示Bloch球中的角度 $\theta$，`phi`表示表示Bloch球中的角度 $\phi$，`amp_cutoff`表示高斯包络的振幅截断，只保留截断范围以内的高斯波包，`epsilon`表示阻尼算符的强度，`cutoff`表示Fock态空间的截断数。
+#
+# `theta` 和 `phi` 是 Bloch 球上的两个角度，`epsilon` 控制有限能量阻尼，默认为 0.05。
+#
+# 对于 qunaught 态和角度固定的 GKP 态，Bosonic 后端保留归一化前权重绝对值大于 `amp_cutoff` 的高斯分量。
+#
+# 如果 `theta` 或 `phi` 需要梯度，GKP 态改用阻尼包络筛选，保留权重为零但角度导数可能非零的分量。
+# 这会改变前向计算保留的分量，截断较宽松时结果可能有明显差异。
+# 用有限差分检查梯度时，扰动前后应保持相同的角度参数参与求导。
+#
+# `dq.QunaughtStateBosonic(0.15)` 将阻尼设为 0.15，无需指定逻辑态角度。
+#
+# GKP 态和 qunaught 态都按构造时 `epsilon` 的精度选取默认阈值，单精度为 `1e-9`，双精度为 `1e-12`。
+# 传入 Python 浮点数时，使用 PyTorch 的默认浮点精度。
+#
+# 单精度下，`epsilon=0.05` 的逻辑零态在默认阈值下保留 831 个高斯分量，角度需要梯度时保留 1,649 个。
+# 增大 `amp_cutoff` 可降低计算开销，但截断过粗可能导致平均光子数或方差为负。
+# 下面的示例将 Wigner 函数的网格缩小到 101 × 101，保留默认的态制备精度。
+#
+# `cutoff` 指定 Fock 读出的截断维度。
 
 # %%
 # 猫态实例化
 cat = dq.CatState(r=1, theta=0)
-wigner = cat.wigner(wire=0, qrange=5, prange=5, npoints=100)  # Wigner函数可视化
-marginal = cat.marginal(wire=0, qrange=5)  # 边缘分布p(x)可视化
+wigner = cat.wigner(wire=0, xrange=5, prange=5, npoints=100)  # Wigner函数可视化
+marginal = cat.marginal(wire=0, xrange=5)  # 边缘分布p(x)可视化
 
 # %%
 # GKP态实例化
-gkp_0 = dq.GKPState(theta=0.0, phi=0.0)
-wigner = gkp_0.wigner(wire=0, qrange=10, prange=10, npoints=500)  # Wigner函数可视化
-marginal = gkp_0.marginal(wire=0, qrange=10)  # 边缘分布p(x)可视化
+gkp_0 = dq.GKPStateBosonic(theta=0.0, phi=0.0)
+wigner = gkp_0.wigner(wire=0, xrange=10, prange=10, npoints=101)  # Wigner函数可视化
+marginal = gkp_0.marginal(wire=0, xrange=10)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 单模Fock态的Bosonic表示
@@ -1786,14 +1803,23 @@ bosonic_fock2 = dq.FockStateBosonic(n=2, r=0.1)
 print(bosonic_fock2.cov, bosonic_fock2.mean, bosonic_fock2.weight)
 
 # %%
-marginal = bosonic_fock2.marginal(wire=0, qrange=5, npoints=500)
-wigner = bosonic_fock2.wigner(wire=0, qrange=5, prange=5, npoints=500)
+marginal = bosonic_fock2.marginal(wire=0, xrange=5, npoints=500)
+wigner = bosonic_fock2.wigner(wire=0, xrange=5, prange=5, npoints=500)
 
 # %% [markdown]
 # ### Bosonic后端构建光量子线路
 
 # %% [markdown]
-# Bosonic后端构建光量子线路时要设置`backend`为`'bosonic'`，初态`init_state`设置可以为真空态`'vac'`，可以是自定义的[cov, mean, weight]，也可以通过`QumodeCircuit.cat`和`QumodeCircuit.gkp`自定义猫态和GKP态作为初态。
+# Bosonic后端构建光量子线路时要设置`backend`为`'bosonic'`，初态`init_state`设置可以为真空态`'vac'`，可以是自定义的[cov, mean, weight]，也可以通过`cir.cat()`、`cir.gkp()` 和 `cir.qunaught()` 在指定模式制备猫态、GKP 态和 qunaught 态。
+#
+# 在 Bosonic 和 Bargmann 线路上，`cir.gkp()` 都支持用 `label` 选择标准逻辑态，可选值为 `'0'`、`'1'`、`'+'`、`'-'`、`'+i'` 和 `'-i'`。
+# 由于逻辑一态的振幅采用 $e^{-i\phi}$ 的相位约定，`label='+i'` 对应 $\theta=\pi/2$、$\phi=-\pi/2$。
+#
+# 指定 `label` 时不能同时传入 `theta` 或 `phi`。
+# 也可以直接传入角度，例如 `cir.gkp(1, theta=0.5, phi=0.3, epsilon=0.32)`。
+# 不指定标签时，每个省略的角度都会随机初始化。
+#
+# `wires`、`theta` 和 `phi` 可以按位置传入，`label`、`epsilon` 和截断参数必须使用关键字。
 #
 # Bosonic后端的量子门和高斯后端是通用的，线路中的协方差矩阵、位移矢量都遵循相同的辛变换规则，但是权重保持不变。
 # Bosonic后端的输出为包含协方差矩阵、位移矢量以及权重的列表。
@@ -1801,7 +1827,7 @@ wigner = bosonic_fock2.wigner(wire=0, qrange=5, prange=5, npoints=500)
 # %%
 cir = dq.QumodeCircuit(nmode=2, init_state='vac', backend='bosonic')
 cir.cat(wires=0, r=1)  # 设置猫态
-cir.gkp(wires=1, theta=0.0, phi=0.0)  # 设置GKP态
+cir.gkp(1, label='0', epsilon=0.32, amp_cutoff=1e-5)  # GKP 逻辑零态
 cir.s(wires=0, r=1)
 cir.s(wires=1, r=1)
 cir.d(wires=0, r=1)
@@ -1842,15 +1868,24 @@ state_measured = cir.state_measured
 print(state_measured[0].shape)
 
 # %% [markdown]
-# 类似高斯后端，通过设置 `is_prob=True` 参数也可以得到对应的Fock态概率分布，`detector='pnrd'` 表示使用粒子数分辨探测器，`detector='threshold'` 表示使用阈值探测器。
-# 但是测量得到概率分布之后不能继续做Homodyne测量，因为此时的末态不是Bosonic态的列表表示。
+# ### Bosonic 后端的光子数统计
+#
+# Bosonic 后端暂不支持通过 `is_prob=True` 生成 Fock 概率表。
+# 可以在线路演化后调用 `photon_number_mean_var`，直接计算每个模式的光子数均值和方差。
+#
+# 下面分别在三个模式上注册独立的 GKP 输入，执行 `cir()` 时才构造联合态。
+# 在单精度、`epsilon=0.32` 下，默认 `amp_cutoff=1e-9` 对应 2,646,977 个联合分量，示例使用 `1e-5`，将分量数降至 388,125。
+#
+# 与默认截断下分别计算的单模结果相比，本例各模光子数均值和方差的最大相对偏差分别约为 0.023% 和 0.107%。
+# 改变输入、线路或观测量时，应逐步收紧截断，检查结果是否收敛。
 
 # %%
-cir = dq.QumodeCircuit(nmode=2, init_state='vac', cutoff=3, backend='bosonic')
-cir.cat(wires=0, r=1)
-cir.gkp(wires=1)
-state = cir(is_prob=True, detector='pnrd')
-print(state)
+cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
+for wire, label in enumerate(('+i', '+', '0')):
+    cir.gkp(wire, label=label, epsilon=0.32, amp_cutoff=1e-5)
+cir()
+mean, variance = cir.photon_number_mean_var()
+print(mean, variance)
 
 # %% [markdown]
 # ### Bosonic态的粒子数分辨探测
@@ -1882,8 +1917,8 @@ bs = dq.BosonicState(bs_lst2, nmode=2)
 
 # %%
 # 可视化验证
-marginal_q = bs.marginal(wire=1, qrange=5, npoints=500)
-marginal_p = bs.marginal(wire=1, phi=np.pi / 2, qrange=10, npoints=500)
+marginal_q = bs.marginal(wire=1, xrange=5, npoints=500)
+marginal_p = bs.marginal(wire=1, phi=np.pi / 2, xrange=10, npoints=500)
 
 # %% [markdown]
 # ## 基于Bargmann后端构建光量子线路
@@ -1902,6 +1937,25 @@ cir_bargmann.double()
 state_bargmann = cir_bargmann()
 print(state_bargmann)
 print(state_bargmann.to_fock().shape)  # (1, 8, 8)
+
+# %% [markdown]
+# ### 格点态的制备和相空间读出
+#
+# `dq.GKPStateBargmann(theta=0., phi=0., epsilon=0.32)` 和 `dq.QunaughtStateBargmann(0.15)` 分别构造单模 GKP 逻辑零态和 qunaught 态。
+#
+# Bargmann 后端用 `env_cutoff` 筛选各格点相对于同一组中最高峰的阻尼包络，默认为 1e-4。
+#
+# 当 `state.polyexp.log_scale` 存在时，每项系数还包含对应的指数因子，传递完整的态或 `polyexp` 可以保留这些因子。
+#
+# 下面在真空输入上逐个指定模式，再计算模式 0 的 Wigner 函数和模式 1 的动量概率密度。
+
+# %%
+grid_cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+grid_cir.gkp(0, label='0', epsilon=0.32, env_cutoff=1e-4)
+grid_cir.qunaught(1, epsilon=0.15)
+grid_state = grid_cir()
+grid_wigner = grid_state.wigner(0, npoints=81, plot=False, normalize=False)
+grid_momentum = grid_state.marginal(1, phi=np.pi / 2, npoints=201, plot=False)
 
 # %% [markdown]
 # ### PNR 后选择与继续演化

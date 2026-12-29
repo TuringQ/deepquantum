@@ -188,6 +188,18 @@ print(cir.photon_number_mean_var(wires=0))
 print(cir.measure_homodyne(wires=1))
 ```
 
+- Photonic quantum circuit with the Bargmann backend
+
+```python
+cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+cir.gkp(0, label='+i')
+cir.ps(0, 0.1)
+state = cir()
+print(cir.photon_number_mean_var())
+state.wigner(0)
+state.marginal(0)
+```
+
 - Pattern of measurement-based quantum computation
 
 ```python

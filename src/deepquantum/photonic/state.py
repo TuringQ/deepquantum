@@ -1,6 +1,8 @@
 """Quantum states"""
 
+import math
 from collections.abc import Sequence
+from operator import index
 from typing import Any, overload
 
 import matplotlib.pyplot as plt
@@ -13,7 +15,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import _needs_shard_grad, _share_with_shards, comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
+from ..utils import _as_real_tensor, _default_complex_dtype, _promote_pair, _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -26,11 +28,13 @@ from .bargmann import (
     _project_pnr,
     _project_spatial_pnr,
     _project_threshold,
+    _quadrature_density,
+    _wigner_function,
     fock_to_bargmann,
     gaussian_to_bargmann,
     vacuum_bargmann,
 )
-from .draw import GaussianGraphVisualizer
+from .draw import GaussianGraphVisualizer, plot_marginal, plot_wigner
 from .gradient import _loss_readout
 from .moments import (
     first_order_indices,
@@ -49,6 +53,11 @@ from .qmath import (
     xpxp_to_xxpp,
     xxpp_to_xpxp,
 )
+
+
+def _has_derivative(tensor: torch.Tensor) -> bool:
+    """Check whether a zero coefficient can contribute to reverse or forward AD."""
+    return tensor.requires_grad or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
 
 class FockState(nn.Module):
@@ -308,6 +317,19 @@ class GaussianState(nn.Module):
         return graph_visualizer
 
 
+def _phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
+    """Build a quadrature grid from a symmetric half-width or a pair of limits without changing the input."""
+    if isinstance(npoints, bool) or not hasattr(npoints, '__index__') or index(npoints) < 1:
+        raise ValueError(f'npoints must contain positive integers, got {npoints!r}')
+    limits = list(span) if isinstance(span, (list, tuple)) else [-span, span]
+    if len(limits) != 2:
+        raise ValueError(f'{name} must be a number or a pair of limits')
+    start, stop = (float(x) for x in limits)
+    if not (math.isfinite(start) and math.isfinite(stop) and start < stop):
+        raise ValueError(f'{name} must describe a finite increasing interval')
+    return torch.linspace(start, stop, index(npoints), dtype=like.real.dtype, device=like.device)
+
+
 class BargmannState(nn.Module):
     r"""A Bargmann state of n modes, represented by a polynomial-exponential function.
 
@@ -341,6 +363,14 @@ class BargmannState(nn.Module):
         den_mat: Whether to use density matrix representation. Default: ``False`` (a ket)
 
     Note:
+        Products and precision changes can store a real exponent per term in ``state.polyexp.log_scale``.
+        When present, it multiplies each stored coefficient by ``exp(log_scale)``. Pass the state or
+        its complete ``polyexp`` to keep this factor separate until contractions cancel the exponent.
+
+        When moving a double-precision state to MPS, the buffers use complex64. Wigner evaluation
+        of scaled states prepares Gaussian factors on the CPU in double precision and returns the
+        result on MPS. Differentiable phase-space readouts also use CPU double precision for complex arithmetic.
+
         Gaussian moments are converted at their input precision. Use float64 moments for
         double-precision conversion. A Gaussian ket requires pure input and fixes the vacuum
         amplitude to be real and positive.
@@ -359,6 +389,7 @@ class BargmannState(nn.Module):
         self.cutoff = 5 if cutoff is None else int(cutoff)
         for name in ('mat_a', 'vec_b', 'coeff_c'):
             self.register_buffer(name, getattr(polyexp, name))
+        self.register_buffer('_log_scale', polyexp.log_scale)
 
     def _to_polyexp(self, state: Any, nmode: int | None) -> tuple[BargmannPolyExp, int]:
         """Convert the initial state to the requested ket or density representation."""
@@ -419,7 +450,7 @@ class BargmannState(nn.Module):
             raise ValueError('A density-matrix input requires den_mat=True')
         # Drop only exact trailing zeros shared by the batch, before forming a projector.
         # A zero amplitude with a tangent or a gradient still contributes to derivatives.
-        if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
+        if not _has_derivative(tensor):
             occupied = tensor != 0
             for axis in range(1, tensor.ndim):
                 other = tuple(i for i in range(tensor.ndim) if i != axis)
@@ -445,11 +476,53 @@ class BargmannState(nn.Module):
         return fock_to_bargmann(tensor, tensor.ndim - 1)
 
     def _apply(self, fn: Any) -> 'BargmannState':
-        tensors = {name: self._buffers.pop(name) for name in ('mat_a', 'vec_b', 'coeff_c')}
+        # Convert before replacing any buffer, so failed device moves leave the state intact.
+        try:
+            probe = fn(self.mat_a.real.new_empty(0))
+        except TypeError as exc:
+            # A device-only move from complex128 to Metal requires an implicit precision change.
+            if self.mat_a.dtype != torch.cdouble or 'mps' not in str(exc).lower():
+                raise
+            probe = fn(self.mat_a.real.new_empty(0, dtype=torch.float))
+            if probe.device.type != 'mps':
+                raise
+        dtype = {torch.float: torch.cfloat, torch.double: torch.cdouble}.get(probe.dtype, probe.dtype)
+        kernel = self.polyexp
+        if kernel.dtype == torch.cdouble and dtype == torch.cfloat:
+            kernel = kernel._for_product(torch.float)
+        if probe.device.type == 'mps' and kernel.device.type != 'mps':
+            kernel = kernel.to(dtype=dtype)
+        kernel = kernel.to(dtype=dtype, device=probe.device)
+        for name in ('mat_a', 'vec_b', 'coeff_c', '_log_scale'):
+            self._buffers.pop(name)
         super()._apply(fn)
-        for name, value in apply_complex_fix(fn, tensors).items():
-            self.register_buffer(name, value)
+        for name in ('mat_a', 'vec_b', 'coeff_c'):
+            self.register_buffer(name, getattr(kernel, name))
+        self.register_buffer('_log_scale', kernel.log_scale)
         return self
+
+    def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args: Any) -> None:
+        # A checkpoint and its destination can use different coefficient representations.
+        keys = [prefix + name for name in ('mat_a', 'vec_b', 'coeff_c')]
+        scale_key = prefix + '_log_scale'
+        if all(key in state_dict for key in keys):
+            # PyTorch may cast on the source device before copying into a double buffer.
+            if self.mat_a.dtype == torch.cdouble and state_dict[keys[0]].device.type == 'mps':
+                for key in (*keys, scale_key):
+                    if key in state_dict:
+                        state_dict[key] = state_dict[key].cpu()
+            if self.mat_a.dtype == torch.cfloat and state_dict[keys[0]].dtype == torch.cdouble:
+                kernel = BargmannPolyExp._from_tensors(
+                    *(state_dict[k] for k in keys), self._aux_sizes, state_dict.get(scale_key)
+                )
+                kernel = kernel._for_product(torch.float)
+                if kernel.log_scale is not None:
+                    state_dict[keys[2]], state_dict[scale_key] = kernel.coeff_c, kernel.log_scale
+            if scale_key in state_dict:
+                self._log_scale = self.mat_a.real.new_empty(self.mat_a.shape[:2])
+            else:
+                self._log_scale = None
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def _new(self, polyexp: BargmannPolyExp, den_mat: bool | None = None) -> 'BargmannState':
         """Wrap an evolution result with the same default readout cutoff."""
@@ -462,16 +535,20 @@ class BargmannState(nn.Module):
     @property
     def polyexp(self) -> BargmannPolyExp:
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
-        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes)
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes, self._log_scale)
 
     def _with_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannState':
         """Replace the coefficient buffers while preserving the auxiliary variables of each count."""
-        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes))
+        scale = None if self._log_scale is None else self._log_scale.expand(mat_a.shape[:2])
+        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, scale))
 
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""
         sl = slice(index, index + 1) if isinstance(index, int) else index.reshape(-1)
-        return self._with_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl])
+        scale = None if self._log_scale is None else self._log_scale[sl]
+        return self._new(
+            BargmannPolyExp._from_tensors(self.mat_a[sl], self.vec_b[sl], self.coeff_c[sl], self._aux_sizes, scale)
+        )
 
     @staticmethod
     def _common_dtype(states: Sequence['BargmannState']) -> tuple['BargmannState', ...]:
@@ -486,9 +563,15 @@ class BargmannState(nn.Module):
         sizes = max((s._aux_sizes for s in states), key=len)
         if any(s._aux_sizes != sizes[: len(s._aux_sizes)] for s in states):
             raise ValueError('Incompatible auxiliary variables in the same Bargmann batch')
+        scale = None
+        if any(s._log_scale is not None for s in states):
+            width = max(s.polyexp.nlin for s in states)
+            scale = torch.cat(
+                [torch.nn.functional.pad(s.polyexp._term_scales(), (0, width - s.polyexp.nlin)) for s in states]
+            )
         if all(s.coeff_c.shape[1:] == first.coeff_c.shape[1:] for s in states):
             values = [torch.cat([getattr(s, name) for s in states]) for name in ('mat_a', 'vec_b', 'coeff_c')]
-            return first._with_tensors(*values)
+            return first._new(BargmannPolyExp._from_tensors(*values, sizes, scale))
         shapes = [(*s.coeff_c.shape[1:], *((1,) * (len(sizes) - len(s._aux_sizes)))) for s in states]
         target = tuple(map(max, zip(*shapes, strict=True)))
         matrices, vectors, coefficients = [], [], []
@@ -498,7 +581,9 @@ class BargmannState(nn.Module):
             vectors.append(torch.nn.functional.pad(state.vec_b, (0, extra, 0, terms)))
             pads = tuple(v for n, m in reversed(list(zip(shape, target, strict=True))) for v in (0, m - n))
             coefficients.append(torch.nn.functional.pad(state.coeff_c.reshape(-1, *shape), pads))
-        polyexp = BargmannPolyExp._from_tensors(torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes)
+        polyexp = BargmannPolyExp._from_tensors(
+            torch.cat(matrices), torch.cat(vectors), torch.cat(coefficients), sizes, scale
+        )
         return first._new(polyexp)
 
     def apply_unitary(self, kernel: BargmannPolyExp, wires: list[int]) -> 'BargmannState':
@@ -533,11 +618,19 @@ class BargmannState(nn.Module):
         return self._new(polyexp)
 
     def to_dm(self) -> 'BargmannState':
-        r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket."""
+        r"""Get the kernel of the density operator, forming :math:`|\psi\rangle\langle\psi|` for a ket.
+
+        Small coefficients retain their Gaussian exponents in ``polyexp.log_scale`` to preserve interference.
+        """
         if self.den_mat:
             return self
-        polyexp = self.polyexp
-        return self._new(polyexp.tensor_product(polyexp.conj()), den_mat=True)
+        return self._new(self.polyexp._density_kernel(), den_mat=True)
+
+    def _density_terms(self) -> tuple[BargmannPolyExp, torch.Tensor | None]:
+        """Get the density kernel and the logarithmic scales of its terms, if they are stored separately."""
+        if not self.den_mat:
+            return self.polyexp._projector()
+        return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes), self._log_scale
 
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
@@ -552,7 +645,7 @@ class BargmannState(nn.Module):
         first, second = self, other
         if first.den_mat or second.den_mat:
             first, second = first.to_dm(), second.to_dm()
-        polyexp = first.polyexp.tensor_product(second.polyexp)
+        polyexp = first.polyexp._for_product().tensor_product(second.polyexp._for_product())
         if first.den_mat:
             n, m = first.nmode, second.nmode
             ket = list(range(n)) + list(range(2 * n, 2 * n + m))
@@ -594,9 +687,9 @@ class BargmannState(nn.Module):
         wires = [wires] if isinstance(wires, int) else list(wires)
         if len(set(wires)) != len(wires) or any(w < 0 or w >= self.nmode for w in wires):
             raise ValueError('wires must contain distinct valid mode indices')
-        density = self.to_dm()
-        polyexp = density.polyexp.contract([(wire, wire + self.nmode) for wire in wires])
-        return density._new(polyexp)
+        if self.den_mat:
+            return self._new(self.polyexp.contract([(wire, wire + self.nmode) for wire in wires]))
+        return self._new(self.polyexp._density_kernel(wires), den_mat=True)
 
     def _marginal(self, keep: list[int]) -> 'BargmannState':
         """Retain the specified modes in order, tracing the rest without renormalizing."""
@@ -650,9 +743,7 @@ class BargmannState(nn.Module):
         """Check trace roundoff at the input precision, even when sampling in higher precision."""
         polyexp = self.polyexp
         pairs = [(j, j + self.nmode) for j in range(self.nmode)]
-        if self.den_mat:
-            value = polyexp.contract(pairs).evaluate()
-        else:
+        if not self.den_mat:
             # A heralded ket needs derivatives on both sides. Split before allocating their outer product.
             kernels = polyexp.batch_size * polyexp.nlin**2
             capacity = (
@@ -661,9 +752,16 @@ class BargmannState(nn.Module):
                 else kernels
             )
             if kernels > capacity:
-                value = polyexp._sum_chunks(capacity, lambda part: part.contract(pairs).evaluate(), projector=True)
-            else:
-                value = polyexp.tensor_product(polyexp.conj()).contract(pairs).evaluate()
+                value = polyexp._sum_chunks(
+                    capacity, lambda part, scale: part._contract(pairs, scale).evaluate(), projector=True
+                )
+                return self._check_trace(value, input_dtype)
+        polyexp, log_scale = self._density_terms()
+        return self._check_trace(polyexp._contract(pairs, log_scale).evaluate(), input_dtype)
+
+    @staticmethod
+    def _check_trace(value: torch.Tensor, input_dtype: torch.dtype) -> torch.Tensor:
+        """Return the real part of a finite trace after checking its imaginary roundoff."""
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
         tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
@@ -682,11 +780,12 @@ class BargmannState(nn.Module):
     ) -> tuple[BargmannPolyExp, torch.Tensor]:
         """Validate selected modes and construct the moment generating function and state weight."""
         wires = moment_wires(wires, self.nmode)
-        density = self.to_dm()
-        weight = density.norm()
+        polyexp, log_scale = self._density_terms()
+        trace = polyexp._contract([(j, j + self.nmode) for j in range(self.nmode)], log_scale).evaluate()
+        weight = self._check_trace(trace, self.mat_a.real.dtype)
         if require_positive and bool((weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
-        return _moment_generating(density.polyexp, wires), weight
+        return _moment_generating(polyexp, wires, log_scale), weight
 
     @_loss_readout
     def quadrature_mean(
@@ -923,6 +1022,145 @@ class BargmannState(nn.Module):
             normalize=normalize,
         )
 
+    def wigner(
+        self,
+        wire: int,
+        xrange: int | list = 10,
+        prange: int | list = 10,
+        npoints: int | list = 100,
+        plot: bool = True,
+        k: int = 0,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        r"""Get the discretized Wigner function of the specified mode without Fock truncation.
+
+        Other modes are traced out. The function of the reduced density operator :math:`\rho` is
+
+        .. math::
+
+            W(x,p) = \int\frac{du\,dv}{(2\pi)^2}\,e^{-i(ux+vp)}
+                \operatorname{Tr}\!\left[\rho\,e^{i(u\hat x+v\hat p)}\right],
+
+        so that :math:`\iint W\,dx\,dp=\operatorname{Tr}\rho` in the current ``hbar`` and ``kappa`` units.
+
+        Args:
+            wire: The Wigner function for the given wire.
+            xrange: The range of quadrature x, as a half-width or ``[min, max]``. Default: 10
+            prange: The range of quadrature p, as a half-width or ``[min, max]``. Default: 10
+            npoints: The number of discretization points, shared or as ``[nx, np]``. Default: 100
+            plot: Whether to plot the Wigner function. Default: ``True``
+            k: The index of the Wigner function within the batch to plot. Default: 0
+            normalize: Whether to divide by the sum over the grid times the cell area. With ``False``, return the
+                analytic values including the state weight, such as the event probability of a conditional
+                state from ``post_select(..., normalize=False)``. A grid whose sum is not positive, for example
+                far from the state or inside a negative region, raises ``ValueError``. Default: ``True``
+
+        Returns:
+            Real tensor of shape ``(batch, nx, np)``.
+
+        Note:
+            The cost grows with the number of terms times ``nx * np``. A ket with :math:`L` terms has
+            :math:`L(L+1)/2` ket-bra pairs. Pairs whose combined effect is below the rounding error are skipped.
+            Interference of many photons between modes can cancel the terms of a reduced state. An estimated
+            relative error above 1e-6 raises ``ValueError``.
+        """
+        wire = self._check_wire(wire)
+        if not isinstance(npoints, (list, tuple)):
+            npoints = (npoints, npoints)
+        if len(npoints) != 2:
+            raise ValueError('npoints must be an integer or a pair of integers')
+        nx, np_ = npoints
+        kernel = self._readout_kernel()
+        xvec = _phase_grid(xrange, nx, 'xrange', kernel.mat_a)
+        pvec = _phase_grid(prange, np_, 'prange', kernel.mat_a)
+        if normalize and min(nx, np_) < 2:
+            raise ValueError('Grid normalization requires at least two points in each direction')
+        values = self._wigner_values(kernel, wire, xvec, pvec)
+        if normalize:
+            cell = (xvec[1] - xvec[0]) * (pvec[1] - pvec[0])
+            values = values / self._grid_integral(values * cell)
+        values = values.to(self.mat_a.real.dtype)
+        if plot:
+            plot_wigner(values.detach().cpu(), xvec.cpu(), pvec.cpu(), k)
+        return values
+
+    def marginal(
+        self, wire: int, phi: Any = 0.0, xrange: int | list = 10, npoints: int = 100, plot: bool = True, k: int = 0
+    ) -> torch.Tensor:
+        r"""Get the discretized probability density of :math:`x\cos\phi + p\sin\phi` in the specified mode.
+
+        Other modes are traced out. The density is evaluated analytically, without a Wigner function or a
+        Fock truncation, in the current ``hbar`` and ``kappa`` units. It integrates to the state weight and is not
+        normalized on the grid.
+
+        Args:
+            wire: The marginal function for the given wire.
+            phi: The quadrature angle in radians. A tensor can carry gradients. Default: 0
+            xrange: The range of the quadrature, as a half-width or ``[min, max]``. Default: 10
+            npoints: The number of discretization points for the quadrature. Default: 100
+            plot: Whether to plot the marginal function. Default: ``True``
+            k: The index of the marginal function within the batch to plot. Default: 0
+
+        Returns:
+            Real tensor of shape ``(batch, npoints)``.
+
+        Note:
+            A one-mode ket uses the squared wavefunction, so its density is nonnegative. In other cases the terms
+            can cancel, which leaves errors of the order of the machine precision times the largest density.
+            As in :meth:`wigner`, an estimated relative error above 1e-6 raises ``ValueError``.
+        """
+        wire = self._check_wire(wire)
+        kernel = self._readout_kernel()
+        grid = _phase_grid(xrange, npoints, 'xrange', kernel.mat_a)
+        values = self._marginal_values(kernel, wire, phi, grid).to(self.mat_a.real.dtype)
+        if plot:
+            plot_marginal(values.detach().cpu(), grid.cpu(), k)
+        return values
+
+    def _check_wire(self, wire: int | torch.Tensor) -> int:
+        """Validate the mode of a single-mode readout."""
+        wire = index(wire)
+        if not 0 <= wire < self.nmode:
+            raise ValueError(f'wire must be between 0 and {self.nmode - 1}, got {wire}')
+        return wire
+
+    def _readout_kernel(self) -> BargmannPolyExp:
+        """Use double precision for phase-space sums where the device supports it."""
+        return self.polyexp if self.mat_a.device.type == 'mps' else self.polyexp.to(dtype=torch.complex128)
+
+    @staticmethod
+    def _grid_integral(values: torch.Tensor) -> torch.Tensor:
+        """Sum the cells of each Wigner function and require a positive result above its rounding error."""
+        total = values.sum(dim=(1, 2), keepdim=True)
+        # Compare with the sum of magnitudes, since a conditional state can have a very small weight.
+        size = values.detach().abs().sum(dim=(1, 2), keepdim=True)
+        limit = values.shape[1] * values.shape[2] * torch.finfo(values.dtype).eps * size
+        with _validation_values(torch.isfinite(total) & (total.detach() > limit)) as (valid, _):
+            if not bool(valid.all()):
+                raise ValueError(
+                    'Grid normalization requires a finite positive sum of the Wigner function in every batch entry. '
+                    'Enlarge xrange and prange, increase npoints, or use normalize=False'
+                )
+        return total
+
+    @_loss_readout
+    def _wigner_values(
+        self, kernel: BargmannPolyExp, wire: int, xvec: torch.Tensor, pvec: torch.Tensor
+    ) -> torch.Tensor:
+        return self._check_density(_wigner_function(kernel, self.den_mat, wire, xvec, pvec))
+
+    @_loss_readout
+    def _marginal_values(self, kernel: BargmannPolyExp, wire: int, phi: Any, grid: torch.Tensor) -> torch.Tensor:
+        return self._check_density(_quadrature_density(kernel, self.den_mat, wire, phi, grid))
+
+    @staticmethod
+    def _check_density(values: torch.Tensor) -> torch.Tensor:
+        """Reject the result of a kernel whose coefficients cannot represent the state."""
+        with _validation_values(values) as (checked, _):
+            if not bool(torch.isfinite(checked).all()):
+                raise ValueError('Phase-space values must be finite')
+        return values
+
     @_loss_readout
     def to_fock(self, cutoff: int | None = None) -> torch.Tensor:
         """Get the Fock state tensor.
@@ -1020,6 +1258,30 @@ class BosonicState(nn.Module):
             self.register_buffer(key, value)
         return self
 
+    def _replace_mode(self, wire: int, local: 'BosonicState') -> 'BosonicState':
+        """Replace one mode by an independent built-in source with a shared covariance.
+
+        Each incoming Gaussian retains its marginal on the untouched modes. Its weight is
+        multiplied by every local weight, with the local component index varying fastest.
+        """
+        indices = [wire, wire + self.nmode]
+        cov, local_cov = _promote_pair(self.cov, local.cov)
+        cov = cov.clone()
+        cov[..., indices, :] = 0
+        cov[..., :, indices] = 0
+        cov[..., wire, indices] = local_cov[..., 0, :]
+        cov[..., wire + self.nmode, indices] = local_cov[..., 1, :]
+        count = local.weight.shape[1]
+        if cov.shape[1] != 1:
+            cov = cov.repeat_interleave(count, dim=1)
+        mean, local_mean = _promote_pair(self.mean, local.mean)
+        mean = mean[:, :, None].expand(-1, self.weight.shape[1], count, -1, -1).clone()
+        mean[..., indices, :] = local_mean[:, None]
+        weight = self.weight[:, :, None] * local.weight[:, None, :]
+        result = BosonicState([cov, mean.flatten(1, 2), weight.flatten(1, 2)], self.nmode, self.cutoff)
+        result._normalized_source = self._normalized_source and local._normalized_source
+        return result
+
     def tensor_product(self, state: 'BosonicState') -> 'BosonicState':
         """Get the tensor product of two Bosonic states."""
         return combine_bosonic_states([self, state])
@@ -1065,9 +1327,9 @@ class BosonicState(nn.Module):
         xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
         xlist.append(npoints)
         assert len(xlist) == 3
-        xvec = torch.linspace(*xlist)
+        xvec = torch.linspace(*xlist, dtype=self.cov.dtype, device=self.cov.device)
         if not isinstance(wire, torch.Tensor):
-            wire = torch.tensor(wire).reshape(1)
+            wire = torch.tensor(wire, device=self.cov.device).reshape(1)
         idx = torch.cat([wire, wire + self.nmode])  # xxpp order
         cov = self.cov[..., idx[:, None], idx]
         mean = self.mean[..., idx, :]
@@ -1077,14 +1339,21 @@ class BosonicState(nn.Module):
         cov = cov[..., 0, 0].unsqueeze(1)
         mean = mean[..., 0, 0].unsqueeze(1)
         prefactor = 1 / (torch.sqrt(2 * torch.pi * cov))  # (batch, 1, ncomb)
-        # (batch, npoints, ncomb)
-        log_marg_vals = torch.log(self.weight.unsqueeze(1) * prefactor) - 0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
-        marginal_vals = torch.exp(log_marg_vals).sum(2).real
+        # Keep nonzero weights in log space for complex means. A zero weight can still have
+        # a nonzero derivative, so multiply it outside the exponential and never take log(0).
+        coeff = self.weight.unsqueeze(1) * prefactor
+        zero = coeff == 0
+        log_coeff = torch.where(zero, 1, coeff).log()
+        exponent = log_coeff - 0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
+        # A complex mean can make the unweighted Gaussian overflow after its weight underflows.
+        overflow = zero & (exponent.real >= math.log(torch.finfo(cov.dtype).max))
+        gaussian = exponent.masked_fill(overflow, -torch.inf).exp()
+        marginal_vals = (torch.where(zero, coeff, 1) * gaussian).sum(2).real
         if plot:
             plt.subplots(1, 1, figsize=(12, 10))
             plt.xlabel('Quadrature q')
             plt.ylabel('Wave function')
-            plt.plot(xvec.cpu(), marginal_vals[k].cpu())
+            plt.plot(xvec.cpu(), marginal_vals[k].detach().cpu())
             plt.show()
         return marginal_vals
 
@@ -1141,131 +1410,267 @@ class CatState(BosonicState):
         self._normalized_source = True
 
 
-# ruff: noqa: E741
-class GKPState(BosonicState):
-    r"""Finite-energy single-mode GKP state.
+def _check_grid_params(epsilon: Any, threshold: Any, name: str) -> tuple[float, float]:
+    """Validate the damping and the backend-specific threshold without detaching the state parameters."""
+    eps, threshold = (float(x.detach() if isinstance(x, torch.Tensor) else x) for x in (epsilon, threshold))
+    if not 0 < eps < math.inf:
+        raise ValueError('epsilon must be finite and positive')
+    if not 0 < threshold < 1:
+        raise ValueError(f'{name} must be between 0 and 1')
+    return eps, threshold
 
-    Using GKP states to encode qubits, with the qubit state defined by:
-    :math:`\ket{\psi}_{gkp} = \cos\frac{\theta}{2}\ket{0}_{gkp} + e^{-i\phi}\sin\frac{\theta}{2}\ket{1}_{gkp}`
 
-    See https://arxiv.org/abs/2103.05530 Section IV A.
+def _bosonic_grid_params(epsilon: Any, amp_cutoff: float | None) -> tuple[torch.Tensor, float, float]:
+    """Choose the weight threshold at the damping precision before truncating the signed Gaussian sum."""
+    damping = _as_real_tensor(epsilon)
+    if amp_cutoff is None:
+        amp_cutoff = 1e-12 if damping.dtype == torch.double else 1e-9
+    eps, threshold = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
+    return damping, eps, threshold
+
+
+def _grid_ket(spacing: float, amplitudes: torch.Tensor, epsilon: Any, env_cutoff: float) -> BargmannPolyExp:
+    r"""Construct the normalized Bargmann ket of a damped grid of position eigenstates.
+
+    With :math:`[\hat{q},\hat{p}]=i`, damping the peak at :math:`x_s` gives
+
+    .. math::
+
+        e^{-\epsilon\hat{n}}\ket{x_s} \mapsto
+        \exp\left(-\frac{e^{-2\epsilon}}{2} z^2 + \sqrt{2}e^{-\epsilon}x_s z - \frac{x_s^2}{2}\right).
 
     Args:
-        theta: angle :math:`\theta` in Bloch sphere. Default: ``None``
-        phi: angle :math:`\phi` in Bloch sphere. Default: ``None``
-        amp_cutoff: The amplitude threshold for keeping the terms. Default: 0.1
-        epsilon: The finite energy damping parameter. Default: 0.05
-        cutoff: The Fock space truncation. Default: ``None``
+        spacing: Distance between neighboring peaks for :math:`\hbar=1`.
+        amplitudes: Complex amplitudes of one or two interleaved combs, assigned to the peaks in turn.
+        epsilon: The finite energy damping parameter.
+        env_cutoff: Damping envelope threshold relative to the largest peak of the same comb.
+    """
+    eps, env_cutoff = _check_grid_params(epsilon, env_cutoff, 'env_cutoff')
+    # The envelope exp(-x**2 * tanh(epsilon) / 2) selects the peaks. Leaving out the amplitudes keeps the
+    # truncated combs fixed for all Bloch angles, including zero amplitudes with nonzero angle derivatives.
+    ncomb = len(amplitudes)
+    bound = -2 * math.log(env_cutoff) / math.tanh(eps) / spacing**2
+    smax = math.isqrt(math.floor(bound + ncomb - 1))
+    if (smax * spacing) ** 2 / 2 > -math.log(torch.finfo(torch.double).tiny):
+        raise ValueError('The squeezing exceeds the double-precision range of the ket. Increase epsilon or env_cutoff')
+    # The coefficients exp(-x**2 / 2) underflow in single precision at moderate squeezing.
+    epsilon = torch.as_tensor(epsilon, dtype=torch.double)
+    s = torch.arange(-smax, smax + 1, device=epsilon.device)
+    s = s[s**2 - (s % ncomb) ** 2 < bound]
+    amplitudes = amplitudes.to(epsilon.device)[s % ncomb]
+    x = s.double() * spacing
+    nterm = len(x)
+    # Buffers need their own memory to be restored from a state_dict.
+    mat_a = (-torch.exp(-2 * epsilon) + 0j).expand(1, nterm, 1, 1).clone()
+    vec_b = (2**0.5 * torch.exp(-epsilon) * x + 0j).reshape(1, nterm, 1)
+    coeff_c = (amplitudes * torch.exp(-(x**2) / 2)).reshape(1, nterm)
+    kernel = BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c)
+    # Compare the residual with the sum of magnitudes before normalizing a nearly cancelled comb.
+    projector, scale = kernel._projector()
+    overlaps = projector._contract([(0, 1)], scale).coeff_c
+    norm = BargmannState._check_trace(overlaps.sum(1), torch.double)
+    # Require at least half the significant digits to survive the sum.
+    tolerance = math.sqrt(torch.finfo(norm.dtype).eps) * overlaps.detach().abs().sum(1)
+    with _validation_values(norm <= tolerance) as (unreliable, _):
+        if bool(unreliable.any()):
+            raise ValueError('Destructive interference prevents reliable normalization in double precision')
+    return kernel._scale_terms(norm.rsqrt().unsqueeze(1))
+
+
+class GKPStateBargmann(BargmannState):
+    r"""Normalized finite-energy GKP ket in the Bargmann representation.
+
+    The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
+    Both combs retain their peaks even at zero amplitude, preserving angle derivatives.
+
+    Args:
+        theta: Bloch polar angle in radians. Default: a random angle.
+        phi: Bloch azimuth in radians. Default: a random angle.
+        epsilon: Positive finite-energy damping in :math:`e^{-\epsilon\hat n}`. Default: 0.05.
+        env_cutoff: Damping envelope threshold relative to the largest peak of each comb. Default: 1e-4.
+        cutoff: Fock dimension for readout only. Default: 5.
+
+    Note:
+        Construction uses double precision. Destructive interference that prevents reliable
+        normalization raises ``ValueError``. With the default envelope threshold, ket norms and
+        density traces have been tested at 18 dB for one mode and 16 dB for two, using
+        :math:`-10\log_{10}\tanh\epsilon`. See :class:`BargmannState` for ``polyexp.log_scale``.
     """
 
     def __init__(
         self,
         theta: Any = None,
         phi: Any = None,
-        amp_cutoff: float = 0.1,
-        epsilon: float = 0.05,
+        epsilon: Any = 0.05,
+        env_cutoff: float = 1e-4,
         cutoff: int | None = None,
     ) -> None:
+        theta, phi = (torch.rand(1)[0] * 2 * torch.pi if x is None else x for x in (theta, phi))
+        theta, phi = (torch.as_tensor(x, dtype=torch.double).reshape(()) for x in (theta, phi))
+        amplitudes = torch.stack([torch.cos(theta / 2) + 0j, torch.exp(-1j * phi) * torch.sin(theta / 2)])
+        super().__init__(_grid_ket(math.sqrt(math.pi), amplitudes, epsilon, env_cutoff), cutoff=cutoff)
+
+
+class QunaughtStateBargmann(BargmannState):
+    r"""Normalized double-precision Bargmann ket of a finite-energy qunaught.
+
+    The comb spacing is :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`.
+    See :class:`GKPStateBargmann` for squeezing and :class:`BargmannState` for ``polyexp.log_scale``.
+
+    Args:
+        epsilon: Positive finite-energy damping in :math:`e^{-\epsilon\hat n}`. Default: 0.05.
+        env_cutoff: Damping envelope threshold relative to the largest peak. Default: 1e-4.
+        cutoff: Fock dimension for readout only. Default: 5.
+    """
+
+    def __init__(self, epsilon: Any = 0.05, env_cutoff: float = 1e-4, cutoff: int | None = None) -> None:
+        amplitudes = torch.ones(1, dtype=torch.cdouble)
+        super().__init__(_grid_ket(math.sqrt(2 * math.pi), amplitudes, epsilon, env_cutoff), cutoff=cutoff)
+
+
+# ruff: noqa: E741
+class GKPStateBosonic(BosonicState):
+    r"""Finite-energy GKP state represented as a signed sum of Gaussians.
+
+    The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
+    See https://arxiv.org/abs/2103.05530 Section IV A.
+
+    Args:
+        theta: Bloch polar angle in radians. Default: a random angle.
+        phi: Bloch azimuth in radians. Default: a random angle.
+        epsilon: Positive finite-energy damping parameter. Default: 0.05.
+        amp_cutoff: Threshold on absolute Gaussian weights before normalization. When either angle
+            requires gradients or carries a forward-mode tangent, only the damping envelope is thresholded.
+            Default: ``None`` uses 1e-9 for single-precision ``epsilon`` and 1e-12 for double precision.
+        cutoff: Fock dimension for readout only. Default: 5.
+
+    Note:
+        Trainable angles retain terms with zero weight but nonzero derivatives. This can change
+        the forward approximation, especially for loose cutoffs. Use the same differentiation mode
+        when comparing nearby angles. At single-precision ``epsilon=0.05``, logical zero retains
+        831 components with fixed angles and 1649 with trainable angles at the default cutoff.
+        Component counts multiply across independent modes. A larger ``amp_cutoff`` reduces cost
+        but can produce negative photon statistics when positive and negative weights cancel.
+    """
+
+    def __init__(
+        self,
+        theta: Any = None,
+        phi: Any = None,
+        epsilon: Any = 0.05,
+        amp_cutoff: float | None = None,
+        cutoff: int | None = None,
+    ) -> None:
+        epsilon, eps, threshold = _bosonic_grid_params(epsilon, amp_cutoff)
         nmode = 1
-        if theta is None:
-            theta = torch.rand(1)[0] * 2 * torch.pi
-        if phi is None:
-            phi = torch.rand(1)[0] * 2 * torch.pi
-        theta = _as_real_tensor(theta)
-        phi = _as_real_tensor(phi)
-        epsilon = _as_real_tensor(epsilon)
-        amp_cutoff = _as_real_tensor(amp_cutoff)
+
+        def angle_input(value):
+            if value is None:
+                return torch.rand(1)[0] * 2 * torch.pi
+            if isinstance(value, (list, tuple)):
+                (value,) = value
+            return value
+
+        theta, phi = angle_input(theta), angle_input(phi)
         self.epsilon = epsilon
-        self.amp_cutoff = amp_cutoff
         exp_eps = torch.exp(-2 * epsilon)
-        # gaussian envelope
-        z_max = torch.ceil(torch.sqrt(-4 / torch.pi * torch.log(amp_cutoff) * (1 + exp_eps) / (1 - exp_eps)))
-        coords = torch.arange(-z_max, z_max + 1)
+        self.amp_cutoff = exp_eps.new_tensor(threshold)
+        # Only the discrete grid size is detached. The weights and peak locations retain gradients.
+        z_max = math.ceil(math.sqrt(-4 * math.log(threshold) / (math.pi * math.tanh(eps))))
+        coords = torch.arange(-z_max, z_max + 1, dtype=exp_eps.dtype, device=epsilon.device)
         grid_x, grid_y = torch.meshgrid(coords, coords, indexing='ij')
         means = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)], dim=1)
 
-        k = means[:, 0]
-        l = means[:, 1]
-        # Promote mixed angles together without extracting Python scalars from the input tensors.
-        angles = torch.stack([theta.reshape(()), phi.reshape(())])
-        thetas, phis = angles[:, None].expand(2, len(k))
-        weights = self._update_weight(k, l, thetas, phis)
-
-        filt = abs(weights) > amp_cutoff
+        # Compute the envelope on the floating-point grid before converting indices to integers.
+        radius_sq = means.square().sum(-1)
+        envelope = torch.exp(-0.25 * torch.pi * radius_sq * (1 - exp_eps) / (1 + exp_eps))
+        coefficients = self._lattice_coefficients(theta, phi, envelope)
+        row, col = means.long().remainder(4).unbind(-1)
+        weights = coefficients[row, col] * envelope
+        # Only angular derivatives can survive at a zero of a logical coefficient.
+        trainable = any(isinstance(a, torch.Tensor) and _has_derivative(a) for a in (theta, phi))
+        filt = (envelope if trainable else weights.abs()) > self.amp_cutoff
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
         means = means[filt]
         means = means * torch.exp(-epsilon) / (1 + exp_eps) * (torch.pi * dqp.hbar / 2) ** 0.5 / dqp.kappa + 0j
-        covs = torch.eye(2) * dqp.hbar / (4 * dqp.kappa**2) * (1 - exp_eps) / (1 + exp_eps)
+        covs = (
+            torch.eye(2, dtype=exp_eps.dtype, device=epsilon.device)
+            * dqp.hbar
+            / (4 * dqp.kappa**2)
+            * (1 - exp_eps)
+            / (1 + exp_eps)
+        )
         state = [covs, means, weights]
         super().__init__(state, nmode, cutoff)
         self._normalized_source = True
 
-    def _update_weight(self, k: torch.Tensor, l: torch.Tensor, theta: torch.Tensor, phi: torch.Tensor) -> torch.Tensor:
-        """Compute the updated coefficients c_{k, l}(theta, phi) for given k, l, theta, and phi.
+    @staticmethod
+    def _lattice_coefficients(theta: Any, phi: Any, envelope: torch.Tensor) -> torch.Tensor:
+        """Return the 4-by-4 periodic coefficients in Eq. (43) and Appendix B of arXiv:2103.05530."""
+        dtype = envelope.dtype
+        for angle in (theta, phi):
+            if isinstance(angle, torch.Tensor):
+                dtype = torch.promote_types(dtype, angle.dtype)
 
-        See https://arxiv.org/abs/2103.05530 Eq.(43) and (B1)
-        """
-        # Ensure that k and l are integers
-        k = k.long()
-        l = l.long()
+        def sincos(angle: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            if isinstance(angle, torch.Tensor):
+                angle = angle.to(device=envelope.device, dtype=dtype).reshape(())
+                return angle.sin(), angle.cos()
+            # Preserve exact zeros of the logical labels before rounding Python angles to FP32.
+            sine = 0.0 if angle == math.pi else math.sin(angle)
+            cosine = 0.0 if abs(angle) == math.pi / 2 else math.cos(angle)
+            return envelope.new_tensor([sine, cosine], dtype=dtype).unbind()
 
-        k_mod_2 = k % 2
-        l_mod_2 = l % 2
-        k_mod_4 = k % 4
-        l_mod_4 = l % 4
+        sin_theta, z = sincos(theta)
+        sin_phi, cos_phi = sincos(phi)
+        x, y = sin_theta * cos_phi, sin_theta * sin_phi
+        one = torch.ones_like(z)
+        return torch.stack(
+            [
+                torch.stack([one, z, one, z]),
+                torch.stack([x, -y, -x, y]),
+                torch.stack([one, -z, one, -z]),
+                torch.stack([x, y, -x, -y]),
+            ]
+        )
 
-        result = torch.zeros_like(theta)
 
-        # Case 1: k mod 2 == 0 and l mod 2 == 0
-        mask1 = (k_mod_2 == 0) & (l_mod_2 == 0)
-        result[mask1] = 1
+class QunaughtStateBosonic(BosonicState):
+    r"""Finite-energy qunaught represented as a signed sum of Gaussians.
 
-        # Case 2: k mod 4 == 0 and l mod 2 == 1
-        mask2 = (k_mod_4 == 0) & (l_mod_2 == 1)
-        result[mask2] = torch.cos(theta[mask2])
+    Its peaks are spaced by :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`.
+    A balanced beam splitter turns two qunaught states into a Bell pair of square GKP states.
+    See https://arxiv.org/abs/2008.12791.
 
-        # Case 3: k mod 4 == 2 and l mod 2 == 1
-        mask3 = (k_mod_4 == 2) & (l_mod_2 == 1)
-        result[mask3] = -torch.cos(theta[mask3])
+    Args:
+        epsilon: Positive finite-energy damping parameter. Default: 0.05.
+        amp_cutoff: Threshold on absolute Gaussian component weights before normalization.
+            Default: ``None`` uses 1e-9 for single precision and 1e-12 for double precision.
+        cutoff: Fock dimension for readout only. Default: 5.
+    """
 
-        # Case 4: k mod 4 == 3 and l mod 4 == 0
-        mask4_1 = (k_mod_4 == 3) & (l_mod_4 == 0)
-        result[mask4_1] = torch.sin(theta[mask4_1]) * torch.cos(phi[mask4_1])
-
-        # Case 5: k mod 4 == 1 and l mod 4 == 0
-        mask4_2 = (k_mod_4 == 1) & (l_mod_4 == 0)
-        result[mask4_2] = torch.sin(theta[mask4_2]) * torch.cos(phi[mask4_2])
-
-        # Case 6: k mod 4 == 3 and l mod 4 == 2
-        mask4_3 = (k_mod_4 == 3) & (l_mod_4 == 2)
-        result[mask4_3] = -torch.sin(theta[mask4_3]) * torch.cos(phi[mask4_3])
-
-        # Case 7: k mod 4 == 1 and l mod 4 == 2
-        mask4_4 = (k_mod_4 == 1) & (l_mod_4 == 2)
-        result[mask4_4] = -torch.sin(theta[mask4_4]) * torch.cos(phi[mask4_4])
-
-        # Case 8: k mod 4 == 3 and l mod 4 == 3
-        mask5_1 = (k_mod_4 == 3) & (l_mod_4 == 3)
-        result[mask5_1] = -torch.sin(theta[mask5_1]) * torch.sin(phi[mask5_1])
-
-        # Case 9: k mod 4 == 1 and l mod 4 == 1
-        mask5_2 = (k_mod_4 == 1) & (l_mod_4 == 1)
-        result[mask5_2] = -torch.sin(theta[mask5_2]) * torch.sin(phi[mask5_2])
-
-        # Case 10: k mod 4 == 3 and l mod 4 == 1
-        mask5_3 = (k_mod_4 == 3) & (l_mod_4 == 1)
-        result[mask5_3] = torch.sin(theta[mask5_3]) * torch.sin(phi[mask5_3])
-
-        # Case 11: k mod 4 == 1 and l mod 4 == 3
-        mask5_4 = (k_mod_4 == 1) & (l_mod_4 == 3)
-        result[mask5_4] = torch.sin(theta[mask5_4]) * torch.sin(phi[mask5_4])
-
-        exp_eps = torch.exp(-2 * self.epsilon)
-        prefactor = torch.exp(-0.25 * torch.pi * (l**2 + k**2) * (1 - exp_eps) / (1 + exp_eps))
-
-        weight = result * prefactor  # update coefficient
-        return weight
+    def __init__(self, epsilon: Any = 0.05, amp_cutoff: float | None = None, cutoff: int | None = None) -> None:
+        damping, eps, amp_cutoff = _bosonic_grid_params(epsilon, amp_cutoff)
+        tanh = torch.tanh(damping)
+        kmax = math.ceil(math.sqrt(-2 * math.log(amp_cutoff) / (math.pi * math.tanh(eps))))
+        coords = torch.arange(-kmax, kmax + 1, device=tanh.device)
+        k, l = (grid.reshape(-1) for grid in torch.meshgrid(coords, coords, indexing='ij'))
+        # The ideal Wigner function has peaks at sqrt(pi / 2) * (k, l) with signs (-1)**(k * l).
+        sign = 1 - 2 * (k * l % 2)
+        points = torch.stack([k, l], dim=1).to(tanh.dtype)
+        weights = sign * torch.exp(-0.5 * torch.pi * tanh * (points**2).sum(-1))
+        filt = weights.detach().abs() > amp_cutoff
+        weights = weights[filt] + 0j
+        weights = weights / weights.sum()
+        # Damping scales the ideal peak positions by 1 / cosh(epsilon).
+        # Differentiating sqrt(1 - tanh**2) is singular when tanh rounds to one.
+        decay = torch.exp(-damping)
+        scale = (torch.pi * dqp.hbar) ** 0.5 / dqp.kappa * decay / (1 + decay.square())
+        means = points[filt] * scale + 0j
+        covs = torch.eye(2, dtype=tanh.dtype, device=tanh.device) * dqp.hbar / (4 * dqp.kappa**2) * tanh
+        super().__init__([covs, means, weights], 1, cutoff)
+        self._normalized_source = True
 
 
 class FockStateBosonic(BosonicState):
