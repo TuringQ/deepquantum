@@ -499,7 +499,7 @@ class QumodeCircuit(Operation):
         if has_sources and state is not None:
             raise ValueError('Use either source preparations or a forward state override.')
         if self.sources and state is None:
-            if self._with_delay and self.backend not in ('gaussian', 'bargmann'):
+            if has_sources and self._with_delay and self.backend not in ('gaussian', 'bargmann'):
                 raise NotImplementedError('Unroll source preparations with global_circuit() before execution.')
             state = self._prepare_sources(defer_photons=use_submodes)
         if use_submodes:
@@ -4195,7 +4195,9 @@ class QumodeCircuit(Operation):
             wires: Input wire. A pure Bargmann input requires vacuum on this wire.
             theta: Bloch polar angle in radians. Default: a random angle.
             phi: Bloch azimuth in radians. Default: a random angle.
-            amp_cutoff: Bosonic Gaussian weight threshold. Default: 0.1.
+            amp_cutoff: Bosonic Gaussian weight threshold. Default: 1e-9 for single-precision ``epsilon``
+                and 1e-12 for double precision. A single-precision logical zero at ``epsilon=0.05`` has
+                831 components. Component counts multiply across independent Bosonic inputs.
             epsilon: Positive finite-energy damping parameter. Default: 0.05.
             env_cutoff: Bargmann relative peak envelope threshold. Default: 1e-4.
 

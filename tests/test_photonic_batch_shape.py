@@ -199,20 +199,21 @@ def test_bosonic_shape():
     cir = dq.QumodeCircuit(nmode=2, init_state='vac', cutoff=3, backend='bosonic')
     cir.cat(0, r=1, theta=0.0)
     cir.gkp(1, theta=0.0, phi=0.0)
+    ncomb = dq.CatState(r=1, theta=0.0).weight.shape[-1] * dq.GKPStateBosonic(0.0, 0.0).weight.shape[-1]
     cir.s(0, 0.0, encode=True)
 
     data2 = torch.tensor([[0, 0], [0, 1]])
     state = cir()
     assert (
         tuple(state[0].shape) == (1, 1, 4, 4)
-        and tuple(state[1].shape) == (1, 356, 4, 1)
-        and tuple(state[2].shape) == (1, 356)
+        and tuple(state[1].shape) == (1, ncomb, 4, 1)
+        and tuple(state[2].shape) == (1, ncomb)
     )
     state = cir(data=data2)
     assert (
         tuple(state[0].shape) == (2, 1, 4, 4)
-        and tuple(state[1].shape) == (2, 356, 4, 1)
-        and tuple(state[2].shape) == (1, 356)
+        and tuple(state[1].shape) == (2, ncomb, 4, 1)
+        and tuple(state[2].shape) == (1, ncomb)
     )
 
 

@@ -91,15 +91,21 @@ def test_default_truncation(name):
     assert ket.coeff_c.shape[1] < 16
 
 
-def test_default_gkp_state_is_unchanged():
-    state = dqp.GKPStateBosonic(0.7, 0.3)
-    explicit = dqp.GKPStateBosonic(0.7, 0.3, 0.05, 0.1, 5)
-    assert type(state) is dqp.GKPStateBosonic
-    # Reference values from the construction before the backend option was added
-    assert state.cutoff == 5 and state.weight.shape[-1] == 135
-    assert state.weight.abs().sum().item() == pytest.approx(2.418187, abs=1e-5)
+@pytest.mark.parametrize('dtype,threshold', [(torch.float, 1e-9), (torch.double, 1e-12)])
+def test_default_gkp_cutoff_follows_damping_precision(dtype, threshold):
+    epsilon = torch.tensor(0.05, dtype=dtype)
+    state = dqp.GKPStateBosonic(0.7, 0.3, epsilon)
+    explicit = dqp.GKPStateBosonic(0.7, 0.3, epsilon, threshold, 5)
+    assert type(state) is dqp.GKPStateBosonic and state.cutoff == 5
     for name in ('cov', 'mean', 'weight'):
         assert torch.equal(getattr(state, name), getattr(explicit, name))
+
+
+def test_explicit_gkp_cutoff_and_random_angles():
+    # The previous approximation remains available with an explicit weight threshold.
+    state = dqp.GKPStateBosonic(0.7, 0.3, amp_cutoff=0.1)
+    assert state.weight.shape[-1] == 135
+    assert state.weight.abs().sum().item() == pytest.approx(2.418187, abs=1e-5)
     torch.manual_seed(3)
     theta, phi = torch.rand(1)[0] * 2 * torch.pi, torch.rand(1)[0] * 2 * torch.pi
     expected = dqp.GKPStateBosonic(theta, phi)
@@ -411,9 +417,22 @@ def test_ill_conditioned_normalization(epsilon):
         dqp.GKPStateBargmann(3 * math.pi / 4, math.pi, epsilon=epsilon, env_cutoff=1e-9)
 
 
-def test_qunaught_default_marginal():
+@pytest.mark.parametrize('eps', [0.05, 0.32, 0.5, 2.0])
+def test_default_gkp_photon_statistics(eps):
+    epsilon = torch.tensor(eps, dtype=torch.double)
+    state = dqp.GKPStateBosonic(0.0, 0.0, epsilon)
+    cir = dq.QumodeCircuit(1, state, backend='bosonic')
+    cir()
+    actual = cir.photon_number_mean_var()
+    expected = dqp.GKPStateBargmann(0.0, 0.0, epsilon).photon_number_mean_var()
+    assert all(x.item() > 0 for x in actual)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=0)
+
+
+@pytest.mark.parametrize('name', ['0', 'qunaught'])
+def test_bosonic_default_marginal(name):
     for eps in (0.05, EPSILON):
-        q = dqp.QunaughtStateBosonic(epsilon=eps)
+        q = dqp.QunaughtStateBosonic(eps) if name == 'qunaught' else dqp.GKPStateBosonic(0.0, 0.0, eps)
         density = q.marginal(0, npoints=1001, plot=False)
         assert density.min() >= -torch.finfo(density.dtype).eps
 

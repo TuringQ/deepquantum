@@ -56,13 +56,18 @@ class QumodeCircuitTDM(QumodeCircuit):
         Args:
             data: The input data for the ``encoders`` with the shape of
                 :math:`(\text{batch}, \text{ntimes}, \text{nfeat})`. Default: ``None``
-            state: Initial spatial or full concurrent state. Mutually exclusive with
-                ``memory`` and registered sources. Default: ``None``
+            state: Initial spatial or full concurrent state. Overrides local Bosonic inputs.
+                Mutually exclusive with ``memory`` and physical sources. Default: ``None``
             nstep: The number of the evolved time steps. Default: ``None``
             memory: Gaussian loop modes in next-step order. With explicit memory, prepare fresh
                 spatial inputs from ``init_state`` on every step of this call. Otherwise an initial
-                spatial state enters on the first step only. Registered sources prepare each step.
+                spatial state enters on the first step only. Gaussian sources prepare each step.
                 Default: ``None``
+
+        Note:
+            Bosonic ``cat``, ``gkp`` and ``qunaught`` inputs enter only on the first step. Subsequent
+            steps reuse the full conditioned state. Unrolling with ``global_circuit(nstep)`` instead
+            prepares a separate copy of each local input at every step.
 
         Returns:
             The full Homodyne-conditioned state after the last step. For Gaussian delay circuits
@@ -81,7 +86,7 @@ class QumodeCircuitTDM(QumodeCircuit):
                 nstep = size[1]
         if memory is not None and (self.backend != 'gaussian' or self._uses_submodes):
             raise NotImplementedError('TDM Homodyne memory requires a Gaussian circuit without submodes.')
-        fresh_each_step = memory is not None or bool(self.sources)
+        fresh_each_step = memory is not None or (self.backend == 'gaussian' and bool(self.sources))
         samples = []
         for i in range(nstep):
             data_i = None if data is None else data[:, i % size[1], :]

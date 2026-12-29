@@ -201,7 +201,9 @@ marginal = state.marginal(1, npoints=201, plot=False)
 
 For standalone states, use `GKPStateBosonic` and `QunaughtStateBosonic` for Gaussian sums, or `GKPStateBargmann` and `QunaughtStateBargmann` for Bargmann kets.
 Both circuit methods select the representation from the backend.
-Use `amp_cutoff` for Bosonic Gaussian weights and `env_cutoff` for the relative envelope of Bargmann peaks.
+Bosonic `amp_cutoff` filters absolute Gaussian weights before normalization. For both states it defaults to `1e-9` for single-precision `epsilon` and `1e-12` for double precision. Python floats use the PyTorch default dtype at construction.
+A single-precision logical zero at `epsilon=0.05` retains 831 components. Counts multiply across independent modes. A larger threshold saves memory but can yield negative photon means or variances.
+Bargmann `env_cutoff` filters the relative peak envelope of each comb and defaults to `1e-4`.
 
 - Pattern of measurement-based quantum computation
 

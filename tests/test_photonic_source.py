@@ -488,6 +488,43 @@ def test_active_complex_profile_and_spatial_moments(active):
     torch.testing.assert_close(grad, ref)
 
 
+@pytest.mark.parametrize(
+    'method,constructor,kwargs',
+    [
+        ('cat', dqp.CatState, dict(r=1.0, theta=0.0, p=1)),
+        ('gkp', dqp.GKPStateBosonic, dict(theta=0.0, phi=0.0, epsilon=0.3)),
+        ('qunaught', dqp.QunaughtStateBosonic, dict(epsilon=0.3)),
+    ],
+)
+@pytest.mark.parametrize('homodyne', [False, True])
+def test_bosonic_delay_accepts_local_inputs(method, constructor, kwargs, homodyne):
+    cls = dqp.QumodeCircuitTDM if homodyne else dqp.QumodeCircuit
+
+    def run(registered):
+        cir = cls(1, 'vac', backend='bosonic')
+        if registered:
+            getattr(cir, method)(0, **kwargs)
+        cir.delay(0, ntau=1, inputs=[math.pi / 4, 0.0])
+        state = None if registered else constructor(**kwargs)
+        if not homodyne:
+            return cir(state=state)
+        cir.homodyne_x(0)
+        torch.manual_seed(0)
+        cir(state=state, nstep=3)
+        return cir.samples
+
+    # A local state enters once, just like a supplied initial state.
+    torch.testing.assert_close(run(True), run(False))
+
+
+def test_bosonic_delay_requires_unrolling_thermal_source():
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir.thermal(0, nbar=0.1)
+    cir.delay(0, ntau=1, inputs=[math.pi / 4, 0.0])
+    with pytest.raises(NotImplementedError, match='global_circuit'):
+        cir()
+
+
 def test_unrolled_tdm_circuit_preserves_source_placement():
     cir = dqp.QumodeCircuit(1, 'vac', backend='gaussian')
     cir.thermal(0, nbar=0.02)
@@ -850,6 +887,17 @@ def test_grid_replacement_and_other_sources(backend):
     torch.testing.assert_close(cir.photon_number_mean_var(1), ref.photon_number_mean_var())
 
 
+def test_circuit_gkp_defaults_agree_after_loss():
+    def statistics(backend):
+        cir = dqp.QumodeCircuit(1, 'vac', backend=backend, den_mat=backend == 'bargmann')
+        cir.gkp(0, theta=0.0, phi=0.0, epsilon=0.32)
+        cir.loss_t(0, 0.9)
+        cir()
+        return cir.photon_number_mean_var()
+
+    torch.testing.assert_close(statistics('bosonic'), statistics('bargmann'), rtol=1e-3, atol=0)
+
+
 def test_bosonic_grid_preserves_joint_marginal():
     # Each batch has two components with distinct covariances and correlated spectator modes.
     cov = torch.eye(6).expand(2, 2, 6, 6).clone() * 2
@@ -860,7 +908,7 @@ def test_bosonic_grid_preserves_joint_marginal():
     weight = torch.tensor([[0.2, 0.8], [0.4, 0.6]]) + 0j
     cir = dqp.QumodeCircuit(3, [cov, mean, weight], backend='bosonic')
     cir.gkp(1, 0.0, 0.0, 0.1, 0.32)
-    local = dqp.GKPStateBosonic(0.0, 0.0, 0.32)
+    local = dqp.GKPStateBosonic(0.0, 0.0, 0.32, amp_cutoff=0.1)
     new_cov, new_mean, new_weight = cir()
     count = local.weight.shape[1]
     keep = [0, 2, 3, 5]

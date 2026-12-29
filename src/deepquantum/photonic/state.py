@@ -1408,6 +1408,15 @@ def _check_grid_params(epsilon: Any, threshold: Any, name: str) -> tuple[float, 
     return eps, threshold
 
 
+def _bosonic_grid_params(epsilon: Any, amp_cutoff: float | None) -> tuple[torch.Tensor, float, float]:
+    """Choose the weight threshold at the damping precision before truncating the signed Gaussian sum."""
+    damping = _as_real_tensor(epsilon)
+    if amp_cutoff is None:
+        amp_cutoff = 1e-12 if damping.dtype == torch.double else 1e-9
+    eps, threshold = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
+    return damping, eps, threshold
+
+
 def _grid_ket(spacing: float, amplitudes: torch.Tensor, epsilon: Any, env_cutoff: float) -> BargmannPolyExp:
     r"""Construct the normalized Bargmann ket of a damped grid of position eigenstates.
 
@@ -1518,8 +1527,14 @@ class GKPStateBosonic(BosonicState):
         theta: Bloch polar angle in radians. Default: a random angle.
         phi: Bloch azimuth in radians. Default: a random angle.
         epsilon: Positive finite-energy damping parameter. Default: 0.05.
-        amp_cutoff: Threshold on absolute Gaussian component weights before normalization. Default: 0.1.
+        amp_cutoff: Threshold on absolute Gaussian component weights before normalization.
+            Default: ``None`` uses 1e-9 for single-precision ``epsilon`` and 1e-12 for double precision.
         cutoff: Fock dimension for readout only. Default: 5.
+
+    Note:
+        With single-precision ``epsilon=0.05``, logical zero retains 831 components by default.
+        Component counts multiply across independent modes. A larger ``amp_cutoff`` reduces cost
+        but can produce negative photon statistics when positive and negative weights cancel.
     """
 
     def __init__(
@@ -1527,22 +1542,20 @@ class GKPStateBosonic(BosonicState):
         theta: Any = None,
         phi: Any = None,
         epsilon: Any = 0.05,
-        amp_cutoff: float = 0.1,
+        amp_cutoff: float | None = None,
         cutoff: int | None = None,
     ) -> None:
-        eps, threshold = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
+        epsilon, eps, threshold = _bosonic_grid_params(epsilon, amp_cutoff)
         nmode = 1
         if theta is None:
             theta = torch.rand(1)[0] * 2 * torch.pi
         if phi is None:
             phi = torch.rand(1)[0] * 2 * torch.pi
-        epsilon = _as_real_tensor(epsilon)
         theta = _as_real_tensor(theta).to(epsilon.device)
         phi = _as_real_tensor(phi).to(epsilon.device)
-        amp_cutoff = _as_real_tensor(amp_cutoff).to(epsilon.device)
         self.epsilon = epsilon
-        self.amp_cutoff = amp_cutoff
         exp_eps = torch.exp(-2 * epsilon)
+        self.amp_cutoff = exp_eps.new_tensor(threshold)
         # Only the discrete grid size is detached. The weights and peak locations retain gradients.
         z_max = math.ceil(math.sqrt(-4 * math.log(threshold) / (math.pi * math.tanh(eps))))
         coords = torch.arange(-z_max, z_max + 1, dtype=exp_eps.dtype, device=epsilon.device)
@@ -1556,7 +1569,7 @@ class GKPStateBosonic(BosonicState):
         thetas, phis = angles[:, None].expand(2, len(k))
         weights = self._update_weight(k, l, thetas, phis)
 
-        filt = abs(weights) > amp_cutoff
+        filt = abs(weights) > self.amp_cutoff
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
         means = means[filt]
@@ -1654,12 +1667,7 @@ class QunaughtStateBosonic(BosonicState):
     """
 
     def __init__(self, epsilon: Any = 0.05, amp_cutoff: float | None = None, cutoff: int | None = None) -> None:
-        # Near vacuum the signed weights cancel to a small positive photon number.
-        # Choose the truncation at the input precision before forming the lattice.
-        damping = _as_real_tensor(epsilon)
-        if amp_cutoff is None:
-            amp_cutoff = 1e-12 if damping.dtype == torch.double else 1e-9
-        eps, amp_cutoff = _check_grid_params(epsilon, amp_cutoff, 'amp_cutoff')
+        damping, eps, amp_cutoff = _bosonic_grid_params(epsilon, amp_cutoff)
         tanh = torch.tanh(damping)
         kmax = math.ceil(math.sqrt(-2 * math.log(amp_cutoff) / (math.pi * math.tanh(eps))))
         coords = torch.arange(-kmax, kmax + 1, device=tanh.device)

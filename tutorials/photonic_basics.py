@@ -1710,9 +1710,9 @@ print(cir.samples)
 #
 # 通过`BosonicState.cov`、`BosonicState.mean`、`BosonicState.weight`可以得到对应的协方差矩阵、位移矢量和权重。
 #
-# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`qrange`和`prange`分别表示两个正交方向的取值范围，当`qrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
+# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`xrange`和`prange`分别表示两个正交方向的取值范围，当`xrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
 #
-# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`qrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
+# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`xrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
 
 # %%
 bosonic_state_1 = dq.BosonicState(state='vac', nmode=2)
@@ -1723,11 +1723,11 @@ print('state_1_cov_mean', bosonic_state_1.cov, bosonic_state_1.mean, bosonic_sta
 print('state_2_cov_mean', bosonic_state_2.cov, bosonic_state_2.mean, bosonic_state_2.weight)
 
 # %%
-qrange = 5
+xrange = 5
 prange = 5
 npoints = 100
-wigner = bosonic_state_1.wigner(wire=0, qrange=qrange, prange=prange, npoints=npoints)  # Wigner函数可视化
-marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)可视化
+wigner = bosonic_state_1.wigner(wire=0, xrange=xrange, prange=prange, npoints=npoints)  # Wigner函数可视化
+marginal = bosonic_state_1.marginal(wire=0, xrange=xrange)  # 边缘分布p(x)可视化
 
 # %% [markdown]
 # #### 猫态和GKP态
@@ -1754,11 +1754,16 @@ marginal = bosonic_state_1.marginal(wire=0, qrange=qrange)  # 边缘分布p(x)�
 #
 # `theta` 和 `phi` 是 Bloch 球上的两个角度，`epsilon` 控制有限能量阻尼，默认为 0.05。
 #
-# Bosonic 后端用 `amp_cutoff` 筛选归一化前的高斯分量权重，GKP 态的默认阈值为 0.1。
+# Bosonic 后端用 `amp_cutoff` 筛选归一化前的高斯分量，保留权重绝对值大于阈值的项。
 #
 # `dq.QunaughtStateBosonic(0.15)` 将阻尼设为 0.15，无需指定逻辑态角度。
 #
-# qunaught 态的默认权重阈值在单精度下为 1e-9，在双精度下为 1e-12。
+# GKP 态和 qunaught 态都按构造时 `epsilon` 的精度选取默认阈值，单精度为 `1e-9`，双精度为 `1e-12`。
+# 传入 Python 浮点数时，使用 PyTorch 的默认浮点精度。
+#
+# 单精度下，`epsilon=0.05` 的逻辑零态默认保留 831 个高斯分量，两个独立的逻辑零态就有 690561 个分量。
+# 增大 `amp_cutoff` 可降低计算开销，但截断过粗可能导致平均光子数或方差为负。
+# 下面的示例将 Wigner 函数的网格缩小到 101 × 101，保留默认的态制备精度。
 #
 # `cutoff` 指定 Fock 读出的截断维度。
 
@@ -1771,7 +1776,7 @@ marginal = cat.marginal(wire=0, xrange=5)  # 边缘分布p(x)可视化
 # %%
 # GKP态实例化
 gkp_0 = dq.GKPStateBosonic(theta=0.0, phi=0.0)
-wigner = gkp_0.wigner(wire=0, xrange=10, prange=10, npoints=500)  # Wigner函数可视化
+wigner = gkp_0.wigner(wire=0, xrange=10, prange=10, npoints=101)  # Wigner函数可视化
 marginal = gkp_0.marginal(wire=0, xrange=10)  # 边缘分布p(x)可视化
 
 # %% [markdown]
@@ -1787,8 +1792,8 @@ bosonic_fock2 = dq.FockStateBosonic(n=2, r=0.1)
 print(bosonic_fock2.cov, bosonic_fock2.mean, bosonic_fock2.weight)
 
 # %%
-marginal = bosonic_fock2.marginal(wire=0, qrange=5, npoints=500)
-wigner = bosonic_fock2.wigner(wire=0, qrange=5, prange=5, npoints=500)
+marginal = bosonic_fock2.marginal(wire=0, xrange=5, npoints=500)
+wigner = bosonic_fock2.wigner(wire=0, xrange=5, prange=5, npoints=500)
 
 # %% [markdown]
 # ### Bosonic后端构建光量子线路
@@ -1843,15 +1848,18 @@ state_measured = cir.state_measured
 print(state_measured[0].shape)
 
 # %% [markdown]
-# 类似高斯后端，通过设置 `is_prob=True` 参数也可以得到对应的Fock态概率分布，`detector='pnrd'` 表示使用粒子数分辨探测器，`detector='threshold'` 表示使用阈值探测器。
-# 但是测量得到概率分布之后不能继续做Homodyne测量，因为此时的末态不是Bosonic态的列表表示。
+# ### Bosonic 后端的光子数统计
+#
+# Bosonic 后端暂不支持通过 `is_prob=True` 生成 Fock 概率表。
+# 可以在线路演化后调用 `photon_number_mean_var`，直接计算每个模式的光子数均值和方差。
 
 # %%
-cir = dq.QumodeCircuit(nmode=2, init_state='vac', cutoff=3, backend='bosonic')
-cir.cat(wires=0, r=1)
-cir.gkp(wires=1)
-state = cir(is_prob=True, detector='pnrd')
-print(state)
+cir = dq.QumodeCircuit(nmode=2, init_state='vac', backend='bosonic')
+cir.cat(wires=0, r=1, theta=0.0)
+cir.gkp(wires=1, theta=0.0, phi=0.0)
+cir()
+mean, variance = cir.photon_number_mean_var()
+print(mean, variance)
 
 # %% [markdown]
 # ### Bosonic态的粒子数分辨探测
@@ -1883,8 +1891,8 @@ bs = dq.BosonicState(bs_lst2, nmode=2)
 
 # %%
 # 可视化验证
-marginal_q = bs.marginal(wire=1, qrange=5, npoints=500)
-marginal_p = bs.marginal(wire=1, phi=np.pi / 2, qrange=10, npoints=500)
+marginal_q = bs.marginal(wire=1, xrange=5, npoints=500)
+marginal_p = bs.marginal(wire=1, phi=np.pi / 2, xrange=10, npoints=500)
 
 # %% [markdown]
 # ## 基于Bargmann后端构建光量子线路
