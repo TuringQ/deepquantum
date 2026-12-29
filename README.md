@@ -181,42 +181,24 @@ print(cir.measure_homodyne(wires=1))
 ```python
 cir = dq.QumodeCircuit(2, 'vac', backend='bosonic')
 cir.cat(0, 0.5, 0.0)
-cir.gkp(1, theta=0.5, phi=0.5, epsilon=0.32, amp_cutoff=1e-5)
+cir.gkp(1, 0.5, 0.5)
 cir.bs([0, 1], [0.2, 0.3])
 print(cir())
 print(cir.photon_number_mean_var(wires=0))
 print(cir.measure_homodyne(wires=1))
 ```
 
-- GKP and qunaught inputs with the Bargmann backend
+- Photonic quantum circuit with the Bargmann backend
 
 ```python
-cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
-cir.gkp(0, label='+i', epsilon=0.32, env_cutoff=1e-4)
-cir.qunaught(1, epsilon=0.15)
+cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+cir.gkp(0, label='+i')
+cir.ps(0, 0.1)
 state = cir()
-wigner = state.wigner(0, npoints=81, plot=False, normalize=False)
-marginal = state.marginal(1, npoints=201, plot=False)
+print(cir.photon_number_mean_var())
+state.wigner(0)
+state.marginal(0)
 ```
-
-On either backend, `cir.gkp()` accepts a logical label (`'0'`, `'1'`, `'+'`, `'-'`, `'+i'`, `'-i'`) or Bloch angles.
-For example, `label='+i'` selects `theta=π/2` and `phi=-π/2`. Omit both angles when using a label. Without a label, each omitted angle is sampled randomly.
-Only `wires`, `theta` and `phi` can be passed positionally. Pass `label`, `epsilon` and the backend-specific threshold by keyword.
-
-For standalone states, use `GKPStateBosonic` and `QunaughtStateBosonic` for Gaussian sums, or `GKPStateBargmann` and `QunaughtStateBargmann` for Bargmann kets.
-Both circuit methods select the representation from the backend.
-
-Bosonic `amp_cutoff` defaults to `1e-9` for single-precision `epsilon` and `1e-12` for double precision. A Python float for `epsilon` uses the current PyTorch default dtype.
-For qunaught and fixed GKP inputs, the threshold applies to absolute Gaussian weights before normalization.
-If `theta` or `phi` requires gradients, GKP applies it to the damping envelope so that terms with zero weight can still contribute derivatives.
-This can change the forward result, especially with loose cutoffs. Keep the same angles trainable when comparing nearby points.
-At `epsilon=0.05` in FP32, logical zero retains 831 components with fixed angles and 1,649 with trainable angles.
-
-The circuit registers inputs separately and multiplies their component counts when it forms the joint state.
-For three FP32 inputs `('+i', '+', '0')` at `epsilon=0.32`, setting `amp_cutoff=1e-5` reduces the count from 2,646,977 to 388,125.
-Check convergence for the observables you need. A loose threshold can yield negative photon means or variances.
-
-Bargmann `env_cutoff` filters the relative peak envelope of each comb and defaults to `1e-4`.
 
 - Pattern of measurement-based quantum computation
 

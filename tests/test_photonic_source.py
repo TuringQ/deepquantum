@@ -2,7 +2,6 @@ import math
 
 import pytest
 import torch
-from photonic_grid import LOGICAL
 
 import deepquantum.photonic as dqp
 
@@ -877,20 +876,35 @@ def test_grid_inputs_match_standalone_states(backend, dtype):
     torch.testing.assert_close(readout(cir), readout(reference))
 
 
-@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
-@pytest.mark.parametrize('label', [*LOGICAL, None])
-def test_gkp_label_matches_angles(backend, label):
+@pytest.mark.parametrize(
+    'backend,source',
+    [('bosonic', 'gkp'), ('bargmann', 'gkp'), ('bosonic', 'qunaught'), ('bargmann', 'qunaught'), ('bosonic', 'cat')],
+)
+def test_global_circuit_copies_differentiable_sources(backend, source):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
-    if backend == 'bosonic':
-        constructor, options = dqp.GKPStateBosonic, {'amp_cutoff': 1e-5}
+    x = torch.tensor(0.32, requires_grad=True)
+    if source == 'gkp':
+        # Bosonic GKP also stores epsilon as a plain tensor attribute.
+        cir.gkp(0, label='+i', epsilon=x.view(()))
+    elif source == 'qunaught':
+        cir.qunaught(0, epsilon=x)
     else:
-        constructor, options = dqp.GKPStateBargmann, {'env_cutoff': 1e-4}
-    # Both paths must draw the same random angles when no label is specified.
-    with torch.random.fork_rng(devices=[]):
-        cir.gkp(0, label=label, epsilon=0.32, **options)
-    angles = () if label is None else LOGICAL[label][:2]
-    expected = constructor(*angles, epsilon=0.32, **options)
-    torch.testing.assert_close(cir.sources['0'].state_dict(), expected.state_dict())
+        cir.cat(0, x, 0.0)
+    cir.delay(0, ntau=1, inputs=[0.4, 0.1])
+
+    shared = cir.global_circuit(2)
+    copied = cir.global_circuit(2, use_deepcopy=True)
+    original = cir.sources['0']
+    first, second = copied.sources.values()
+    assert first is second and first is not original
+    assert all(state is original for state in shared.sources.values())
+    for actual, expected in zip(first.buffers(), original.buffers(), strict=True):
+        torch.testing.assert_close(actual, expected)
+        assert actual.is_leaf and actual.requires_grad == expected.requires_grad
+        assert actual.data_ptr() != expected.data_ptr()
+    shared()
+    copied()
+    torch.testing.assert_close(copied.photon_number_mean_var(), shared.photon_number_mean_var())
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])

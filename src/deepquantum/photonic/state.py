@@ -55,6 +55,11 @@ from .qmath import (
 )
 
 
+def _has_derivative(tensor: torch.Tensor) -> bool:
+    """Check whether a zero coefficient can contribute to reverse or forward AD."""
+    return tensor.requires_grad or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+
+
 class FockState(nn.Module):
     """A Fock state of n modes, including Fock basis states and Fock state tensors.
 
@@ -445,7 +450,7 @@ class BargmannState(nn.Module):
             raise ValueError('A density-matrix input requires den_mat=True')
         # Drop only exact trailing zeros shared by the batch, before forming a projector.
         # A zero amplitude with a tangent or a gradient still contributes to derivatives.
-        if not tensor.requires_grad and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None:
+        if not _has_derivative(tensor):
             occupied = tensor != 0
             for axis in range(1, tensor.ndim):
                 other = tuple(i for i in range(tensor.ndim) if i != axis)
@@ -1535,13 +1540,13 @@ class GKPStateBosonic(BosonicState):
         phi: Bloch azimuth in radians. Default: a random angle.
         epsilon: Positive finite-energy damping parameter. Default: 0.05.
         amp_cutoff: Threshold on absolute Gaussian weights before normalization. When either angle
-            requires gradients, the threshold applies to the damping envelope alone.
+            requires gradients or carries a forward-mode tangent, only the damping envelope is thresholded.
             Default: ``None`` uses 1e-9 for single-precision ``epsilon`` and 1e-12 for double precision.
         cutoff: Fock dimension for readout only. Default: 5.
 
     Note:
         Trainable angles retain terms with zero weight but nonzero derivatives. This can change
-        the forward approximation, especially for loose cutoffs. Keep ``requires_grad`` consistent
+        the forward approximation, especially for loose cutoffs. Use the same differentiation mode
         when comparing nearby angles. At single-precision ``epsilon=0.05``, logical zero retains
         831 components with fixed angles and 1649 with trainable angles at the default cutoff.
         Component counts multiply across independent modes. A larger ``amp_cutoff`` reduces cost
@@ -1583,7 +1588,7 @@ class GKPStateBosonic(BosonicState):
         row, col = means.long().remainder(4).unbind(-1)
         weights = coefficients[row, col] * envelope
         # Only angular derivatives can survive at a zero of a logical coefficient.
-        trainable = any(isinstance(a, torch.Tensor) and a.requires_grad for a in (theta, phi))
+        trainable = any(isinstance(a, torch.Tensor) and _has_derivative(a) for a in (theta, phi))
         filt = (envelope if trainable else weights.abs()) > self.amp_cutoff
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
