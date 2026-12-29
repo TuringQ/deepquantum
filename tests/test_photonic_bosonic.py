@@ -92,7 +92,7 @@ def test_wigner():
     npoints = 200
     theta = 2 * np.pi * np.random.rand(1)[0]
     phi = 2 * np.pi * np.random.rand(1)[0]
-    gkp = dq.GKPState(theta=theta, phi=phi, amp_cutoff=0.01, epsilon=0.05)
+    gkp = dq.GKPStateBosonic(theta=theta, phi=phi, amp_cutoff=0.01, epsilon=0.05)
     gkp.to(torch.double)
 
     nmodes = 1

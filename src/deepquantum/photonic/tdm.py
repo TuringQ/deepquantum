@@ -76,17 +76,22 @@ class QumodeCircuitTDM(QumodeCircuit):
         Args:
             data: The input data for the ``encoders`` with the shape of
                 :math:`(\text{batch}, \text{ntimes}, \text{nfeat})`. Default: ``None``
-            state: Initial spatial or full concurrent state. Mutually exclusive with
-                ``memory`` and registered sources. Default: ``None``
+            state: Initial spatial or full concurrent state. Overrides local input states on this step.
+                Mutually exclusive with ``memory`` and physical sources. Default: ``None``
             nstep: Number of steps. Defaults to the supplied record length, data length or one.
             memory: Gaussian or Bargmann loop modes in next-step order. With explicit memory, prepare
                 fresh spatial inputs from ``init_state`` on every step. Otherwise an initial spatial
-                state enters on the first step only. Registered sources prepare each step. Default: ``None``
+                state enters on the first step only. Gaussian and Bargmann sources prepare each step. Default: ``None``
             samples: Fixed Homodyne records in instrument units, in measurement registration order.
                 Supply shape ``(batch, nwire, nstep)``. The first two axes can be omitted when singleton.
                 Supported on Gaussian and Bargmann circuits. Default: ``None`` (sample sequentially)
             lo: A shared LO profile or one per measurement in the common orthogonal basis.
                 Default: ``None`` (first basis mode)
+
+        Note:
+            Bosonic ``cat``, ``gkp`` and ``qunaught`` inputs enter only on the first step. Subsequent
+            steps reuse the full conditioned state. Unrolling with ``global_circuit(nstep)`` instead
+            prepares a separate copy of each local input at every step.
 
         Returns:
             The full Homodyne-conditioned state after the last step. Measured ports are reset to
@@ -124,7 +129,7 @@ class QumodeCircuitTDM(QumodeCircuit):
         self, data: torch.Tensor | None, state: Any, nstep: int, memory: Any, samples: torch.Tensor | None, lo: Any
     ) -> tuple[list[torch.Tensor] | BargmannState | SubmodeResult, torch.Tensor | None]:
         """Collect detector derivatives across the whole trajectory before attaching them to outputs."""
-        fresh_each_step = memory is not None or bool(self.sources)
+        fresh_each_step = memory is not None or (self.backend != 'bosonic' and bool(self.sources))
         records, densities = [], []
         for i in range(nstep):
             data_i = None if data is None else data[:, i % data.shape[1], :]

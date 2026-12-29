@@ -127,6 +127,15 @@ def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
     torch.testing.assert_close(actual, expected.reshape_as(actual) if backend == 'fock' else expected)
 
 
+def test_bosonic_marginal_underflowed_cat_weight():
+    # The interference weights underflow to zero in FP32 while the complex Gaussian overflows.
+    cat = dqp.CatState(8.0, 0.0).float()
+    assert cat.weight[0, 2] == 0
+    density = cat.marginal(0, phi=math.pi / 2, xrange=1, npoints=3, plot=False)
+    vacuum = dqp.BosonicState('vac', nmode=1).float()
+    torch.testing.assert_close(density, vacuum.marginal(0, xrange=1, npoints=3, plot=False))
+
+
 def test_gkp_mixed_angle_precision_and_gradient():
     def mean(theta):
         cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
@@ -136,8 +145,10 @@ def test_gkp_mixed_angle_precision_and_gradient():
 
     theta = torch.tensor(0.35, dtype=torch.float32, requires_grad=True)
     value = mean(theta)
-    torch.testing.assert_close(value, mean(theta.item()), atol=1e-12, rtol=0)
-    slope = (mean(theta.item() + 1e-6) - mean(theta.item() - 1e-6)) / 2e-6
+    # Use the same envelope truncation for all three double-precision reference points.
+    reference = theta.detach().double().requires_grad_()
+    torch.testing.assert_close(value, mean(reference), atol=1e-12, rtol=0)
+    slope = (mean(reference + 1e-6) - mean(reference - 1e-6)) / 2e-6
     torch.testing.assert_close(torch.autograd.grad(value, theta)[0], slope.float())
 
 
@@ -160,6 +171,11 @@ def test_cat_and_gkp_replace_supported_sources_only(backend, state):
     cir()
     before = cir.photon_number_mean_var()[0]
     if backend == 'bargmann':
+        if state == 'gkp':
+            with pytest.raises(ValueError, match='amp_cutoff'):
+                prepare(0, **inputs)
+            torch.testing.assert_close(cir.photon_number_mean_var()[0], before)
+            inputs['env_cutoff'] = inputs.pop('amp_cutoff')
         prepare(0, **inputs)
         assert cir.state is None
         output = cir()
@@ -497,6 +513,43 @@ def test_active_complex_profile_and_spatial_moments(active):
     torch.testing.assert_close(grad, ref)
 
 
+@pytest.mark.parametrize(
+    'method,constructor,kwargs',
+    [
+        ('cat', dqp.CatState, dict(r=1.0, theta=0.0, p=1)),
+        ('gkp', dqp.GKPStateBosonic, dict(theta=0.0, phi=0.0, epsilon=0.3)),
+        ('qunaught', dqp.QunaughtStateBosonic, dict(epsilon=0.3)),
+    ],
+)
+@pytest.mark.parametrize('homodyne', [False, True])
+def test_bosonic_delay_accepts_local_inputs(method, constructor, kwargs, homodyne):
+    cls = dqp.QumodeCircuitTDM if homodyne else dqp.QumodeCircuit
+
+    def run(registered):
+        cir = cls(1, 'vac', backend='bosonic')
+        if registered:
+            getattr(cir, method)(0, **kwargs)
+        cir.delay(0, ntau=1, inputs=[math.pi / 4, 0.0])
+        state = None if registered else constructor(**kwargs)
+        if not homodyne:
+            return cir(state=state)
+        cir.homodyne_x(0)
+        torch.manual_seed(0)
+        cir(state=state, nstep=3)
+        return cir.samples
+
+    # A local state enters once, just like a supplied initial state.
+    torch.testing.assert_close(run(True), run(False))
+
+
+def test_bosonic_delay_requires_unrolling_thermal_source():
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir.thermal(0, nbar=0.1)
+    cir.delay(0, ntau=1, inputs=[math.pi / 4, 0.0])
+    with pytest.raises(NotImplementedError, match='global_circuit'):
+        cir()
+
+
 def test_unrolled_tdm_circuit_preserves_source_placement():
     cir = dqp.QumodeCircuit(1, 'vac', backend='gaussian')
     cir.thermal(0, nbar=0.02)
@@ -800,3 +853,209 @@ def test_bargmann_promotes_untouched_blocks_to_joint_precision():
     assert joint.mat_a.dtype == torch.cdouble
     value = cir.quadrature_mean(0, 0.3, lo=[1, 1]).squeeze()
     torch.testing.assert_close(value, torch.tensor(math.sqrt(2) * 0.2))
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_grid_inputs_match_standalone_states(backend, dtype):
+    theta = torch.tensor(0.4, requires_grad=True)
+    eps = torch.tensor(0.32, requires_grad=True)
+    cir = dqp.QumodeCircuit(2, 'vac', backend=backend, cutoff=7)
+    if backend == 'bosonic':
+        gkp, sensor = dqp.GKPStateBosonic, dqp.QunaughtStateBosonic
+        threshold = {'amp_cutoff': 0.02}
+    else:
+        gkp, sensor = dqp.GKPStateBargmann, dqp.QunaughtStateBargmann
+        threshold = {'env_cutoff': 0.02}
+    # Reverse registration order to check both mode and component ordering.
+    cir.qunaught(1, 0.25, **threshold)
+    cir.gkp(0, theta, 0.2, epsilon=eps, **threshold)
+    actual = cir.to(dtype)()
+    left = gkp(theta, 0.2, eps, cutoff=7, **threshold).to(dtype)
+    right = sensor(0.25, cutoff=7, **threshold).to(dtype)
+    expected = left.tensor_product(right)
+    if backend == 'bosonic':
+        torch.testing.assert_close(actual, [expected.cov, expected.mean, expected.weight])
+        reference = dqp.QumodeCircuit(2, expected, backend=backend)
+        reference()
+    else:
+        assert actual.cutoff == 7
+        torch.testing.assert_close(actual.to_fock(), expected.to_fock())
+        reference = expected
+
+    def readout(source):
+        mean = source.photon_number_mean_var()[0]
+        return mean, torch.autograd.grad(mean.sum(), (theta, eps))
+
+    torch.testing.assert_close(readout(cir), readout(reference))
+
+
+@pytest.mark.parametrize(
+    'backend,source',
+    [('bosonic', 'gkp'), ('bargmann', 'gkp'), ('bosonic', 'qunaught'), ('bargmann', 'qunaught'), ('bosonic', 'cat')],
+)
+def test_global_circuit_copies_differentiable_sources(backend, source):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    x = torch.tensor(0.32, requires_grad=True)
+    if source == 'gkp':
+        # Bosonic GKP also stores epsilon as a plain tensor attribute.
+        cir.gkp(0, label='+i', epsilon=x.view(()))
+    elif source == 'qunaught':
+        cir.qunaught(0, epsilon=x)
+    else:
+        cir.cat(0, x, 0.0)
+    cir.delay(0, ntau=1, inputs=[0.4, 0.1])
+
+    shared = cir.global_circuit(2)
+    copied = cir.global_circuit(2, use_deepcopy=True)
+    original = cir.sources['0']
+    first, second = copied.sources.values()
+    assert first is second and first is not original
+    assert all(state is original for state in shared.sources.values())
+    for actual, expected in zip(first.buffers(), original.buffers(), strict=True):
+        torch.testing.assert_close(actual, expected)
+        assert actual.is_leaf and actual.requires_grad == expected.requires_grad
+        assert actual.data_ptr() != expected.data_ptr()
+    shared()
+    copied()
+    torch.testing.assert_close(copied.photon_number_mean_var(), shared.photon_number_mean_var())
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_circuit_addition_isolates_source_registration(backend):
+    base = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir = base + dqp.QumodeCircuit(1, 'vac', backend=backend)
+    epsilon = torch.tensor(0.32, requires_grad=True)
+    cir.gkp(0, label='0', epsilon=epsilon)
+    base()
+    assert base.photon_number_mean_var()[0].item() == pytest.approx(0.0)
+
+    # Existing sources retain their gradient paths even if the original circuit replaces them.
+    combined = cir + base
+    source = cir.sources['0']
+    cir.qunaught(0, epsilon=0.3)
+    assert combined.sources['0'] is source
+    combined()
+    (slope,) = torch.autograd.grad(combined.photon_number_mean_var()[0].sum(), epsilon)
+    assert torch.isfinite(slope) and slope.abs() > 0
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir.gkp(0, label='0', epsilon=0.32)
+    cir()
+    previous_source, previous_state = cir.sources['0'], cir.state
+    assert previous_state is not None
+    for kwargs in (
+        {'label': 'T'},
+        {'label': ''},
+        {'label': 0},
+        {'label': '+', 'theta': 0.0},
+        {'label': '-', 'phi': 0.0},
+    ):
+        with pytest.raises(ValueError, match='label'):
+            cir.gkp(0, **kwargs)
+    with pytest.raises(TypeError):
+        cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
+    assert cir.sources['0'] is previous_source
+    assert cir.state is previous_state
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_grid_replacement_and_other_sources(backend):
+    cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+    if backend == 'bosonic':
+        cir.thermal(0, 0.7)
+        expected = 0.7
+    else:
+        cir.single_photon(0)
+        expected = 1.0
+    cir.gkp(1, label='0', epsilon=0.3)
+    cir()
+    assert cir.photon_number_mean_var(0)[0].item() == pytest.approx(expected)
+    cir.qunaught(1, 0.3)
+    assert cir.state is None
+    cir()
+    assert cir.photon_number_mean_var(0)[0].item() == pytest.approx(expected)
+    sensor = dqp.QunaughtStateBosonic if backend == 'bosonic' else dqp.QunaughtStateBargmann
+    ref = dqp.QumodeCircuit(1, sensor(0.3), backend=backend)
+    ref()
+    torch.testing.assert_close(cir.photon_number_mean_var(1), ref.photon_number_mean_var())
+
+
+def test_circuit_gkp_defaults_agree_after_loss():
+    def statistics(backend):
+        cir = dqp.QumodeCircuit(1, 'vac', backend=backend, den_mat=backend == 'bargmann')
+        cir.gkp(0, theta=0.0, phi=0.0, epsilon=0.32)
+        cir.loss_t(0, 0.9)
+        cir()
+        return cir.photon_number_mean_var()
+
+    torch.testing.assert_close(statistics('bosonic'), statistics('bargmann'), rtol=1e-3, atol=0)
+
+
+def test_bosonic_grid_preserves_joint_marginal():
+    # Each batch has two components with distinct covariances and correlated spectator modes.
+    cov = torch.eye(6).expand(2, 2, 6, 6).clone() * 2
+    cov[:, 1] *= 2
+    cov[..., 0, 2] = cov[..., 2, 0] = 0.4
+    cov[..., 0, 1] = cov[..., 1, 0] = 0.1
+    mean = torch.arange(24).reshape(2, 2, 6, 1) + 0j
+    weight = torch.tensor([[0.2, 0.8], [0.4, 0.6]]) + 0j
+    cir = dqp.QumodeCircuit(3, [cov, mean, weight], backend='bosonic')
+    cir.gkp(1, 0.0, 0.0, epsilon=0.32, amp_cutoff=0.1)
+    local = dqp.GKPStateBosonic(0.0, 0.0, 0.32, amp_cutoff=0.1)
+    new_cov, new_mean, new_weight = cir()
+    count = local.weight.shape[1]
+    keep = [0, 2, 3, 5]
+    torch.testing.assert_close(
+        new_cov[..., keep, :][..., keep], cov[..., keep, :][..., keep].repeat_interleave(count, 1)
+    )
+    torch.testing.assert_close(new_mean[..., keep, :], mean[..., keep, :].repeat_interleave(count, 1))
+    torch.testing.assert_close(new_weight.reshape(2, 2, count).sum(2), weight)
+    assert not new_cov[..., keep, :][..., [1, 4]].count_nonzero()
+    assert cov[0, 0, 0, 1] == 0.1
+
+
+def test_bargmann_grid_preserves_spectator_state():
+    cir = dqp.QumodeCircuit(2, [1, 0], backend='bargmann')
+    cir.qunaught(1, 0.3)
+    expected = dqp.BargmannState([1]).tensor_product(dqp.QunaughtStateBargmann(0.3))
+    torch.testing.assert_close(cir().to_fock(), expected.to_fock())
+    cir.gkp(0, 0.0, 0.0)
+    with pytest.raises(ValueError, match='vacuum'):
+        cir()
+
+    # Density inputs allow a local reset even when the wire is entangled.
+    bell = dqp.BargmannState([(2**-0.5, [0, 0]), (2**-0.5, [1, 1])]).to_dm()
+    cir = dqp.QumodeCircuit(2, bell, backend='bargmann')
+    cir.qunaught(1, 0.3)
+    expected = bell.partial_trace(1).tensor_product(dqp.QunaughtStateBargmann(0.3))
+    torch.testing.assert_close(cir().to_fock(), expected.to_fock())
+
+
+@pytest.mark.parametrize('method', ['gkp', 'qunaught'])
+@pytest.mark.parametrize('backend,wrong', [('bosonic', 'env_cutoff'), ('bargmann', 'amp_cutoff')])
+def test_grid_rejects_wrong_threshold_without_replacing_input(backend, wrong, method):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir.qunaught(0, 0.3)
+    cir()
+    previous_source, previous_state = cir.sources['0'], cir.state
+    assert previous_state is not None
+    with pytest.raises(ValueError, match=wrong):
+        getattr(cir, method)(0, **{wrong: 0.1})
+    assert cir.sources['0'] is previous_source
+    assert cir.state is previous_state
+
+
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+def test_grid_input_submodes(backend):
+    gkp = dqp.GKPStateBosonic if backend == 'bosonic' else dqp.GKPStateBargmann
+    reference = dqp.QumodeCircuit(1, gkp(0.4, 0.3, 0.32), backend=backend)
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
+    cir.gkp(0, 0.4, 0.3, epsilon=0.32)
+    for circuit in (cir, reference):
+        circuit.set_hardware_model(dqp.HardwareModel().input(0).submodes([0.6j, 0.8]))
+        circuit()
+    torch.testing.assert_close(cir.photon_number_mean_var(), reference.photon_number_mean_var())

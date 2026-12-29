@@ -73,6 +73,70 @@ def test_identity_contraction():
     torch.testing.assert_close(out.coeff_c[0, 0], torch.tensor(1, dtype=cdtype))
 
 
+def coherent_superposition(alphas, amplitudes):
+    """Superpose coherent states with one displacement, or a row of displacements, per term."""
+    alphas = torch.tensor(alphas, dtype=cdtype).reshape(len(alphas), -1)
+    nterm, nmode = alphas.shape
+    coeff_c = torch.as_tensor(amplitudes).to(cdtype) * torch.exp(-(alphas.abs() ** 2).sum(-1) / 2)
+    mat_a = torch.zeros(1, nterm, nmode, nmode, dtype=cdtype)
+    return BargmannState(BargmannPolyExp(mat_a, alphas[None], coeff_c[None]))
+
+
+def test_ket_norm_cancels_large_exponents():
+    # Each factor exp(-|alpha|**2) underflows in the plain ket-bra product.
+    state = coherent_superposition([0, 30], [1, 2j])
+    torch.testing.assert_close(state.norm(), torch.tensor([5.0], dtype=dtype))
+    mean, var = state.photon_number_mean_var()
+    torch.testing.assert_close(mean, torch.tensor([[720.0]], dtype=dtype))
+    torch.testing.assert_close(var, torch.tensor([[0.8 * (900**2 + 900) - 720**2]], dtype=dtype))
+    # Two modes reach the same total exponent with coefficients that are still representable.
+    state = coherent_superposition([0, 25], [1, 1])
+    pair = state.tensor_product(state)
+    torch.testing.assert_close(pair.norm(), torch.tensor([4.0], dtype=dtype))
+    torch.testing.assert_close(pair.partial_trace(0).norm(), torch.tensor([4.0], dtype=dtype))
+
+
+@pytest.mark.parametrize('amplitude', [1e-4, 1.0])
+def test_products_preserve_distant_branches(amplitude):
+    state = coherent_superposition([0, 30], [1, amplitude])
+    norm = state.norm()
+    torch.testing.assert_close(state.to_dm().norm(), norm)
+    torch.testing.assert_close(state.tensor_product(state).norm(), norm.square())
+
+
+def test_partial_trace_preserves_distant_branches():
+    state = coherent_superposition([[0, 27], [27, 0], [3, 2]], [1, 1e-4, 0.5])
+    for wire in range(2):
+        reduced = state.partial_trace(wire)
+        torch.testing.assert_close(reduced.norm(), state.norm(), atol=1e-12, rtol=0)
+        torch.testing.assert_close(reduced.photon_number_mean_var(), state.photon_number_mean_var(1 - wire))
+
+
+def test_sequential_partial_traces():
+    single = coherent_superposition([0, 25], [1, 1e-4])
+    norm = single.norm()
+    state = single.tensor_product(single).tensor_product(single)
+    joint = state.partial_trace([0, 2])
+    for reduced in (joint, state.partial_trace(2).partial_trace(0), state.to_dm().partial_trace([0, 2])):
+        torch.testing.assert_close(reduced.norm(), norm**3, atol=1e-12, rtol=0)
+        torch.testing.assert_close(reduced.to_fock(4), joint.to_fock(4), atol=1e-12, rtol=0)
+
+
+def test_density_kernel_keeps_derivatives_at_zero_amplitude():
+    def slope(first, second):
+        amplitude = torch.tensor(0.0, dtype=dtype, requires_grad=True)
+        amplitudes = torch.stack([amplitude, torch.ones_like(amplitude)])
+        state = coherent_superposition([[first, 0], [second, 0]], amplitudes)
+        traces = state.to_dm().norm() + state.partial_trace(0).norm() + state.partial_trace(1).norm()
+        return torch.autograd.grad(traces.sum(), amplitude)[0]
+
+    # d<psi|psi>/da is twice the overlap with the other branch, although the first term has no weight.
+    expected = torch.tensor(6 * math.exp(-0.005), dtype=dtype)
+    torch.testing.assert_close(slope(26.3, 26.2), expected)
+    # Direct products of these coefficients underflow, including the derivative at zero.
+    torch.testing.assert_close(slope(26.7, 26.6), expected)
+
+
 def test_thermal_trace():
     q = 0.3
     rho = polyexp([[0, q], [q, 0]], [0, 0], 1 - q)

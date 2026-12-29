@@ -213,6 +213,7 @@ def _sample_bargmann_quadrature(
                 for s in range(0, len(rows), capacity)
             ]
         )
+        density = density.to(center)
         tol = 200 * torch.finfo(center.dtype).eps * height[rows]
         if not bool(((density >= -tol) & (density <= bound + tol)).all()):
             raise ValueError('Invalid quadrature density for Homodyne sampling. Check the state and precision.')
@@ -276,8 +277,12 @@ class _HomodyneSettings:
             if mixed:
                 state = state.to_dm()
             modes = list(range(position * d, (position + 1) * d))
-            projected, exponent = _project_homodyne(state.polyexp, modes, u[i], std[i], state.den_mat)
-            state = state._new(projected._substitute_last((value - self.bias[i]) / std[i], exponent))
+            source = state.polyexp
+            projected, exponent = _project_homodyne(source, modes, u[i], std[i], state.den_mat)
+            conditioned = projected._substitute_last(
+                (value - self.bias[i]) / std[i], exponent, keep_scale=source.log_scale is not None
+            )
+            state = state._new(conditioned.to(dtype=state.dtype).to(device=state.device))
         return state, torch.stack(records, -1) if samples is None else samples
 
     def measure_gaussian(

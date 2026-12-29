@@ -1103,5 +1103,5 @@ def cv_to_wigner(
         total_integral = torch.sum(wigner_vals, dim=[1, 2]) * dx * dp
         wigner_vals = wigner_vals / total_integral.reshape(-1, 1, 1)
     if plot:
-        plot_wigner(wigner_vals, xvec, pvec, k)
+        plot_wigner(wigner_vals.detach(), xvec, pvec, k)
     return wigner_vals

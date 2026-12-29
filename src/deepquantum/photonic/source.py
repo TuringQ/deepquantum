@@ -161,14 +161,12 @@ class Submodes(nn.Module):
         return self.mean_photon_weights(r).square().sum(-1).reciprocal()
 
 
-class _BargmannSource(nn.Module):
-    """Prepare a fresh single-mode Gaussian superposition from scalar controls on each pass."""
+class _CatSource(nn.Module):
+    """Build the two coherent components of a Bargmann cat on each pass."""
 
-    def __init__(self, kind: str, **controls: Any) -> None:
+    def __init__(self, r: Any, theta: Any, p: Any) -> None:
         super().__init__()
-        self.kind = kind
-        self.controls = tuple(controls)
-        for name, value in controls.items():
+        for name, value in [('r', r), ('theta', theta), ('p', p)]:
             if value is None:
                 value = torch.rand(()) * (1 if name == 'r' else 2 * torch.pi)
             value = torch.as_tensor(value)
@@ -179,32 +177,9 @@ class _BargmannSource(nn.Module):
             else:
                 self.register_buffer(name, value)
 
-    def forward(self, state: BargmannState, run: '_HardwareRun') -> BargmannState:
-        """Insert a normalized ket or its projector before applying the circuit optics."""
-        values = {key: getattr(self, key).to(state.mat_a.real).reshape(()) for key in self.controls}
-        if self.kind == 'cat':
-            a, b, c = self._cat(**values)
-            exponent = float(values['r'].detach().square())
-        else:
-            a, b, c = self._gkp(**values)
-            exponent = math.pi * (len(b) // 2) ** 2
-        # A trace multiplies the compensating Gaussian integrals of all input modes.
-        # Include the full product even when preparing kets, whose norm forms a projector.
-        key = (_BargmannSource, 'exponent')
-        run.cache[key] = run.cache.get(key, 0.0) + exponent
-        if run.cache[key] >= math.log(torch.finfo(b.real.dtype).max):
-            raise ValueError(
-                'The joint Cat/GKP input exceeds the kernel precision. Use double precision, reduce the '
-                'cat displacement or increase amp_cutoff or epsilon.'
-            )
-        kernel = BargmannPolyExp._from_tensors(a.to(b).expand(1, len(b), 1, 1), b[None, :, None], c[None])
-        ket = BargmannState(kernel, cutoff=state.cutoff)
-        if self.kind == 'gkp':
-            ket = ket._normalize(ket.norm())
-        return state._replace_modes(list(run.wires), ket)
-
-    @staticmethod
-    def _cat(r: torch.Tensor, theta: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, state: BargmannState) -> BargmannState:
+        """Prepare a normalized ket at the circuit precision, keeping trainable controls live."""
+        r, theta, p = (x.to(state.mat_a.real).reshape(()) for x in (self.r, self.theta, self.p))
         alpha = torch.complex(r * theta.cos(), r * theta.sin())
         phase, _, norm = _cat_overlap(r.square(), p)
         # Normalized coherent components of a weak odd cat cancel to order 1/norm.
@@ -212,32 +187,12 @@ class _BargmannSource(nn.Module):
             raise ValueError(
                 'Cat coherence cancellation exceeds the kernel precision. Use a larger r or higher precision.'
             )
+        if bool(r.square() / 2 >= -math.log(torch.finfo(r.dtype).tiny)):
+            raise ValueError('Cat displacement exceeds the kernel precision. Use a smaller r or higher precision.')
         c = torch.stack([alpha.new_ones(()), phase.conj()]) * ((-r.square() / 2).exp() / (2 * norm).sqrt())
-        return alpha.new_zeros(()), torch.stack([alpha, -alpha]), c
-
-    @staticmethod
-    def _gkp(
-        theta: torch.Tensor, phi: torch.Tensor, amp_cutoff: torch.Tensor, epsilon: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if not bool((epsilon > 0) & (amp_cutoff > 0) & (amp_cutoff < 1)):
-            raise ValueError('GKP preparation requires epsilon > 0 and 0 < amp_cutoff < 1.')
-        # In coordinates with [q,p]=i the comb peaks lie at q=k sqrt(pi).
-        # Damping by exp(-epsilon n) substitutes z -> exp(-epsilon) z in each
-        # position eigenket. Its norm envelope is exp(-q^2 tanh(epsilon)/2).
-        extent = (-2 * amp_cutoff.log() / (torch.pi * epsilon.tanh())).sqrt()
-        # Bound the requested grid before allocating it, even for subnormal epsilon.
-        if not bool(torch.pi * extent.floor().square() < math.log(torch.finfo(theta.dtype).max)):
-            raise ValueError(
-                'GKP envelope exceeds the kernel precision. Increase amp_cutoff or epsilon, or use double precision.'
-            )
-        radius = max(1, int(extent))
-        k = torch.arange(-radius, radius + 1, device=theta.device)
-        q = k.to(theta) * math.sqrt(torch.pi)
-        damping = (-epsilon).exp()
-        zero = (theta / 2).cos()
-        one = (theta / 2).sin() * torch.complex(phi.cos(), -phi.sin())
-        c = torch.where(k % 2 == 0, zero.to(one.dtype), one) * (-q.square() / 2).exp()
-        return -damping.square(), (math.sqrt(2) * damping * q).to(c.dtype), c
+        b = torch.stack([alpha, -alpha])
+        kernel = BargmannPolyExp._from_tensors(alpha.new_zeros(1, 2, 1, 1), b[None, :, None], c[None])
+        return BargmannState(kernel, cutoff=state.cutoff)
 
 
 class ThermalSource(nn.Module):

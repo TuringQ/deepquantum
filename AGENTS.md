@@ -62,8 +62,8 @@ Photonic circuits:
   - Use `basis=False` for a Fock state tensor with a per-mode `cutoff`. Superpositions use ket amplitudes, `den_mat=True` selects a density matrix and `mps=True, chi=chi` selects a Fock MPS.
 
 - **Gaussian** (`backend='gaussian'`). A `dq.GaussianState` or `[cov, mean]` specifies the input moments in `xxpp` order. `cov, mean = cir()` returns the output moments. Use `cir.get_symplectic()` for the symplectic matrix of a Gaussian unitary, `cir.get_prob(pattern)` for one counting event or `cir(is_prob=True, detector=detector)` for a probability table. Ordinary Gaussian circuits support `'pnrd'`, `'threshold'` and `'click'` detectors.
-- **Bosonic** (`backend='bosonic'`). `cov, mean, weight = cir()` evolves a linear combination of Gaussians. Prepare cat and GKP inputs with `cir.cat` and `cir.gkp`. A `dqp.BosonicState` provides `wigner` and `marginal` for phase-space readout.
-- **Bargmann** (`backend='bargmann'`). A circuit without submodes returns a `dq.BargmannState` from `state = cir()`. Prepare native superpositions with `cir.cat` and `cir.gkp`, or use `bosonic_state.to_bargmann()` to preserve an existing Gaussian expansion. Use `state.partial_trace(wires)` to trace out modes and `state.to_fock(cutoff)` for a finite Fock expansion.
+- **Bosonic** (`backend='bosonic'`). `cov, mean, weight = cir()` evolves a linear combination of Gaussians. Prepare local inputs with `cir.cat`, `cir.gkp` and `cir.qunaught`. A `dqp.BosonicState` provides `wigner` and `marginal` for phase-space readout.
+- **Bargmann** (`backend='bargmann'`). A circuit without submodes returns a `dq.BargmannState` from `state = cir()`. Work with its ket or density kernel directly, use `state.partial_trace(wires)` to trace out modes, and call `state.to_fock(cutoff)` for a finite Fock expansion. Prepare local inputs with `cir.cat`, `cir.gkp` and `cir.qunaught`. Use `bosonic_state.to_bargmann()` to preserve a finite Gaussian expansion. Use `state.wigner` and `state.marginal` for phase-space readout.
 
 **Measurement and conditional states**
 

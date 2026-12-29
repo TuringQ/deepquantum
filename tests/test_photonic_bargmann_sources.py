@@ -79,7 +79,7 @@ def test_bosonic_covariance_precision_and_validation():
 
 
 def test_conversion_preserves_the_truncated_gkp_expansion():
-    source = dqp.GKPState(1.07, 0.63, amp_cutoff=0.025, epsilon=0.3)
+    source = dqp.GKPStateBosonic(1.07, 0.63, amp_cutoff=0.025, epsilon=0.3)
     kernel = source.to_bargmann()
     assert kernel.polyexp.nlin == source.weight.shape[1]
     torch.testing.assert_close(kernel.norm(), torch.ones(1))
@@ -149,7 +149,7 @@ def test_native_damped_gkp_converges_to_fock_comb(den_mat):
     errors = []
     for threshold, radius in [(0.1, 2), (0.001, 3), (1e-6, 5)]:
         cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat, cutoff=1)
-        cir.gkp(0, theta, phi, amp_cutoff=threshold, epsilon=eps)
+        cir.gkp(0, theta, phi, env_cutoff=threshold, epsilon=eps)
         state = cir()
         assert state.polyexp.nlin == (2 * radius + 1) ** (2 if den_mat else 1)
         torch.testing.assert_close(state.norm(), torch.ones(1))
@@ -188,10 +188,10 @@ def test_outer_gkp_peaks_are_finite(dtype, den_mat):
     theta, phi, eps = (torch.tensor(v) for v in (1.07, 0.63, 0.05))
     cir.gkp(0, theta, phi)
     cir.to(dtype)()
-    for k in [0, 1, 4, 5]:
+    for k in [0, 1, 4, 5, 8, 10]:
         x = math.sqrt(2 * torch.pi) * k / eps.cosh()
         _, density = cir.post_select_homodyne(0, x)
-        expected = _comb_density(x, theta, phi, eps, 5)
+        expected = _comb_density(x, theta, phi, eps, 10)
         torch.testing.assert_close(
             density[0].double(), expected, rtol=2e-4 if dtype == torch.float else 1e-10, atol=1e-10
         )
@@ -202,7 +202,7 @@ def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
     theta_bs = torch.tensor(0.34, requires_grad=True)
     prepare = dqp.QumodeCircuit(2, 'vac', backend='bargmann', cutoff=2)
     prepare.cat(0, 0.63, 0.0, p=1)
-    prepare.gkp(1, theta, phi, amp_cutoff=0.001, epsilon=eps)
+    prepare.gkp(1, theta, phi, env_cutoff=0.001, epsilon=eps)
     prepare.bs([0, 1], [theta_bs, 0.0])
     state = prepare()
     assert state.polyexp.nlin == 14
@@ -224,20 +224,18 @@ def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
     torch.testing.assert_close(torch.autograd.grad(joint, theta_bs), torch.autograd.grad(expected, theta_bs))
 
 
-def test_invalid_or_unrepresentable_native_peaks():
+def test_invalid_grid_input_keeps_the_previous_source():
     cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
-    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0)]:
-        cir.gkp(0, 0.3, 0.2, amp_cutoff=threshold, epsilon=epsilon)
-        with pytest.raises(ValueError, match='epsilon'):
-            cir()
-    cir.gkp(0, 0.3, 0.2, amp_cutoff=0.001, epsilon=0.05)
-    with pytest.raises(ValueError, match='precision'):
-        cir.float()()
-    torch.testing.assert_close(cir.double()().norm(), torch.ones(1))
+    cir.cat(0, 0.72, 0.35)
+    before = cir()
+    for threshold, epsilon in [(0, 0.1), (1, 0.1), (0.1, 0), (0.001, 1e-6)]:
+        with pytest.raises(ValueError, match='epsilon|env_cutoff'):
+            cir.gkp(0, label='+i', env_cutoff=threshold, epsilon=epsilon)
+        assert cir.state is before
 
 
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_joint_source_range_and_weak_cat_cancellation(den_mat):
+def test_weak_cat_cancellation(den_mat):
     cat = dqp.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat)
     cat.cat(0, 0.001, 0.2, p=1)
     with pytest.raises(ValueError, match='cancellation'):
@@ -246,14 +244,24 @@ def test_joint_source_range_and_weak_cat_cancellation(den_mat):
     torch.testing.assert_close(state.norm(), torch.ones(1))
     torch.testing.assert_close(state.to_dm().to_fock(2)[0, 1, 1].real, torch.tensor(1.0), atol=1e-10, rtol=0)
 
+
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat):
     pair = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
-    theta, phi, eps = torch.tensor([1.07, 0.63, 0.05], dtype=torch.float32).double()
-    pair.gkp(0, theta, phi, epsilon=eps)
-    pair.gkp(1, 0.71, 0.48)
-    with pytest.raises(ValueError, match='joint Cat/GKP'):
-        pair.float()()
-    state = pair.double()()
-    torch.testing.assert_close(state.norm(), torch.ones(1))
-    _, density = pair.post_select_homodyne(0, 0.35)
-    reference = _comb_density(torch.tensor(0.35), theta, phi, eps, 5)
-    torch.testing.assert_close(density[0], reference, atol=1e-12, rtol=1e-10)
+    pair.qunaught(0, 0.34, env_cutoff=0.03)
+    pair.gkp(1, label='+i')
+    joint = pair.float()()
+    assert joint.polyexp.log_scale is not None
+    retained, p = pair.post_select_homodyne(0, 0.25, phi=0.15)
+    reference = dqp.QunaughtStateBargmann(0.34, env_cutoff=0.03)
+    expected = reference.marginal(0, phi=0.15, xrange=[0, 0.5], npoints=3, plot=False)
+    torch.testing.assert_close(p.double(), expected[:, 1], rtol=1e-4, atol=1e-7)
+    torch.testing.assert_close(retained.norm(), torch.ones_like(p), atol=1e-5, rtol=1e-4)
+    # The retained comb's tenth peak is beyond the range of unscaled complex64 coefficients.
+    eps = torch.tensor(0.05)
+    x = 10 * math.sqrt(2 * torch.pi) / eps.cosh()
+    next_step = dqp.QumodeCircuit(1, retained)
+    next_step()
+    _, outer = next_step.post_select_homodyne(0, x)
+    exact = _comb_density(x, torch.tensor(math.pi / 2), torch.tensor(-math.pi / 2), eps, 10)
+    torch.testing.assert_close(outer[0].double(), exact, atol=0, rtol=1e-3)
