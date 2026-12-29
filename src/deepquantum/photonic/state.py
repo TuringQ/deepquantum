@@ -1528,7 +1528,9 @@ class QunaughtStateBargmann(BargmannState):
 
 # ruff: noqa: E741
 class _GridStateBosonic(BosonicState):
-    """Keep the preparation settings with the grid tensors when restoring a checkpoint."""
+    """Store preparation settings as snapshots. Gradients flow through the original inputs."""
+
+    _version = 2  # Version 1 stored only cov, mean and weight.
 
     def __init__(self, state: list, epsilon: float, amp_cutoff: float, cutoff: int | None) -> None:
         super().__init__(state, 1, cutoff)
@@ -1545,15 +1547,23 @@ class _GridStateBosonic(BosonicState):
                     delattr(self, name)
                 self.register_buffer(name, self.cov.new_zeros(()))
 
-    def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args: Any) -> None:
-        # Legacy or partial loads cannot attest to the settings of the restored grid.
-        keys = [prefix + name for name in ('cov', 'mean', 'weight', 'epsilon', 'amp_cutoff')]
-        present = sum(key in state_dict for key in keys)
-        if 0 < present < len(keys):
-            cov = state_dict.get(prefix + 'cov', self.cov)
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        grid = {prefix + name for name in ('cov', 'mean', 'weight')}
+        keys = grid | {prefix + 'epsilon', prefix + 'amp_cutoff'}
+        present = keys.intersection(state_dict)
+        if present == grid and local_metadata.get('version', 1) < 2:
             for name in ('epsilon', 'amp_cutoff'):
-                state_dict[prefix + name] = cov.new_zeros(())
-        super()._load_from_state_dict(state_dict, prefix, *args)
+                state_dict[prefix + name] = state_dict[prefix + 'cov'].new_zeros(())
+        errors = len(error_msgs)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Partial or failed loads can leave old peaks in place. Do not mutate assigned checkpoint tensors.
+        if present and (present != keys or len(error_msgs) > errors):
+            self.epsilon = self.cov.new_zeros(())
+            self.amp_cutoff = self.cov.new_zeros(())
 
 
 class GKPStateBosonic(_GridStateBosonic):

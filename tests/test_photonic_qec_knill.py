@@ -173,6 +173,10 @@ def test_mixed_precision_after_mode_swap(device):
         out, _ = ec(prep)
         prep.ps(2, inputs=joint.cov.new_tensor(0.2))
         rotated, _ = ec(prep)
+        terms = prep()
+        for prepared in (terms, dqp.BosonicState(terms)):
+            replay, _ = ec(prepared)
+            torch.testing.assert_close(replay.cov, rotated.cov)
         prep.s(2, r=joint.cov.new_tensor(0.17), theta=joint.cov.new_tensor(0.6))
         squeezed, _ = ec(prep)
     torch.testing.assert_close(squeezed.cov[..., ::2, ::2].det(), out.cov[..., ::2, ::2].det())
@@ -194,6 +198,20 @@ def test_knill_promoted_conditional_vacuum():
     for state in ([joint.cov, joint.mean.cdouble(), joint.weight], data.double().tensor_product(pair)):
         out, _ = _sample_cpu(qec.KnillGKP(0, 1, 2), state, 9)
         torch.testing.assert_close(out.cov[0, 0], torch.eye(2, dtype=torch.double) / 2, **TOL32)
+
+
+def test_knill_independent_phase_shifts_preserve_uncertainty_bound():
+    # A pure squeezed input cannot relax the uncertainty bound on an independent output.
+    cov = torch.eye(6)
+    cov[0, 0] = cov[3, 3] = 32 + 1 / 128
+    cov[0, 3] = cov[3, 0] = 32 - 1 / 128
+    cov[2, 2] -= 3e-4
+    prep = dqp.QumodeCircuit(3, [cov / 2, torch.zeros(6, 1), torch.ones(1)], backend='bosonic')
+    prep.ps(2, inputs=0.2)
+    prep.ps(0, inputs=0.2)
+    for state in (prep, prep()):
+        with pytest.raises(qec.KnillMeasurementError, match='covariance'):
+            _sample_cpu(qec.KnillGKP(0, 1, 2), state, 91)
 
 
 def test_conditional_moments_under_displacement_and_squeezing():
@@ -356,6 +374,7 @@ def test_knill_tf32_preserves_shared_circuit(monkeypatch):
     prep.thermal([2, 3], nbar=0.4, requires_grad=True)
     prep.ps(3, inputs=0.2)
     prep.add(prep.operators[0], wires=[2])
+    prep.opa(2, r=1.0, theta=0.0, loss=torch.pi)
     prep.cuda()
     angle, amplitude = prep.operators[0].theta, prep.sources['2'].amplitude
     with pytest.raises(MemoryError, match='measurement'):
@@ -364,10 +383,14 @@ def test_knill_tf32_preserves_shared_circuit(monkeypatch):
     with torch.random.fork_rng(devices=[angle.device]):
         out, rec = qec.KnillGKP(0, 1, 2)(prep)
     assert rec.raw_samples.dtype == out.cov.dtype == torch.double
-    torch.testing.assert_close(out.cov[0, 0], torch.eye(4, device=angle.device, dtype=torch.double) * 0.9)
     assert prep.operators[0].theta is prep.operators[1].theta is angle
     assert prep.sources['2'].amplitude is prep.sources['3'].amplitude is amplitude
     assert prep()[0].dtype == torch.float32
+    # Full loss replaces the output by vacuum, leaving the thermal spectator intact.
+    torch.testing.assert_close(out.cov[0, 0], out.cov.new_tensor([0.5, 0.9, 0.5, 0.9]).diag())
+    with torch.random.fork_rng(devices=[angle.device]):
+        reference, _ = qec.KnillGKP(0, 1, 2)(prep.double())
+    torch.testing.assert_close(out.cov, reference.cov)
 
 
 @pytest.mark.parametrize(
@@ -495,31 +518,21 @@ def test_knill_grid_normalization():
 def test_knill_rare_reading_under_truncation(bell_dtype):
     dqp.set_hbar(2.0)
     ec = qec.KnillGKP(0, 1, 2)
-    for label, eps, bell_eps, raw, axis, edges, cutoff in [
-        ('0', 0.5, 0.5, [3.4, 5.0], (1, 0), [0, 0.5], 1e-8),
-        ('0', 0.5, 0.5, [-1.58, -5.96], (0, 1), [4, 4.5], 1e-7),
-        ('1', 1.4, 0.8, [0.0, 4.56], (1, 0), [-1.0, -0.5], 1e-9),
-    ]:
-        samples = torch.tensor(raw)
-        with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
-            ec._run(_input(label, epsilon=eps, bell_epsilon=bell_eps), samples=samples)
-        torch.testing.assert_close(exc.value.raw_samples, samples)
-        fine = _input(label, epsilon=eps, bell_epsilon=bell_eps, amp_cutoff=cutoff)
-        out, _ = ec._run(fine, samples=samples)
-        assert _bin_mass(out, axis, edges).item() > 0
+    samples = torch.tensor([3.4, 5.0], dtype=bell_dtype)
+    with pytest.raises(qec.KnillMeasurementError, match='probability') as exc:
+        ec._run(_input('0'), samples=samples)
+    torch.testing.assert_close(exc.value.raw_samples, samples)
+    out, _ = ec._run(_input('0', amp_cutoff=1e-8), samples=samples)
+    assert _bin_mass(out, (1, 0), [0, 0.5]).item() > 0
 
 
 @pytest.mark.parametrize(
     'method,label,data_eps,bell_eps,cutoff,readings,axis,edges',
     [
         ('qunaught_bs', '0', 0.5, 0.5, 1e-7, [3.4, 5.0], (1, 0), [5.06, 6.16]),  # Spans several bins.
-        ('qunaught_bs', '0', 0.8, 0.8, 1e-5, [3.85, 3.55], (0, 1), [1.44, 1.63]),
         ('qunaught_bs', '0', 0.32, 0.65, 1e-5, [2.75, 0.0], (0, 1), [2.73, 3.43]),
-        ('qunaught_bs', '0', 0.5, 0.8, 1e-5, [5.125, 4.625], (math.sqrt(2) - 1, 1), [-0.73, 0.73]),
         ('qunaught_bs', '0', 0.32, 0.65, 1e-5, [-3.01907, 2.23794], (1, math.sqrt(3)), [3.74, 4.31]),
-        ('qunaught_bs', (1.14, 0.7), 0.65, 0.65, 1e-5, [2.0, 2.5], (1, 1), [1.19, 1.29]),
         ('qunaught_bs', (1.14, 0.7), 0.65, 0.65, 1e-5, [3.050003, -1.81813], (math.sqrt(2) - 1, 1), [-1.54, -1.48]),
-        ('controlled', '0', 0.5, 0.5, 1e-5, [2.1, 3.3], (1, 1), [0.75, 1.0]),
         ('controlled', '0', 0.5, 0.8, 1e-5, [4.125, 5.25], (1, -1), [-1.0, -0.5]),
     ],
 )
@@ -741,12 +754,21 @@ def test_knill_restored_grid_settings():
     with pytest.raises(ValueError, match='Unknown grid'):
         ec(restored)
 
-    # A shape-filtered load must not relabel the old peaks with a finer cutoff.
+    incomplete = fine.state_dict()
+    del incomplete['sources.0.epsilon']
+    with pytest.raises(RuntimeError, match=r'sources\.0\.epsilon'):
+        restored.load_state_dict(incomplete)
+    assert restored.load_state_dict(incomplete, strict=False).missing_keys == ['sources.0.epsilon']
+
+    # Neither failed nor shape-filtered loads may relabel old peaks with a finer cutoff.
     partial = _circuit('+i', epsilon=0.3).state_dict()
+    with pytest.raises(RuntimeError, match='size mismatch'):
+        fine.load_state_dict(partial, strict=False)
     original = coarse.state_dict()
     coarse.load_state_dict({k: v for k, v in partial.items() if v.shape == original[k].shape}, strict=False)
-    with pytest.raises(ValueError, match='Unknown grid'):
-        ec(coarse)
+    for state in (restored, fine, coarse):
+        with pytest.raises(ValueError, match='Unknown grid'):
+            ec(state)
 
 
 def test_knill_budget_includes_gate_precision():

@@ -9,6 +9,7 @@ from torch.utils.weak import WeakTensorKeyDictionary
 import deepquantum.photonic as dqp
 
 from .._bosonic import _check_grid_source, _check_product, _uses_tf32
+from ..channel import _CalibratedLossChannel
 from ..circuit import QumodeCircuit
 from ..state import BosonicState, GKPStateBosonic, QunaughtStateBosonic
 
@@ -31,6 +32,8 @@ def _prepare_double(circuit: QumodeCircuit) -> list[torch.Tensor]:
                 if t is not None and t.dtype in (torch.float32, torch.complex64):
                     if t not in promoted:
                         promoted[t] = t.cdouble() if t.is_complex() else t.double()
+                    if name == 'loss_theta' and isinstance(module, _CalibratedLossChannel):
+                        module._restore_full_loss(promoted[t], t == torch.pi)
                     overrides[f'{path}.{name}' if path else name] = promoted[t]
     return torch.func.functional_call(circuit, overrides, (), tie_weights=False)
 
