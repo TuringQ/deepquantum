@@ -1536,11 +1536,23 @@ class _GridStateBosonic(BosonicState):
         self.register_buffer('amp_cutoff', self.cov.new_tensor(amp_cutoff))
         self._normalized_source = True
 
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        # Old pickles can contain stale constructor attributes instead of saved buffers.
+        if 'amp_cutoff' not in self._buffers:
+            for name in ('epsilon', 'amp_cutoff'):
+                if hasattr(self, name):
+                    delattr(self, name)
+                self.register_buffer(name, self.cov.new_zeros(()))
+
     def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args: Any) -> None:
-        # Older checkpoints store only the grid tensors. Zero denotes an unknown setting.
-        if any(prefix + key in state_dict for key in ('cov', 'mean', 'weight')):
-            for key in ('epsilon', 'amp_cutoff'):
-                state_dict.setdefault(prefix + key, self.cov.new_zeros(()))
+        # Legacy or partial loads cannot attest to the settings of the restored grid.
+        keys = [prefix + name for name in ('cov', 'mean', 'weight', 'epsilon', 'amp_cutoff')]
+        present = sum(key in state_dict for key in keys)
+        if 0 < present < len(keys):
+            cov = state_dict.get(prefix + 'cov', self.cov)
+            for name in ('epsilon', 'amp_cutoff'):
+                state_dict[prefix + name] = cov.new_zeros(())
         super()._load_from_state_dict(state_dict, prefix, *args)
 
 

@@ -16,6 +16,25 @@ _MAX_AMP_CUTOFF = 1e-5
 _JointInput = QumodeCircuit | BosonicState | list[torch.Tensor]
 
 
+def _prepare_double(circuit: QumodeCircuit) -> list[torch.Tensor]:
+    """Evaluate the preparation in FP64 without changing global TF32 settings."""
+    overrides, promoted = {}, {}
+    seen = set()
+    for path, module in circuit.named_modules():
+        # add(..., wires=...) shallow-copies gates. Swapping a shared registry
+        # twice would restore the temporary tensor instead of the original one.
+        for fields in (module._parameters, module._buffers):
+            if id(fields) in seen:
+                continue
+            seen.add(id(fields))
+            for name, t in fields.items():
+                if t is not None and t.dtype in (torch.float32, torch.complex64):
+                    if t not in promoted:
+                        promoted[t] = t.cdouble() if t.is_complex() else t.double()
+                    overrides[f'{path}.{name}' if path else name] = promoted[t]
+    return torch.func.functional_call(circuit, overrides, (), tie_weights=False)
+
+
 def _joint_input(
     state: _JointInput,
     last_wire: int,
@@ -46,16 +65,7 @@ def _joint_input(
         _check_product([state.init_state, *sources], max_bytes, sampling=sampling, promote=promote)
         # Always run the declared preparation. Correction gates only ever run on separate circuits.
         with torch.autocast(device.type, enabled=False):
-            if tf32:
-                # Promote before the first optical gate without changing the caller's CUDA settings.
-                overrides = {
-                    name: t.cdouble() if t.is_complex() else t.double()
-                    for name, t in chain(state.named_parameters(), state.named_buffers())
-                    if t.dtype in (torch.float32, torch.complex64)
-                }
-                prepared = torch.func.functional_call(state, overrides, ())
-            else:
-                prepared = state()
+            prepared = _prepare_double(state) if tf32 else state()
             state = BosonicState(prepared, cutoff=state.cutoff)
     elif isinstance(state, BosonicState):
         input_cov = state.cov

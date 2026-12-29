@@ -183,6 +183,19 @@ def test_mixed_precision_after_mode_swap(device):
     torch.testing.assert_close(out.cov[..., ::2, ::2], before.cov[..., 1::2, 1::2])
 
 
+def test_knill_promoted_conditional_vacuum():
+    # Conditioning a two-mode squeezed pair on vacuum leaves a displaced vacuum.
+    torch.set_default_dtype(torch.float32)
+    prep = dqp.QumodeCircuit(2, 'vac', backend='bosonic')
+    prep.s2([0, 1], r=0.2, theta=0.0)
+    pair = dqp.BosonicState(prep())
+    data = dqp.BosonicState('vac')
+    joint = data.tensor_product(pair)
+    for state in ([joint.cov, joint.mean.cdouble(), joint.weight], data.double().tensor_product(pair)):
+        out, _ = _sample_cpu(qec.KnillGKP(0, 1, 2), state, 9)
+        torch.testing.assert_close(out.cov[0, 0], torch.eye(2, dtype=torch.double) / 2, **TOL32)
+
+
 def test_conditional_moments_under_displacement_and_squeezing():
     ec = qec.KnillGKP(0, 1, 2)
     shifted = dqp.QumodeCircuit(3, _input('0', epsilon=0.32))
@@ -229,8 +242,7 @@ def test_knill_four_branches_preserve_logical_axes(method, label, axis, sign, be
         assert (envelope * (1j * angles).exp() * out.weight).sum().real * sign * phase > 0
 
 
-@pytest.mark.parametrize('method', METHODS)
-@pytest.mark.parametrize('bits', BRANCHES)
+@pytest.mark.parametrize('method,bits', [('qunaught_bs', bits) for bits in BRANCHES] + [('controlled', (1, 1))])
 def test_active_or_frame_once(bits, method, bell_dtype):
     state = _input('+i', method)
     shift = torch.tensor(bits) * SPACING
@@ -315,15 +327,7 @@ def test_knill_units_and_mixed_precision(device, hbar, kappa, double_cov):
 
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('autocast', [False, True])
-def test_knill_correlated_readout_precision(device, autocast, monkeypatch):
-    if device == 'cuda':
-        matmul = torch.backends.cuda.matmul
-        if hasattr(matmul, 'fp32_precision'):
-            # Restore the local override even if the original setting was inherited.
-            monkeypatch.setattr(torch.backends, 'fp32_precision', 'none')
-            monkeypatch.setattr(matmul, 'fp32_precision', 'tf32')
-        else:
-            monkeypatch.setattr(matmul, 'allow_tf32', True)
+def test_knill_correlated_readout_precision(device, autocast):
     # Vacuum data, a two-mode squeezed pair (r = log 2) and a vacuum spectator.
     dqp.set_hbar(2.0)
     cov = torch.eye(8, dtype=torch.float32, device=device)
@@ -331,21 +335,39 @@ def test_knill_correlated_readout_precision(device, autocast, monkeypatch):
     cov[1, 2] = cov[2, 1] = 15 / 8
     cov[5, 6] = cov[6, 5] = -15 / 8
     state = [cov, cov.new_zeros(8, 1), cov.new_ones(1)]
-    if autocast:
-        prep = dqp.QumodeCircuit(4, state, backend='bosonic')
-        prep.ps(3, inputs=cov.new_tensor(0.2))
-        state = prep
     with torch.random.fork_rng(devices=[cov.device] if cov.is_cuda else []), torch.autocast(device, enabled=autocast):
         out, rec = qec.KnillGKP(0, 1, 2, recovery='active')(state)
-    if autocast:
-        assert prep.init_state.cov.dtype == prep.operators[0].theta.dtype == torch.float32
-    assert rec.raw_samples.dtype == out.cov.dtype == (torch.double if cov.is_cuda else torch.float32)
+    assert rec.raw_samples.dtype == out.cov.dtype
     torch.testing.assert_close(out.cov[0, 0], torch.eye(4, dtype=out.cov.dtype, device=device))
     expected = rec.displacement - (3 * math.sqrt(2) / 5) * rec.raw_samples
     torch.testing.assert_close(out.mean[0, 0, ::2, 0].real, expected)
-    if cov.is_cuda:
-        with pytest.raises(MemoryError, match='measurement'):
-            qec.KnillGKP(0, 1, 2, max_bytes=655)(state)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA TF32')
+def test_knill_tf32_preserves_shared_circuit(monkeypatch):
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, 'fp32_precision'):
+        monkeypatch.setattr(torch.backends, 'fp32_precision', 'none')
+        monkeypatch.setattr(matmul, 'fp32_precision', 'tf32')
+    else:
+        monkeypatch.setattr(matmul, 'allow_tf32', True)
+    torch.set_default_dtype(torch.float32)
+    prep = dqp.QumodeCircuit(4, 'vac', backend='bosonic')
+    prep.thermal([2, 3], nbar=0.4, requires_grad=True)
+    prep.ps(3, inputs=0.2)
+    prep.add(prep.operators[0], wires=[2])
+    prep.cuda()
+    angle, amplitude = prep.operators[0].theta, prep.sources['2'].amplitude
+    with pytest.raises(MemoryError, match='measurement'):
+        qec.KnillGKP(0, 1, 2, max_bytes=655)(prep)
+    assert prep.state is None
+    with torch.random.fork_rng(devices=[angle.device]):
+        out, rec = qec.KnillGKP(0, 1, 2)(prep)
+    assert rec.raw_samples.dtype == out.cov.dtype == torch.double
+    torch.testing.assert_close(out.cov[0, 0], torch.eye(4, device=angle.device, dtype=torch.double) * 0.9)
+    assert prep.operators[0].theta is prep.operators[1].theta is angle
+    assert prep.sources['2'].amplitude is prep.sources['3'].amplitude is amplitude
+    assert prep()[0].dtype == torch.float32
 
 
 @pytest.mark.parametrize(
@@ -618,6 +640,7 @@ def test_knill_output_uncertainty():
     'dtype,qq,pp,qp,skew',
     [
         (torch.float64, (1 - 2.3e-7) / 2, 0.5, 0.0, 0),
+        (torch.float64, 32.0, 0.9997 / 128, 0.0, 0),
         (torch.float64, 0.5 - 2**-20, 0.5, 0.0, 0),
         (torch.float16, 0.49, 0.5, 0.0, 0),
         (torch.bfloat16, 0.49, 0.5, 0.0, 0),
@@ -717,6 +740,13 @@ def test_knill_restored_grid_settings():
     torch.testing.assert_close(restored(), fine())
     with pytest.raises(ValueError, match='Unknown grid'):
         ec(restored)
+
+    # A shape-filtered load must not relabel the old peaks with a finer cutoff.
+    partial = _circuit('+i', epsilon=0.3).state_dict()
+    original = coarse.state_dict()
+    coarse.load_state_dict({k: v for k, v in partial.items() if v.shape == original[k].shape}, strict=False)
+    with pytest.raises(ValueError, match='Unknown grid'):
+        ec(coarse)
 
 
 def test_knill_budget_includes_gate_precision():

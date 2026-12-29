@@ -338,11 +338,13 @@ def test_steane_real_inputs_match_complex(cov_dtype, mean_dtype, real_mean, real
         torch.testing.assert_close(getattr(out, key), getattr(expected, key))
 
 
-def test_steane_integer_mean_and_weight():
+@pytest.mark.parametrize('dtype', [torch.float32, torch.long])
+def test_steane_integer_inputs(dtype):
+    dqp.set_hbar(2.0)
     ec = qec.SteaneGKP(0, 1, 2)
-    terms = [torch.eye(6) / 2, torch.zeros(6, 1, dtype=torch.long), torch.tensor([1])]
+    terms = [torch.eye(6, dtype=dtype), torch.zeros(6, 1, dtype=torch.long), torch.tensor([1])]
     with torch.random.fork_rng(devices=[]):
-        _, reference = ec(dqp.BosonicState('vac', nmode=3))
+        _, reference = ec(dqp.BosonicState('vac', nmode=3).float())
     for state in (terms, dqp.BosonicState(terms)):
         with torch.random.fork_rng(devices=[]):
             _, record = ec(state)

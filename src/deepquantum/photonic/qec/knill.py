@@ -308,6 +308,8 @@ class KnillGKP(nn.Module):
             sampling=samples is None,
             protect_tf32=True,
         )
+        if not state.cov.is_floating_point():
+            raise ValueError('Knill correction requires a floating-point covariance')
         n = state.nmode
         # Bound both sums and differences before the beam splitter can lose low bits.
         mean = state.mean.detach().real[..., 0].unflatten(-1, (2, n))
@@ -340,7 +342,8 @@ class KnillGKP(nn.Module):
             keep = [w for w in range(n) if w not in (data, a1)]
             cov, mean = gaussian_marginal([cov, mean], keep)
             out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-            moments = _check_conditional_moments(out, joint[0], keep)
+            source_cov = state.cov if state.cov.dtype == torch.float32 else input_cov
+            moments = _check_conditional_moments(out, joint[0], keep, source_cov)
             new_wire = keep.index(a2)
             # Use absolute input mass to account for cancellation as well as rare readings.
             high_risk = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum
