@@ -248,14 +248,72 @@ def test_weak_coherent_counts_without_loss():
     torch.testing.assert_close(cir.herald()[1], double([5e-33]), rtol=1e-9, atol=0)
 
 
+@one_unit
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('loss', ['none', 'gate', 'hardware'])
+def test_coherent_cancellation_and_weak_signal(dtype, loss):
+    # The first row cancels two amplitudes. The last has a dark port at theta=pi.
+    # The middle row is a weak signal next to a bright spectator.
+    cov = vacuum_moments(2, dtype)
+    cir = dq.HeraldedGKP(2, [2]).to(dtype)
+    if loss != 'none':
+        add_output_loss(cir, 1, cov.new_tensor(0.98), loss == 'hardware')
+    data = cov.new_zeros(3, 8)
+    data[0, 4] = math.pi / 2
+    data[2, 4] = math.pi
+    mean = cov.new_tensor([[-2, 2, 0, 0], [-2, 2e-8, 0, 0], [0, 2, 0, 0]])
+    cir(data=data, state=[cov, mean])
+    with pytest.raises(ValueError, match=r'zero probability .* batch entries \[0, 2\]'):
+        cir.herald()
+    cir(data=data[1], state=[cov, mean[1]])
+    torch.testing.assert_close(cir.herald()[1], cov.new_tensor([5e-33]), rtol=1e-5, atol=0)
+
+
+@one_unit
+def test_rotated_squeezed_thermal_state_keeps_physical_populations():
+    # Rounded FP32 entries of a rotated squeezed state, held fixed for the FP64 reference.
+    # The spectator is vacuum and the zero-angle MZI swaps the modes.
+    a, b, d = 5361.36328125, -3833.974365234375, 2741.720703125
+    assert a * d - b**2 > 1
+    cov = torch.tensor([[a, 0, b, 0], [0, 1, 0, 0], [b, 0, d, 0], [0, 0, 0, 1]], dtype=torch.float32)
+    data = cov.new_tensor([-4.5, 1.9, 0, 0, 0, 0, 0, 0])
+
+    def readout(dtype):
+        cir = dq.HeraldedGKP(2, [0]).to(dtype)
+        x = data.to(dtype).requires_grad_()
+        cir(data=x, state=[cov.to(dtype), x.new_zeros(4)])
+        state, prob = cir.herald()
+        assert prob.dtype == state.mat_a.real.dtype == dtype
+        torch.testing.assert_close(prob, torch.ones_like(prob))
+        populations = state.to_fock(4).diagonal(dim1=-2, dim2=-1).real
+        assert (populations >= 0).all()
+        (grad,) = torch.autograd.grad(populations[0, 1], x)
+        assert torch.isfinite(grad).all()
+        return populations.double(), grad.double()
+
+    torch.testing.assert_close(readout(torch.float32), readout(torch.float64), atol=1e-6, rtol=1e-5)
+
+
+@one_unit
+def test_unphysical_squeezed_input_cannot_give_negative_populations():
+    # Precision promotion cannot repair a covariance already below the uncertainty bound.
+    v = 1 - 5e-4
+    diag = torch.tensor([v * math.exp(-10), 1, v * math.exp(10), 1], dtype=torch.float32)
+    cir = dq.HeraldedGKP(2, [0]).float()
+    cir(data=diag.new_tensor([-5, 0, 0, 0, 0, 0, 0, 0]), state=[diag.diag(), diag.new_zeros(4)])
+    with pytest.raises(ValueError, match='precision'):
+        cir.herald()
+
+
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 @pytest.mark.parametrize('n', [0, 1])
-def test_thermal_population_of_a_squeezed_input(dtype, n):
+@pytest.mark.parametrize('spectator', [1.0, 1.2])
+def test_thermal_population_of_a_squeezed_input(dtype, n, spectator):
     # The circuit undoes the squeezing and sends the thermal state to the detector.
     def herald(nbar, r=5.0):
         v = 1 + 2 * nbar
         cov = (
-            torch.diag(double([1, v * math.exp(-2 * r), 1, v * math.exp(2 * r)]))
+            torch.diag(double([spectator, v * math.exp(-2 * r), spectator, v * math.exp(2 * r)]))
             * vacuum_moments(1, torch.double)[0, 0]
         )
         cir = dq.HeraldedGKP(2, [n]).to(dtype)
@@ -680,6 +738,25 @@ def test_loss_gradient_at_zero_transmission(hardware):
     for actual, expected in zip(readouts(0.0), readouts(1e-7), strict=True):
         torch.testing.assert_close(actual[:3], double([0, 0, -(math.sinh(1) ** 2)]), rtol=1e-9, atol=1e-12)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@one_unit
+@pytest.mark.parametrize('hardware', [False, True])
+@pytest.mark.parametrize(('r', 'mean'), [(0.0, [0, 0, 2, 0]), (1.0, [2, 0, 0, 0])])
+def test_complete_loss_of_a_displaced_mode(hardware, r, mean):
+    def readout(t):
+        cir = dq.HeraldedGKP(2, [0], epsilon=0.2).double()
+        add_output_loss(cir, 1, 1 * t, hardware)
+        cir(data=double([r, 0, 0, 0, 0, 0, 0, 0]), state=[vacuum_moments(2, torch.double), double(mean)])
+        info = cir.evaluate(cir.herald()[0])
+        return torch.cat([info['fidelity'], info['squeezing_db'][0]])
+
+    zero = double(0).requires_grad_()
+    values = readout(zero)
+    slopes = torch.stack([torch.autograd.grad(y, zero, retain_graph=True)[0] for y in values])
+    step = 1e-6
+    expected = (-3 * values.detach() + 4 * readout(double(step)) - readout(double(2 * step))) / (2 * step)
+    torch.testing.assert_close(slopes, expected, rtol=1e-6, atol=1e-7)
 
 
 @one_unit
