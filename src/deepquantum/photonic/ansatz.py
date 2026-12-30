@@ -22,6 +22,7 @@ from .bargmann import _characteristic_function, _pair_sums
 from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE, _ZERO_MEAN_PRESERVING_OPS
 from .gate import Barrier, MZI
 from .gradient import _loss_readout
+from .hardware import HardwareModel, Loss
 from .operation import Channel
 from .qmath import quadrature_to_ladder, sort_dict_fock_basis, takagi
 from .state import BargmannState, FockState, GKPStateBargmann, GaussianState, _check_grid_params, _grid_ket
@@ -219,8 +220,9 @@ class HeraldedGKP(QumodeCircuit):
         Optical loss can be added after construction, for example with ``cir.loss_t(wire, 0.98)``.
         Use ``set_init_state()`` to change the Gaussian input or pass ``state`` to override it for one run.
         The target still follows the parity of the detected total.
-        When input purity is unresolved in single precision, the direct Bargmann evolution uses double
-        precision internally on CPU or CUDA. On MPS such inputs raise ``ValueError``.
+        The direct Bargmann density kernel uses double precision internally, including for hardware
+        models with only built-in optical loss. On MPS this calculation runs on CPU and the result
+        returns to MPS in single precision.
 
     Examples:
         Evaluate a stored set of parameters:
@@ -340,7 +342,12 @@ class HeraldedGKP(QumodeCircuit):
             bound = self._displacement_bound(data, initial.mean)
         result = super().forward(data, state, *args, **kwargs)
         self._mean_bound = bound
-        if standard and self.hardware_model is None:
+        # Only deterministic loss can be replayed without drawing a second realization of control noise.
+        model = self.hardware_model
+        if standard and (
+            model is None
+            or (type(model) is HardwareModel and all(type(b.plugin) is Loss for b in model.bindings.values()))
+        ):
             # States are modules. Keep these execution results out of the registered module tree.
             self.__dict__['_kernel'], self.__dict__['_pure_kernel'] = self._evolve_kernels(data, initial)
             # A readout can use either evolution, each with its own fields at complete loss.
@@ -349,7 +356,7 @@ class HeraldedGKP(QumodeCircuit):
 
     @staticmethod
     @torch.no_grad()
-    def _input_purity(cov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _input_purity(cov: torch.Tensor, input_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         """Test V Omega V^T = Omega in vacuum units.
 
         Returns:
@@ -372,7 +379,7 @@ class HeraldedGKP(QumodeCircuit):
         squeezed = (vq != vp) | (y[..., :n, :].diagonal(dim1=-2, dim2=-1) != 0)
         local = torch.where(squeezed, vq + vp, 0).repeat(1, 2)
         bound = 3 * (size + size.mT) + (local.unsqueeze(-1) + local.unsqueeze(-2))
-        error = (product - product.mT - omega).abs() / torch.finfo(cov.dtype).eps
+        error = (product - product.mT - omega).abs() / torch.finfo(input_dtype).eps
         # A thermal spectator must not change the precision test on an independent squeezed input.
         linked = HeraldedGKP._linked_modes(cov, n)
 
@@ -381,7 +388,7 @@ class HeraldedGKP(QumodeCircuit):
             return ~(linked & failed[:, None, :]).any(-1)
 
         pure = resolved_within(3)
-        if cov.dtype == torch.double:
+        if input_dtype == torch.double:
             # cir.double() may have promoted an already rounded single-precision vacuum.
             vacuum = eye.float() * dqp.hbar / (4 * dqp.kappa**2)
             pure |= (cov == vacuum).all(-1).reshape(-1, 2, n).all(1)
@@ -395,19 +402,17 @@ class HeraldedGKP(QumodeCircuit):
             mean.requires_grad or torch.autograd.forward_ad.unpack_dual(mean).tangent is not None or bool(mean.any())
         )
         if den_mat:
-            pure, uncertain = self._input_purity(cov)
-            # The trace alone cannot detect a negative population in an unmeasured mode. Resolve the
-            # small ket-bra block before inversion, keeping the purity decision at the original precision.
-            ambiguous = bool(uncertain.any())
-            if ambiguous and cov.dtype == torch.float32:
-                if cov.device.type == 'mps':
-                    raise ValueError('Unresolved Gaussian input purity requires double precision on CPU or CUDA')
-                cov, mean = cov.double(), mean.double()
+            # Promote before the cancelling products in the purity test and the Gaussian inverse.
+            # A sample must use the same precision regardless of its batch companions.
+            if cov.device.type == 'mps':
+                cov, mean = cov.cpu(), mean.cpu()
+            cov, mean = cov.double(), mean.double()
+            pure, uncertain = self._input_purity(cov, initial.cov.dtype)
         # Convert the centered input first, keeping the displacement exponent separate.
         centered = [cov, torch.zeros_like(mean) if displaced else mean]
         states = [BargmannState(centered, cutoff=self.cutoff, den_mat=den_mat)]
         if den_mat:
-            if ambiguous:
+            if bool(uncertain.any()):
                 with torch.no_grad():
                     states.append(self._remove_mixing(states[0], pure | uncertain))
             states[0] = self._remove_mixing(states[0], pure)
@@ -457,17 +462,22 @@ class HeraldedGKP(QumodeCircuit):
         def evolve(state: BargmannState) -> BargmannState:
             cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=state.den_mat)
             cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
+            if self.hardware_model is not None:
+                cir.set_hardware_model(self.hardware_model)
             if not promote:
                 return cir(data=data)
-            # The encoders are shared with the Gaussian pass. Restore their original precision afterwards.
-            try:
-                result = cir(data=data.double() if data is not None else None)
-            finally:
-                if data is not None:
-                    self.encode(data if data.ndim == 1 else data[-1])
-            if self._moments()[0].dtype == torch.float32:
-                result = result._new(result.polyexp.to(dtype=torch.cfloat))
-            return result
+            # Move controls to CPU before widening on Metal. Include fixed gates and loss calibrations
+            # without changing the original parameters or breaking their autograd connections.
+            device = state.mat_a.device
+            tensors = itertools.chain(cir.named_parameters(), cir.named_buffers())
+            controls = {
+                name: value.to(device).to(torch.cdouble if value.is_complex() else torch.double)
+                for name, value in tensors
+                if value.dtype in (torch.float32, torch.cfloat)
+            }
+            with self._preserve_encoders():
+                inputs = data.to(device).double() if data is not None else None
+                return torch.func.functional_call(cir, controls, (inputs,))
 
         given, pure = self._input_kernels(initial)
         promote = initial.cov.dtype == torch.float32 and given.mat_a.dtype == torch.cdouble
@@ -545,8 +555,12 @@ class HeraldedGKP(QumodeCircuit):
                 # Rounded moments of a pure state can violate the uncertainty relation.
                 probability = probability.clamp_min(0)
             probability = self._event_weight(probability)
-        # Report all affected rows before dividing by the event weight.
-        if lost := self._unresolved_events(probability):
+        # Include underflow in the output precision, but normalize rare events in the kernel precision.
+        output = probability
+        if self._kernel is not None and state.den_mat:
+            cov = self._moments()[0]
+            output = probability.to(dtype=cov.dtype).to(device=cov.device)
+        if lost := self._unresolved_events(probability, output):
             raise ValueError(
                 f'The photon pattern has zero probability within the numerical precision in batch entries {lost}'
             )
@@ -554,19 +568,28 @@ class HeraldedGKP(QumodeCircuit):
             # A rounded input may already violate the uncertainty relation. A Gaussian density kernel
             # must have a positive semidefinite ket-bra block even when the event weight is accurate.
             cross = self._kernel.mat_a.detach()[..., : self.nmode, self.nmode :]
-            tolerance = max(100 * torch.finfo(cross.dtype).eps, torch.finfo(torch.double).eps ** 0.5)
+            tolerance = max(100 * torch.finfo(output.dtype).eps, torch.finfo(torch.double).eps ** 0.5)
             if bool((torch.linalg.eigvalsh(cross) < -tolerance).any()):
                 raise ValueError('Gaussian kernel is not positive. Check the input covariance and numerical precision.')
-        return state._normalize(probability), probability
+        state = state._normalize(probability)
+        if output.dtype != probability.dtype:
+            kernel = state.polyexp.to(dtype=torch.cfloat)
+            # A subnormal probability may fit in FP32 even when its reciprocal does not.
+            if not bool(torch.isfinite(kernel.coeff_c).all()):
+                raise ValueError(
+                    'Normalized coefficients exceed single precision. Use double precision on CPU or CUDA.'
+                )
+            state = state._new(kernel.to(device=output.device))
+        return state, output
 
     @torch.no_grad()
-    def _unresolved_events(self, probability: torch.Tensor) -> list[int]:
+    def _unresolved_events(self, probability: torch.Tensor, output: torch.Tensor) -> list[int]:
         """Find small event probabilities that consist of rounding errors.
 
         Repeat the readout after changes of the size of the rounding errors. A rare but possible event keeps
         its probability, while that of a forbidden one changes by orders of magnitude.
         """
-        eps = self._rounding_error(probability)
+        eps = self._rounding_error(output)
         if self._kernel is not None:
             # Direct kernel entries are bounded by one. Probe at unit roundoff so the perturbation
             # itself does not overwhelm the small amplitude left by nearly destructive interference.
@@ -574,7 +597,7 @@ class HeraldedGKP(QumodeCircuit):
         else:
             # The moments accumulate the errors of all gates before their conversion amplifies them.
             limit, perturbed, scale = self._largest_variance(), self._perturbed_moments, 8 * eps
-        lost = probability == 0
+        lost = (output == 0).to(device=probability.device)
 
         def compare(state: BargmannState, group: int, rows: torch.Tensor | slice) -> None:
             groups = [list(range(wire * group, (wire + 1) * group)) for wire in range(self.nmode - 1)]
@@ -638,8 +661,13 @@ class HeraldedGKP(QumodeCircuit):
         noise = noise * torch.exp(1j * state.mat_a[..., :n, :n].angle())
         if state.den_mat:
             cross = state.mat_a[..., :n, n:]
-            # A mixed input can have a nonzero cross block even before the first gate.
+            # Terminal loss scales entries independently. Earlier loss can spread across the block.
             ops = [isinstance(op, Channel) for op in self.operators if not isinstance(op, Barrier)]
+            if self.hardware_model is not None and self.hardware_model.bindings:
+                if all(b.where == 'output' for b in self.hardware_model.bindings.values()):
+                    ops.append(True)
+                else:
+                    ops.insert(0, True)
             mixed = True not in ops or False in ops[ops.index(True) :]
             size = cross.abs().amax((-2, -1), keepdim=True) if mixed else cross
             cross = scale * size * self._symmetric_noise(n, state.mat_a, generator)
@@ -650,7 +678,8 @@ class HeraldedGKP(QumodeCircuit):
         if self._mean_bound is not None:
             # A coherent port is encoded entirely in b. Test a dark port against exact vacuum only
             # when its amplitude is at roundoff relative to the contributions reaching that port.
-            bound = self._mean_bound.expand(self._kernel.mat_a.shape[0], -1)[rows, None, : b.shape[-1]]
+            bound = self._mean_bound.to(device=b.device).expand(self._kernel.mat_a.shape[0], -1)
+            bound = bound[rows, None, : b.shape[-1]]
             coherent = (state.mat_a == 0).all(-1)
             b = b.masked_fill(coherent & (b.abs() <= 4 * scale * bound), 0)
         return state._with_tensors(state.mat_a + noise, b, state.coeff_c), 1

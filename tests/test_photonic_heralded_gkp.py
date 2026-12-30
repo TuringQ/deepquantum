@@ -23,6 +23,7 @@ def photonic_units(request, monkeypatch):
 
 # These quantities do not involve quadrature units.
 one_unit = pytest.mark.parametrize('photonic_units', [(2.0, 2**-0.5)], indirect=True, ids=['hbar2'])
+requires_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')
 
 
 def double(x):
@@ -295,6 +296,39 @@ def test_rotated_squeezed_thermal_state_keeps_physical_populations():
 
 
 @one_unit
+@pytest.mark.parametrize('device', ['cpu', pytest.param('mps', marks=requires_mps)])
+def test_squeezed_thermal_population_is_independent_of_batch(device):
+    def population(a, correlations, variance):
+        b = a - 2**-12
+        cov = torch.tensor(
+            [[[a, z, -b, 0], [z, variance, 0, 0], [-b, 0, a, 0], [0, 0, 0, variance]] for z in correlations],
+            dtype=torch.float32,
+            device=device,
+        )
+        r = -0.25 * math.log((a + b) / (a - b))
+        data = cov.new_tensor([r, math.pi / 2, 0, 0, 0, 0, 0, 0], requires_grad=True)
+        cir = dq.HeraldedGKP(2, [0]).to(device=device, dtype=torch.float32)
+        cir(data=data, state=[cov, cov.new_zeros(len(correlations), 4, 1)])
+        state, prob = cir.herald()
+        assert prob.device == state.mat_a.device == data.device == cir.operators[0].r.device
+        assert prob.dtype == state.mat_a.real.dtype == cir.operators[0].r.dtype == torch.float32
+        p1 = state.to_fock(2)[:, 1, 1].real
+        (grad,) = torch.autograd.grad(p1.sum(), data)
+        assert grad.device == data.device and torch.isfinite(grad).all()
+        return p1.detach().cpu()
+
+    # In FP32 the separately rounded products give a**2 - b**2 == 1, falsely indicating a pure input.
+    nu = math.sqrt((2 * 3313.5 - 2**-12) * 2**-12)
+    assert population(3313.5, [0.0], 1.0).item() == pytest.approx(2 * (nu - 1) / (nu + 1) ** 2, rel=1e-5)
+
+    # Only the row with z=0 has an unresolved independent component. Its presence must not change
+    # the calculation for the correlated row. Reference from the same rounded input in FP64.
+    z = 1e-4
+    for rows, index in (([z], 0), ([z, z], 0), ([z, 0.0], 0), ([0.0, z], 1)):
+        assert population(3800.0, rows, 1.2)[index].item() == pytest.approx(0.129808511, rel=1e-5)
+
+
+@one_unit
 def test_unphysical_squeezed_input_cannot_give_negative_populations():
     # Precision promotion cannot repair a covariance already below the uncertainty bound.
     v = 1 - 5e-4
@@ -530,6 +564,65 @@ def test_hardware_model_matches_loss_gates():
         results.append([prob, *cir.evaluate(state).values()])
     for actual, expected in zip(*results, strict=True):
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+
+
+@one_unit
+@pytest.mark.parametrize('n', [1, 2])
+@pytest.mark.parametrize(
+    ('dtype', 'device'),
+    [(torch.float32, 'cpu'), (torch.float64, 'cpu'), pytest.param(torch.float32, 'mps', marks=requires_mps)],
+)
+def test_hardware_loss_preserves_rare_counts(n, dtype, device):
+    # A weakly coupled squeezer and a weak displacement both give valid rare events.
+    data = torch.zeros(2 if n == 1 else 1, 8, dtype=dtype, device=device)
+    if n == 1:
+        data[:, 0], data[:, 4] = 2.5, data.new_tensor([0.01, 1e-5])
+        # Exactly one photon reaches the measured port after splitting a squeezed vacuum.
+        eta = (data[:, 4].cpu().double() / 2).sin().square()
+        ratio = math.tanh(2.5) ** 2
+        expected = eta * (1 - eta) * ratio / (math.cosh(2.5) * (1 - ratio * (1 - eta) ** 2) ** 1.5)
+    else:
+        expected = double([5e-33])
+    data.requires_grad_()
+    for hardware in (False, True):
+        cir = dq.HeraldedGKP(2, [n]).to(dtype=dtype, device=device)
+        if n == 2:
+            cir.d(0, data.new_tensor(1e-8), data.new_tensor(0.0))
+        t = data.new_tensor(0.98, requires_grad=True)
+        add_output_loss(cir, 1, 1 * t, hardware)
+        cir(data=data)
+        state, prob = cir.herald()
+        assert state.mat_a.device == prob.device == data.device == cir.operators[0].r.device
+        assert state.mat_a.real.dtype == prob.dtype == data.dtype == cir.operators[0].r.dtype
+        torch.testing.assert_close(prob.cpu().double(), expected, rtol=1e-5, atol=0)
+        grads = torch.autograd.grad(cir.evaluate(state)['fidelity'].sum(), (data, t))
+        assert all(g.device == data.device and torch.isfinite(g).all() for g in grads)
+
+
+@one_unit
+def test_single_precision_rejects_overflow_in_conditional_state():
+    # The event weight is about 5e-41. Its reciprocal overflows even with subnormal numbers enabled.
+    cir = dq.HeraldedGKP(2, [2]).float()
+    data = torch.zeros(8, dtype=torch.float32)
+    cir.d(0, data.new_tensor(1e-10), data.new_tensor(0.0))
+    cir.loss_t(1, data.new_tensor(0.98))
+    cir(data=data)
+    with pytest.raises(ValueError, match='precision'):
+        cir.herald()
+
+
+@one_unit
+def test_herald_reuses_hardware_noise():
+    cir = dq.HeraldedGKP(2, [1]).double()
+    model = dqp.HardwareModel(seed=7)
+    model.mzi().theta.gaussian(sigma=0.1)
+    model.output(1).loss(t=0.98)
+    cir.set_hardware_model(model)
+    cir(data=random_data(2, 5))
+    state, prob = cir.herald()
+    expected_state, expected = cir.post_select(0, 1)
+    torch.testing.assert_close(prob, expected)
+    torch.testing.assert_close(state.to_fock(5), expected_state.to_fock(5))
 
 
 # Metrics
