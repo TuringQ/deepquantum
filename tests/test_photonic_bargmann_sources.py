@@ -10,13 +10,18 @@ import deepquantum.photonic as dqp
 pytestmark = pytest.mark.usefixtures('photonic_double_precision')
 
 
-def _cat_fock(r, theta, p, cutoff):
+def _marginal_at(state, x, phi):
+    return state.marginal(0, phi=phi, xrange=[0, 2 * x], npoints=3, plot=False)[:, 1]
+
+
+def _cat_density(r, theta, p, cutoff):
     n = torch.arange(cutoff)
     phase = torch.exp(1j * torch.pi * p)
     amplitude = r * torch.exp(1j * theta)
     coeff = torch.exp(-0.5 * (r.square() + torch.lgamma(n.double() + 1)))
     norm = (2 * (1 + phase.real * (-2 * r.square()).exp())).sqrt()
-    return coeff * amplitude**n * (1 + phase * (-1) ** n) / norm
+    ket = coeff * amplitude**n * (1 + phase * (-1) ** n) / norm
+    return torch.outer(ket, ket.conj())
 
 
 @pytest.mark.parametrize('p', [0.0, 1.0, 0.37])
@@ -28,8 +33,7 @@ def test_complex_gaussian_coherences_and_gradients(p, monkeypatch):
     kernel = state.to_bargmann()
     assert kernel.den_mat and kernel.polyexp.nlin == 4
     torch.testing.assert_close(kernel.norm(), torch.ones(1))
-    expected = _cat_fock(r, angle, phase, 14)
-    density = torch.outer(expected, expected.conj())
+    density = _cat_density(r, angle, phase, 14)
     torch.testing.assert_close(kernel.to_fock()[0], density, atol=1e-12, rtol=1e-10)
     bos = kernel.to_bosonic()
     torch.testing.assert_close(bos.mean, state.mean)
@@ -106,8 +110,7 @@ def test_native_cat_and_repeated_backward(den_mat, p):
             r.fill_(radius)
         state = cir()
         assert state.polyexp.nlin == (4 if den_mat else 2)
-        expected = _cat_fock(r, angle, torch.tensor(p), 12)
-        expected_dm = torch.outer(expected, expected.conj())
+        expected_dm = _cat_density(r, angle, torch.tensor(p), 12)
         actual = state.to_dm().to_fock(12)[0]
         torch.testing.assert_close(actual, expected_dm, atol=1e-13, rtol=1e-10)
         torch.testing.assert_close(state.norm(), torch.ones(1))
@@ -117,13 +120,15 @@ def test_native_cat_and_repeated_backward(den_mat, p):
         )
 
 
+def _logical_comb(theta, phi, radius):
+    k = torch.arange(-radius, radius + 1)
+    return k, torch.where(k % 2 == 0, (theta / 2).cos() + 0j, (theta / 2).sin() * torch.exp(-1j * phi))
+
+
 def _comb_fock(theta, phi, epsilon, radius, cutoff=128):
     """Number filter applied directly to Hermite values on the ideal square-lattice comb."""
-    k = torch.arange(-radius, radius + 1)
+    k, logical = _logical_comb(theta, phi, radius)
     q = k.double() * math.sqrt(torch.pi)
-    zero = (theta / 2).cos().to(torch.cdouble)
-    one = (theta / 2).sin() * torch.exp(-1j * phi)
-    logical = torch.where(k % 2 == 0, zero, one)
     hermite = [(-q.square() / 2).exp()]
     hermite.append(math.sqrt(2) * q * hermite[0])
     for n in range(2, cutoff):
@@ -161,11 +166,10 @@ def test_native_damped_gkp_converges_to_fock_comb(den_mat):
 
 def _comb_density(x, theta, phi, epsilon, radius):
     """Coherent sum of normalized real-space peak wavefunctions, including their overlap."""
-    k = torch.arange(-radius, radius + 1)
+    k, logical = _logical_comb(theta, phi, radius)
     v = dqp.hbar / (4 * dqp.kappa**2)
     variance = v * epsilon.tanh()
     centers = math.sqrt(2 * torch.pi * v) * k / epsilon.cosh()
-    logical = torch.where(k % 2 == 0, (theta / 2).cos() + 0j, (theta / 2).sin() * torch.exp(-1j * phi))
     weights = logical * torch.exp(-0.5 * torch.pi * k.square() * epsilon.tanh())
     gram = torch.exp(-(centers[:, None] - centers).square() / (8 * variance))
     norm = torch.vdot(weights, gram.to(weights) @ weights).real
@@ -203,7 +207,7 @@ def test_mixed_sources_keep_coherences_and_weight_across_conditioning():
     reader = dqp.QumodeCircuit(1, counted)
     reader()
     _, joint = reader.post_select_homodyne(0, 0.22, phi=0.37)
-    marginal = conditional.marginal(0, phi=0.37, xrange=[0, 0.44], npoints=3, plot=False)[:, 1]
+    marginal = _marginal_at(conditional, 0.22, 0.37)
     torch.testing.assert_close(joint, p * marginal)
     torch.testing.assert_close(
         torch.autograd.grad(joint, theta_bs, retain_graph=True),
@@ -247,9 +251,9 @@ def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, photonic_device):
     assert joint.polyexp.log_scale is not None
     retained, p = pair.post_select_homodyne(0, 0.25, phi=0.15)
     reference = dqp.QunaughtStateBargmann(0.34, env_cutoff=0.03)
-    expected = reference.marginal(0, phi=0.15, xrange=[0, 0.5], npoints=3, plot=False)
+    expected = _marginal_at(reference, 0.25, 0.15)
     assert p.device.type == retained.device.type == device
-    torch.testing.assert_close(p.cpu().double(), expected[:, 1], rtol=1e-4, atol=1e-7)
+    torch.testing.assert_close(p.cpu().double(), expected, rtol=1e-4, atol=1e-7)
     torch.testing.assert_close(retained.norm(), torch.ones_like(p), atol=1e-5, rtol=1e-4)
     # The retained comb's tenth peak is beyond the range of unscaled complex64 coefficients.
     eps = torch.tensor(0.05)
@@ -300,7 +304,7 @@ def test_grid_controls_are_live_across_forward_and_backward(source, photonic_dev
         else:
             angles = (theta, 0.24) if source == 'gkp' else (math.pi / 2, -math.pi / 2)
             expected = dqp.GKPStateBargmann(*angles, eps, env_cutoff=0.02)
-        reference = expected.marginal(0, phi=0.37, xrange=[0.0, 0.54], npoints=3, plot=False)[:, 1]
+        reference = _marginal_at(expected, 0.27, 0.37)
         torch.testing.assert_close(density.cpu(), reference.to(density.dtype))
         grads = torch.autograd.grad(density, variables)
         for actual, target in zip(grads, torch.autograd.grad(reference, variables), strict=True):

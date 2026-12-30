@@ -914,8 +914,8 @@ def test_standalone_gate_noise_and_gradients(gate_type):
     mu, sigma = [torch.nn.Parameter(torch.tensor(value)) for value in [0.02, 0.03]]
     model = dqp.HardwareModel(seed=9)
     selector = model.on(gate)
-    for name in names:
-        getattr(selector, name).gaussian(mu, sigma)
+    assert all(getattr(selector, name).parameter == name for name in names)
+    selector.gaussian(mu, sigma)
     if isinstance(gate, (dqp.OPA, dqp.DisplacementChannel)):
         state = [torch.eye(4, dtype=torch.double), torch.arange(4, dtype=torch.double).reshape(4, 1) / 10]
         backend = 'gaussian'

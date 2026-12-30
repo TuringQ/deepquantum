@@ -271,6 +271,12 @@ def test_submode_fixed_records_and_gradients(backend, photonic_device):
     torch.testing.assert_close(actual, reference, atol=4e-5, rtol=3e-4)
 
 
+def _assert_memory_close(actual, expected, cutoff):
+    if isinstance(expected, dqp.BargmannState):
+        actual, expected = actual.to_fock(cutoff), expected.to_fock(cutoff)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
 def test_submode_sampling_replays_the_same_instrument_records(backend):
     cir = dqp.QumodeCircuitTDM(1, 'vac', backend=backend)
@@ -289,10 +295,7 @@ def test_submode_sampling_replays_the_same_instrument_records(backend):
     records = cir.samples
     replay = cir.tdm_memory(cir(samples=records, lo=lo))
     assert cir.densities.shape == (1, 3)
-    if backend == 'bargmann':
-        torch.testing.assert_close(drawn.to_fock(3), replay.to_fock(3))
-    else:
-        torch.testing.assert_close(drawn, replay)
+    _assert_memory_close(replay, drawn, cutoff=3)
 
 
 def test_bargmann_sampled_single_photon_and_saved_collapse():
@@ -336,10 +339,7 @@ def test_tdm_record_precision_and_reusing_an_earlier_trajectory(backend):
     record = records[1].requires_grad_()
     actual = cir.tdm_memory(cir(memory=earlier, samples=[record]))
     assert torch.autograd.grad(cir.densities.sum(), record)[0].abs() > 0
-    if backend == 'bargmann':
-        torch.testing.assert_close(actual.to_fock(5), expected.to_fock(5))
-    else:
-        torch.testing.assert_close(actual, expected)
+    _assert_memory_close(actual, expected, cutoff=5)
     with pytest.raises(ValueError, match='real quadrature'):
         cir(samples=[0.3j])
 

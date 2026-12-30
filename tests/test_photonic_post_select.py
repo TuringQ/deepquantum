@@ -568,22 +568,17 @@ def test_conditional_fock_budget_preserves_gradients(monkeypatch, den_mat):
     )
 
 
-@pytest.mark.parametrize('device', ['cpu', 'cuda', 'mps'])
 @pytest.mark.parametrize('backend', ['fock', 'gaussian'])
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_device_dtype(device, backend, den_mat):
-    if device == 'cuda' and not torch.cuda.is_available():
-        pytest.skip('CUDA is unavailable')
-    if device == 'mps' and not torch.backends.mps.is_available():
-        pytest.skip('MPS is unavailable')
+def test_device_dtype(photonic_device, backend, den_mat):
     cir = dq.QumodeCircuit(2, 'vac', cutoff=4, backend=backend, basis=False, den_mat=den_mat)
     cir.s2([0, 1], 0.2)
-    cir.to(device=device, dtype=torch.float32)
+    cir.to(device=photonic_device, dtype=torch.float32)
     cir()
     state, prob = post_select_tensor(cir, 0, 1, cutoff=4, normalize=False)
     assert state.dtype == torch.complex64
     assert prob.dtype == torch.float32
-    assert state.device.type == prob.device.type == device
+    assert state.device.type == prob.device.type == photonic_device
     reference = (1 - math.tanh(0.2) ** 2) * math.tanh(0.2) ** 2
     assert math.isclose(prob.item(), reference, abs_tol=2e-6)
 
@@ -802,7 +797,8 @@ def test_ordered_retained_ports_and_single_event(detector, backend, submodes):
     if submodes:
         cir.set_hardware_model(dqp.HardwareModel().d().submodes([1.0, 0.0]))
     saved = cir.double()(torch.stack([data, data * 0], -1).flatten(1), detector=detector)
-    original = cir.quadrature_mean(phi=0, **({'lo': [1, 0]} if submodes else {})).clone()
+    lo = [1, 0] if submodes else None
+    original = cir.quadrature_mean(phi=0, lo=lo).clone()
     vacuum = (-data.square()).exp()
     n = 2 if detector == 'pnrd' else 1
     weights = vacuum * data**4 / 2 if detector == 'pnrd' else 1 - vacuum
@@ -815,9 +811,7 @@ def test_ordered_retained_ports_and_single_event(detector, backend, submodes):
             torch.autograd.grad(expected.sum(), data, retain_graph=True),
         )
     for keep in ([2, 1], [2]):
-        state, probability, info = cir.post_select(
-            0, n, keep=keep, return_info=True, **({'submode': 0} if submodes else {})
-        )
+        state, probability, info = cir.post_select(0, n, keep=keep, return_info=True, submode=0 if submodes else None)
         assert info['remaining_wires'] == tuple(keep)
         assert state.den_mat == (detector == 'threshold' or len(keep) == 1 or submodes)
         torch.testing.assert_close(state.norm(), torch.ones_like(probability))
@@ -830,7 +824,7 @@ def test_ordered_retained_ports_and_single_event(detector, backend, submodes):
             torch.autograd.grad((2 * data[:, 2] * weights[:, 0]).sum(), data, retain_graph=True),
         )
     assert saved is cir.state
-    torch.testing.assert_close(cir.quadrature_mean(phi=0, **({'lo': [1, 0]} if submodes else {})), original)
+    torch.testing.assert_close(cir.quadrature_mean(phi=0, lo=lo), original)
 
 
 def test_bargmann_event_validation_and_loop_marginal():

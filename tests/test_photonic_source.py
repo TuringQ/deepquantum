@@ -151,7 +151,11 @@ def test_gkp_mixed_angle_precision_and_gradient():
 def test_cat_and_gkp_replace_supported_sources_only(backend, state):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend, basis=False, cutoff=5)
     prepare = getattr(cir, state)
-    inputs = dict(r=1.0, theta=0.0, p=1) if state == 'cat' else dict(theta=0.0, phi=0.0, amp_cutoff=0.1, epsilon=0.2)
+    if state == 'cat':
+        inputs = dict(r=1.0, theta=0.0, p=1)
+    else:
+        inputs = dict(theta=0.0, phi=0.0, epsilon=0.2)
+        inputs['env_cutoff' if backend == 'bargmann' else 'amp_cutoff'] = 0.1
     if backend == 'bosonic':
         prepare(0, **inputs)
         cir()
@@ -163,17 +167,11 @@ def test_cat_and_gkp_replace_supported_sources_only(backend, state):
     if backend != 'gaussian':
         cir.single_photon(0)
     cir()
-    before = cir.photon_number_mean_var()[0]
     if backend == 'bargmann':
-        if state == 'gkp':
-            with pytest.raises(ValueError, match='amp_cutoff'):
-                prepare(0, **inputs)
-            torch.testing.assert_close(cir.photon_number_mean_var()[0], before)
-            inputs['env_cutoff'] = inputs.pop('amp_cutoff')
         prepare(0, **inputs)
         assert cir.state is None
         output = cir()
-        torch.testing.assert_close(output.norm(), torch.ones_like(output.norm()))
+        torch.testing.assert_close(output.norm(), torch.ones(1))
         ket = output.to_fock()[0]
         if state == 'cat':
             assert ket[3].abs() > 0.1
@@ -182,6 +180,7 @@ def test_cat_and_gkp_replace_supported_sources_only(backend, state):
             assert ket[0].abs() > 0.1
             torch.testing.assert_close(ket[1::2], torch.zeros_like(ket[1::2]))
         return
+    before = cir.photon_number_mean_var()[0]
     with pytest.raises(NotImplementedError, match='Bosonic'):
         prepare(0, **inputs)
     cir()

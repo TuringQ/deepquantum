@@ -111,12 +111,20 @@ def _sample_pnr_count(cir, u, with_state, monkeypatch):
     return count
 
 
+_pnr_precisions = pytest.mark.parametrize(
+    ('device', 'dtype'),
+    [
+        ('cpu', torch.double),
+        ('cpu', torch.float),
+        pytest.param('mps', torch.float, marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS')),
+    ],
+)
+
+
 @pytest.mark.parametrize('with_state', [False, True])
-@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.float64), ('cpu', torch.float32), ('mps', torch.float32)])
+@_pnr_precisions
 def test_pnr_tail_sampling(monkeypatch, device, dtype, with_state):
     """Check that a uniform random number close to 1 selects the correct photon count."""
-    if device == 'mps' and not torch.backends.mps.is_available():
-        pytest.skip('MPS is unavailable')
     cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
     cir.s2([0, 1], r=torch.tensor(1.1, dtype=dtype), theta=torch.tensor(0.2, dtype=dtype))
     cir.d(0, r=torch.tensor(1.2, dtype=dtype), theta=torch.tensor(0.1, dtype=dtype))
@@ -173,15 +181,17 @@ def test_total_photon_probabilities_match_full_density(monkeypatch):
     torch.testing.assert_close(actual[0], expected, atol=1e-13, rtol=1e-12)
 
 
-@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.double), ('cpu', torch.float), ('mps', torch.float)])
-def test_four_submode_pnr_tail(monkeypatch, device, dtype):
-    if device == 'mps' and not torch.backends.mps.is_available():
-        pytest.skip('MPS is unavailable')
-    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True, cutoff=2)
-    cir.s2([0, 1], torch.tensor(0.7, dtype=dtype), 0.0)
+def _four_squeezed_pairs(r, nmode=2):
+    cir = dq.QumodeCircuit(nmode, 'vac', backend='bargmann', den_mat=True, cutoff=2)
+    cir.s2([0, 1], r, 0.0)
     cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
-    cir.to(dtype).to(device)
-    cir()
+    cir.to(r.dtype).to(r.device)()
+    return cir
+
+
+@_pnr_precisions
+def test_four_submode_pnr_tail(monkeypatch, device, dtype):
+    cir = _four_squeezed_pairs(torch.tensor(0.7, dtype=dtype, device=device))
     # Four independent thermal modes give P(n) = C(n+3, 3) (1-q)^4 q^n.
     q = math.tanh(0.7) ** 2
     for u in (0.995, 1 - torch.finfo(torch.float32).eps):
@@ -190,16 +200,10 @@ def test_four_submode_pnr_tail(monkeypatch, device, dtype):
         assert below <= u < below + math.comb(count + 3, 3) * (1 - q) ** 4 * q**count
 
 
-@pytest.mark.parametrize(('device', 'dtype'), [('cpu', torch.double), ('cpu', torch.float), ('mps', torch.float)])
+@_pnr_precisions
 def test_four_submode_pnr_conditional_state_and_next_count(monkeypatch, device, dtype):
-    if device == 'mps' and not torch.backends.mps.is_available():
-        pytest.skip('MPS is unavailable')
     r = torch.tensor(0.7, dtype=dtype, device=device, requires_grad=True)
-    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True, cutoff=2)
-    cir.s2([0, 1], r, 0.0)
-    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
-    cir.to(dtype).to(device)
-    cir()
+    cir = _four_squeezed_pairs(r)
     monkeypatch.setattr(torch, 'rand', lambda size, **kw: torch.full(size, 0.995, **kw))
     records, state, prob = cir.measure(1, wires=1, with_state=True, with_prob=True)
     assert records.item() == 9
@@ -215,11 +219,10 @@ def test_four_submode_pnr_conditional_state_and_next_count(monkeypatch, device, 
         torch.testing.assert_close(branch.norm(), torch.ones_like(weight))
         rho = branch.partial_trace([1, 2, 3]).to_fock(10)[0]
         torch.testing.assert_close(rho, diagonal.diag().to(rho.dtype))
+    expected_grad = torch.autograd.grad(expected, r)
     for p in (prob, weight, joint):
         torch.testing.assert_close(p.squeeze(), expected)
-        torch.testing.assert_close(
-            torch.autograd.grad(p, r, retain_graph=True), torch.autograd.grad(expected, r, retain_graph=True)
-        )
+        torch.testing.assert_close(torch.autograd.grad(p, r, retain_graph=True), expected_grad)
 
 
 def test_spatial_pnr_conditional_matrix_and_evolution():
@@ -609,10 +612,7 @@ def test_sampled_unresolved_single_photon_feeds_joint_loop_memory():
 @pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
 def test_large_joint_pnr_at_default_memory_limit(device):
     r = torch.tensor(0.7, dtype=torch.double, device=device, requires_grad=True)
-    cir = dq.QumodeCircuit(3, 'vac', backend='bargmann', den_mat=True, cutoff=2)
-    cir.s2([0, 1], r, 0.0)
-    cir.set_hardware_model(dqp.HardwareModel().s2().submodes(relative_r=[1.0] * 4))
-    cir.double().to(device)()
+    cir = _four_squeezed_pairs(r, nmode=3)
     state, prob = cir.post_select([0, 1], [40, 40], keep=2)
     assert state.nmode == 4 and state.polyexp.aux_shape == (41, 41)
     q = r.tanh().square()
