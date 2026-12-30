@@ -146,6 +146,18 @@ def _check_logical_output(
     _check_marginals(cov, mean, weight, moments, high_risk)
 
 
+def _bell_cancellation(cov: torch.Tensor, data: int, a1: int) -> bool:
+    """Detect when a Bell variance loses at least half the FP32 significant bits."""
+    n = cov.shape[-1] // 2
+
+    def cancels(i: int, j: int, sign: int) -> torch.Tensor:
+        diagonal = 0.5 * cov[..., i, i].float() + 0.5 * cov[..., j, j].float()
+        cross = 0.5 * cov[..., i, j].float() + 0.5 * cov[..., j, i].float()
+        return diagonal + sign * cross < diagonal * math.sqrt(torch.finfo(torch.float32).eps)
+
+    return bool((cancels(data, a1, -1) | cancels(n + data, n + a1, 1)).any())
+
+
 def _condition_bell(
     joint: list[torch.Tensor], data: int, a1: int, readings: list[torch.Tensor], *, samples: torch.Tensor | None = None
 ) -> tuple[list[torch.Tensor], torch.Tensor]:
@@ -204,7 +216,8 @@ class KnillGKP(nn.Module):
     Reduce squeezing if necessary. Loosening truncation can give negative
     probabilities. A preassembled state has no reliable cutoff history.
 
-    Large input displacements can require double precision. CUDA inputs also
+    Large displacements or strong cancellation in either Bell variance
+    can require double precision. CUDA inputs also
     use double precision for circuit execution and measurement when TF32
     matrix multiplication is enabled. Knill retains the input precision
     when it promotes an FP32 preparation internally. Near the uncertainty
@@ -321,7 +334,10 @@ class KnillGKP(nn.Module):
         scale = 2 * torch.maximum(mean[..., data].abs().amax(), mean[..., a1].abs().amax()).item()
         if scale * math.sqrt(torch.finfo(torch.float64).eps) > spacing:
             raise ValueError('Common q displacement or other input shift exceeds the precision of the Bell readout')
-        if dtype == torch.cfloat and scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing:
+        if dtype == torch.cfloat and (
+            scale * math.sqrt(torch.finfo(torch.float32).eps) > spacing
+            or _bell_cancellation(state.cov.detach(), data, a1)
+        ):
             if state.cov.device.type == 'mps':
                 raise ValueError('This Knill measurement requires a device with float64 support')
             dtype = torch.cdouble

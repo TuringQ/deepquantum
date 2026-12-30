@@ -121,6 +121,27 @@ def test_squeezed_bell_readout():
     _check_state(out, (ref.cov, ref.mean, ref.weight), torch.float32)
 
 
+@pytest.mark.parametrize('axes', ['q', 'p', 'qp'])
+def test_bell_projection_cancels_correlated_noise(axes):
+    dqp.set_hbar(2.0)
+    eye = torch.eye(6, dtype=torch.float32)
+    cov = eye.clone()
+    # Common q noise and opposite p noise cancel in the two measured quadratures.
+    for axis, noise in [('q', eye[0] + eye[1]), ('p', eye[3] - eye[4])]:
+        if axis in axes:
+            cov += (2**24 - 1) * torch.outer(noise, noise)
+    bell = torch.stack([eye[0] - eye[1], eye[3] + eye[4]]).double()
+    torch.testing.assert_close(bell @ cov.double() @ bell.T / 2, torch.eye(2))
+
+    ec = qec.KnillGKP(0, 1, 2, recovery='active')
+    mean, weight = eye.new_zeros(6, 1), eye.new_ones(1)
+    _, ref = _sample_cpu(ec, [eye, mean, weight], 18)
+    _, rec = _sample_cpu(ec, [cov, mean, weight], 18)
+    torch.testing.assert_close(rec.raw_samples, ref.raw_samples, check_dtype=False, **TOL32)
+    torch.testing.assert_close(rec.parity, ref.parity)
+    torch.testing.assert_close(rec.displacement, ref.displacement, check_dtype=False)
+
+
 @pytest.mark.parametrize('method', METHODS)
 def test_joint_and_sequential_conditioning(method, bell_dtype):
     prep = _circuit('0', method)
