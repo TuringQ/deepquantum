@@ -275,9 +275,7 @@ def test_terminal_detector_matches_manual_optics_and_seed(backend, phi):
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
 @pytest.mark.parametrize('eta', [0.0, 0.7, 1.0])
-def test_noisy_conditional_state_matches_observed_record(backend, eta, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
+def test_noisy_conditional_state_matches_observed_record(backend, eta, nondefault_photonic_units):
     cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
     cir.s2([0, 1], r=torch.tensor(0.6))
     cir.d(0, r=torch.tensor(0.2))
@@ -580,9 +578,7 @@ def test_batched_terminal_readout_phase_sampling_and_queries():
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
 @pytest.mark.parametrize('readout', ['none', 'float_zero', 'tensor_zero'])
-def test_exact_ideal_conditioning_and_zero_readout(backend, readout, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
+def test_exact_ideal_conditioning_and_zero_readout(backend, readout, nondefault_photonic_units):
     cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
     cir.s2([0, 1], r=0.6, theta=0.3)
     cir.d(0, r=0.2, theta=0.4)

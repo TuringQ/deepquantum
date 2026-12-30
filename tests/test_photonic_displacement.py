@@ -10,9 +10,9 @@ pytestmark = pytest.mark.usefixtures('photonic_double_precision')
 @pytest.mark.parametrize(
     'value, convention', [(0.0, 't'), (0.7, 't'), (1.0, 't'), (-0.8, 'loss_theta'), (4.0, 'loss_theta')]
 )
-def test_displacement_channel_matches_coherent_ancilla_beam_splitter(backend, value, convention, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
+def test_displacement_channel_matches_coherent_ancilla_beam_splitter(
+    backend, value, convention, nondefault_photonic_units
+):
     cutoff = 10
     magnitude, phase = torch.tensor(0.3), torch.tensor(0.4)
     init = [1, 0] if backend == 'fock' else 'vac'

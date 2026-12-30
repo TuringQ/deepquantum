@@ -18,15 +18,9 @@ TOL32 = dict(atol=2e-5, rtol=2e-5)
 
 
 @pytest.fixture(autouse=True)
-def photonic_units(monkeypatch):
+def photonic_units(monkeypatch, photonic_double_precision):
     monkeypatch.setattr(dqp, 'hbar', 1.0)
     monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
-    dtype = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(torch.double)
-        yield
-    finally:
-        torch.set_default_dtype(dtype)
 
 
 @pytest.fixture(params=[torch.float32, torch.float64], ids=['fp32', 'fp64'])

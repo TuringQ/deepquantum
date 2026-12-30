@@ -24,21 +24,25 @@ def _cat_density(r, theta, p, cutoff):
     return torch.outer(ket, ket.conj())
 
 
-@pytest.mark.parametrize('p', [0.0, 1.0, 0.37])
-def test_complex_gaussian_coherences_and_gradients(p, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
-    r, angle, phase = (torch.tensor(x, requires_grad=True) for x in (0.87, -0.54, p))
-    state = dqp.CatState(r, angle, phase, cutoff=14)
+def _check_bosonic_roundtrip(state):
     kernel = state.to_bargmann()
-    assert kernel.den_mat and kernel.polyexp.nlin == 4
+    assert kernel.den_mat and kernel.polyexp.nlin == state.weight.shape[1]
     torch.testing.assert_close(kernel.norm(), torch.ones(1))
+    restored = kernel.to_bosonic()
+    torch.testing.assert_close(restored.cov, state.cov.expand_as(restored.cov))
+    torch.testing.assert_close(restored.mean, state.mean)
+    torch.testing.assert_close(restored.weight, state.weight)
+    return kernel, restored.to_bargmann()
+
+
+@pytest.mark.parametrize('p', [0.0, 1.0, 0.37])
+def test_complex_gaussian_coherences_and_gradients(p, nondefault_photonic_units):
+    r, angle, phase = (torch.tensor(x, requires_grad=True) for x in (0.87, -0.54, p))
+    kernel, restored = _check_bosonic_roundtrip(dqp.CatState(r, angle, phase, cutoff=14))
+    assert kernel.polyexp.nlin == 4
     density = _cat_density(r, angle, phase, 14)
     torch.testing.assert_close(kernel.to_fock()[0], density, atol=1e-12, rtol=1e-10)
-    bos = kernel.to_bosonic()
-    torch.testing.assert_close(bos.mean, state.mean)
-    torch.testing.assert_close(bos.weight, state.weight)
-    actual = bos.to_bargmann().to_fock()[0]
+    actual = restored.to_fock()[0]
     torch.testing.assert_close(actual, density)
     variables = (r, angle, phase)
 
@@ -78,14 +82,8 @@ def test_bosonic_covariance_precision_and_validation():
 
 def test_conversion_preserves_the_truncated_gkp_expansion():
     source = dqp.GKPStateBosonic(1.07, 0.63, amp_cutoff=0.025, epsilon=0.3)
-    kernel = source.to_bargmann()
-    assert kernel.polyexp.nlin == source.weight.shape[1]
-    torch.testing.assert_close(kernel.norm(), torch.ones(1))
-    restored = kernel.to_bosonic()
-    torch.testing.assert_close(restored.cov, source.cov.expand_as(restored.cov))
-    torch.testing.assert_close(restored.mean, source.mean)
-    torch.testing.assert_close(restored.weight, source.weight)
-    torch.testing.assert_close(restored.to_bargmann().to_fock(15), kernel.to_fock(15), atol=1e-12, rtol=1e-10)
+    kernel, restored = _check_bosonic_roundtrip(source)
+    torch.testing.assert_close(restored.to_fock(15), kernel.to_fock(15), atol=1e-12, rtol=1e-10)
 
 
 def test_bosonic_conversion_rejects_polynomials_and_complex_covariances():

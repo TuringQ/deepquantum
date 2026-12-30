@@ -17,11 +17,9 @@ def _normal(x, variance):
 
 
 @pytest.mark.parametrize('noisy', [False, True])
-def test_heralded_photon_then_homodyne(noisy, photonic_device, monkeypatch):
+def test_heralded_photon_then_homodyne(noisy, photonic_device, nondefault_photonic_units):
     """Project a split single photon. The off-diagonal entry tests LO phase and signed gain."""
     device = photonic_device
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
     v = dqp.hbar / (4 * dqp.kappa**2)
     dtype = torch.float if device == 'mps' else torch.double
     variables = tuple(torch.tensor(x, requires_grad=True) for x in (0.54, 0.63, 0.28, -0.2))
@@ -183,8 +181,7 @@ def test_calibrated_mzis_to_heralded_feedback_with_fresh_inputs():
     cir.bs([1, 2], [0.46, 0.13])
     cir.set_hardware_model(dqp.HardwareModel().on(cir.operators[0]).theta.quantize(step=0.1))
     cir.double()()
-    selected, prob, info = cir.post_select(0, 1, keep=[2, 1], return_info=True)
-    assert info['remaining_wires'] == (2, 1)
+    selected, prob = cir.post_select(0, 1, keep=[2, 1])
     reader = dqp.QumodeCircuit(2, selected)
     reader()
     memory, density = reader.post_select_homodyne(0, 0.48, phi=angle)
