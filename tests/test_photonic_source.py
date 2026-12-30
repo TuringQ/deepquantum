@@ -884,7 +884,6 @@ def test_global_circuit_copies_differentiable_sources(backend, source):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend)
     x = torch.tensor(0.32, requires_grad=True)
     if source == 'gkp':
-        # Bosonic GKP also stores epsilon as a plain tensor attribute.
         cir.gkp(0, label='+i', epsilon=x.view(()))
     elif source == 'qunaught':
         cir.qunaught(0, epsilon=x)
@@ -946,6 +945,44 @@ def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
         cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
     assert cir.sources['0'] is previous_source
     assert cir.state is previous_state
+
+
+@pytest.mark.parametrize(
+    'backend,method', [('bosonic', 'qunaught_bs'), ('bosonic', 'controlled'), ('bargmann', 'qunaught_bs')]
+)
+def test_gkp_bell_matches_optical_circuit(backend, method):
+    cir = dqp.QumodeCircuit(3, 'vac', backend=backend)
+    ref = dqp.QumodeCircuit(3, 'vac', backend=backend)
+    options = {'amp_cutoff': 1e-5} if backend == 'bosonic' else {'env_cutoff': 1e-4}
+    for circuit in (cir, ref):
+        circuit.ps(2, 0.2)
+    cir.gkp_bell([2, 0], method=method, epsilon=(0.32, 0.38), **options)
+    if method == 'qunaught_bs':
+        ref.qunaught(2, epsilon=0.32, **options)
+        ref.qunaught(0, epsilon=0.38, **options)
+        ref.bs([2, 0], inputs=[math.pi / 4, 0.0])
+    else:
+        ref.gkp(2, label='+', epsilon=0.32, **options)
+        ref.gkp(0, label='0', epsilon=0.38, **options)
+        ref.cx([2, 0], inputs=1.0)
+    if backend == 'bosonic':
+        torch.testing.assert_close(cir(), ref())
+    else:
+        torch.testing.assert_close(cir().to_fock(), ref().to_fock())
+
+
+def test_gkp_bell_rejection_preserves_inputs():
+    cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.qunaught(0, epsilon=0.32)
+    previous = cir()
+    with pytest.raises(ValueError, match='wire'):
+        cir.gkp_bell([0, True])
+    with pytest.raises(ValueError, match='epsilon'):
+        cir.gkp_bell([0, 1], epsilon=(0.38, -1.0))
+    with pytest.raises(NotImplementedError, match='Bosonic'):
+        cir.gkp_bell([0, 1], method='controlled')
+    assert cir.state is previous
+    torch.testing.assert_close(cir().to_fock(), previous.to_fock())
 
 
 @pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])

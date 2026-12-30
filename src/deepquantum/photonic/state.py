@@ -15,7 +15,7 @@ import deepquantum.photonic as dqp
 
 from ..communication import _needs_shard_grad, _share_with_shards, comm_get_rank, comm_get_world_size
 from ..qmath import is_power, list_to_decimal, multi_kron
-from ..utils import _as_real_tensor, _default_complex_dtype, _promote_pair, _validation_values, apply_complex_fix
+from ..utils import _as_real_tensor, _default_complex_dtype, _validation_values, apply_complex_fix
 from .bargmann import (
     BargmannPolyExp,
     _annihilation_means,
@@ -47,6 +47,7 @@ from .moments import (
     resolve_photon_centering,
 )
 from .qmath import (
+    align_shape,
     cv_to_wigner,
     dirac_rep,
     fock_to_wigner,
@@ -1249,13 +1250,14 @@ class BosonicState(nn.Module):
         self.cutoff = cutoff
 
     def _apply(self, fn: Any) -> 'BosonicState':
-        tensors_dict = {}
-        names = ['mean', 'weight']
-        tensors_dict = {name: tensor for name in names if (tensor := self._buffers.pop(name)) is not None}
-        super()._apply(fn)
-        corrected = apply_complex_fix(fn, tensors_dict)
-        for key, value in corrected.items():
-            self.register_buffer(key, value)
+        # Keep buffer order stable when a subclass registers additional grid settings.
+        tensors = {'mean': self.mean, 'weight': self.weight}
+        self.mean = self.weight = None
+        try:
+            super()._apply(fn)
+            tensors = apply_complex_fix(fn, tensors)
+        finally:
+            self._buffers.update(tensors)
         return self
 
     def _replace_mode(self, wire: int, local: 'BosonicState') -> 'BosonicState':
@@ -1265,8 +1267,10 @@ class BosonicState(nn.Module):
         multiplied by every local weight, with the local component index varying fastest.
         """
         indices = [wire, wire + self.nmode]
-        cov, local_cov = _promote_pair(self.cov, local.cov)
-        cov = cov.clone()
+        cov_dtype, mean_dtype, weight_dtype = _bosonic_field_dtypes([self, local])
+        mean = self.mean.to(mean_dtype)
+        cov = self.cov.to(cov_dtype, copy=True)
+        local_cov = local.cov.to(cov.dtype)
         cov[..., indices, :] = 0
         cov[..., :, indices] = 0
         cov[..., wire, indices] = local_cov[..., 0, :]
@@ -1274,10 +1278,9 @@ class BosonicState(nn.Module):
         count = local.weight.shape[1]
         if cov.shape[1] != 1:
             cov = cov.repeat_interleave(count, dim=1)
-        mean, local_mean = _promote_pair(self.mean, local.mean)
         mean = mean[:, :, None].expand(-1, self.weight.shape[1], count, -1, -1).clone()
-        mean[..., indices, :] = local_mean[:, None]
-        weight = self.weight[:, :, None] * local.weight[:, None, :]
+        mean[..., indices, :] = local.mean.to(mean_dtype)[:, None]
+        weight = self.weight.to(weight_dtype)[:, :, None] * local.weight.to(weight_dtype)[:, None, :]
         result = BosonicState([cov, mean.flatten(1, 2), weight.flatten(1, 2)], self.nmode, self.cutoff)
         result._normalized_source = self._normalized_source and local._normalized_source
         return result
@@ -1529,7 +1532,46 @@ class QunaughtStateBargmann(BargmannState):
 
 
 # ruff: noqa: E741
-class GKPStateBosonic(BosonicState):
+class _GridStateBosonic(BosonicState):
+    """Store preparation settings as snapshots. Gradients flow through the original inputs."""
+
+    _version = 2  # Version 1 stored only cov, mean and weight.
+
+    def __init__(self, state: list, epsilon: float, amp_cutoff: float, cutoff: int | None) -> None:
+        super().__init__(state, 1, cutoff)
+        self.register_buffer('epsilon', self.cov.new_tensor(epsilon))
+        self.register_buffer('amp_cutoff', self.cov.new_tensor(amp_cutoff))
+        self._normalized_source = True
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        # Old pickles can contain stale constructor attributes instead of saved buffers.
+        if 'amp_cutoff' not in self._buffers:
+            for name in ('epsilon', 'amp_cutoff'):
+                if hasattr(self, name):
+                    delattr(self, name)
+                self.register_buffer(name, self.cov.new_zeros(()))
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        grid = {prefix + name for name in ('cov', 'mean', 'weight')}
+        keys = grid | {prefix + 'epsilon', prefix + 'amp_cutoff'}
+        present = keys.intersection(state_dict)
+        if present == grid and local_metadata.get('version', 1) < 2:
+            for name in ('epsilon', 'amp_cutoff'):
+                state_dict[prefix + name] = state_dict[prefix + 'cov'].new_zeros(())
+        errors = len(error_msgs)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Partial or failed loads can leave old peaks in place. Do not mutate assigned checkpoint tensors.
+        if present and (present != keys or len(error_msgs) > errors):
+            self.epsilon = self.cov.new_zeros(())
+            self.amp_cutoff = self.cov.new_zeros(())
+
+
+class GKPStateBosonic(_GridStateBosonic):
     r"""Finite-energy GKP state represented as a signed sum of Gaussians.
 
     The logical amplitudes are :math:`\cos(\theta/2)` and :math:`e^{-i\phi}\sin(\theta/2)`.
@@ -1562,7 +1604,6 @@ class GKPStateBosonic(BosonicState):
         cutoff: int | None = None,
     ) -> None:
         epsilon, eps, threshold = _bosonic_grid_params(epsilon, amp_cutoff)
-        nmode = 1
 
         def angle_input(value):
             if value is None:
@@ -1572,9 +1613,7 @@ class GKPStateBosonic(BosonicState):
             return value
 
         theta, phi = angle_input(theta), angle_input(phi)
-        self.epsilon = epsilon
         exp_eps = torch.exp(-2 * epsilon)
-        self.amp_cutoff = exp_eps.new_tensor(threshold)
         # Only the discrete grid size is detached. The weights and peak locations retain gradients.
         z_max = math.ceil(math.sqrt(-4 * math.log(threshold) / (math.pi * math.tanh(eps))))
         coords = torch.arange(-z_max, z_max + 1, dtype=exp_eps.dtype, device=epsilon.device)
@@ -1589,7 +1628,7 @@ class GKPStateBosonic(BosonicState):
         weights = coefficients[row, col] * envelope
         # Only angular derivatives can survive at a zero of a logical coefficient.
         trainable = any(isinstance(a, torch.Tensor) and _has_derivative(a) for a in (theta, phi))
-        filt = (envelope if trainable else weights.abs()) > self.amp_cutoff
+        filt = (envelope if trainable else weights.abs()) > exp_eps.new_tensor(threshold)
         weights = weights[filt] + 0j
         weights /= torch.sum(weights)
         means = means[filt]
@@ -1601,9 +1640,7 @@ class GKPStateBosonic(BosonicState):
             * (1 - exp_eps)
             / (1 + exp_eps)
         )
-        state = [covs, means, weights]
-        super().__init__(state, nmode, cutoff)
-        self._normalized_source = True
+        super().__init__([covs, means, weights], eps, threshold, cutoff)
 
     @staticmethod
     def _lattice_coefficients(theta: Any, phi: Any, envelope: torch.Tensor) -> torch.Tensor:
@@ -1636,7 +1673,7 @@ class GKPStateBosonic(BosonicState):
         )
 
 
-class QunaughtStateBosonic(BosonicState):
+class QunaughtStateBosonic(_GridStateBosonic):
     r"""Finite-energy qunaught represented as a signed sum of Gaussians.
 
     Its peaks are spaced by :math:`\sqrt{2\pi}` in both quadratures for :math:`\hbar=1`.
@@ -1669,8 +1706,7 @@ class QunaughtStateBosonic(BosonicState):
         scale = (torch.pi * dqp.hbar) ** 0.5 / dqp.kappa * decay / (1 + decay.square())
         means = points[filt] * scale + 0j
         covs = torch.eye(2, dtype=tanh.dtype, device=tanh.device) * dqp.hbar / (4 * dqp.kappa**2) * tanh
-        super().__init__([covs, means, weights], 1, cutoff)
-        self._normalized_source = True
+        super().__init__([covs, means, weights], eps, amp_cutoff, cutoff)
 
 
 class FockStateBosonic(BosonicState):
@@ -1846,6 +1882,26 @@ def combine_tensors(tensors: list[torch.Tensor], ndim_ds: int = 2) -> torch.Tens
     return result.view(-1, size_h, size_w)
 
 
+def _bosonic_dtype(states: Sequence[BosonicState]) -> torch.dtype:
+    """Match covariance and mean precision before combining independent sources."""
+    dtype = states[0].cov.dtype
+    for state in states:
+        for tensor in (state.cov, state.mean, state.weight):
+            dtype = torch.promote_types(dtype, tensor.dtype)
+    return dtype
+
+
+def _bosonic_field_dtypes(states: Sequence[BosonicState]) -> tuple[torch.dtype, torch.dtype, torch.dtype]:
+    """Match precision across fields while keeping each all-real field real."""
+    dtype = _bosonic_dtype(states)
+    real = dtype.to_real()
+    return (
+        dtype if any(s.cov.is_complex() for s in states) else real,
+        dtype if any(s.mean.is_complex() for s in states) else real,
+        dtype if any(s.weight.is_complex() for s in states) else real,
+    )
+
+
 def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None) -> BosonicState:
     """Combine multiple Bosonic states into a single state.
 
@@ -1859,10 +1915,15 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     nmode = 0
     if cutoff is None:
         cutoff = states[0].cutoff
+    cov_dtype, mean_dtype, weight_dtype = _bosonic_field_dtypes(states)
+    shared_cov = all(state.cov.shape[1] == 1 for state in states)
+    shared_weight = all(state.weight.shape[0] == 1 for state in states)
     for state in states:
-        covs.append(xxpp_to_xpxp(state.cov))
-        means.append(xxpp_to_xpxp(state.mean))
-        weights.append(state.weight)
+        # Each Cartesian product must follow the weight order, even with a shared factor.
+        cov, mean, weight = align_shape(state.cov, state.mean, state.weight)
+        covs.append(xxpp_to_xpxp(state.cov if shared_cov else cov).to(cov_dtype))
+        means.append(xxpp_to_xpxp(mean.to(mean_dtype)))
+        weights.append((state.weight if shared_weight else weight).to(weight_dtype))
         nmode += state.nmode
     cov = xpxp_to_xxpp(vmap(combine_tensors)(covs))
     mean = xpxp_to_xxpp(vmap(combine_tensors)(means, ndim_ds=1))
