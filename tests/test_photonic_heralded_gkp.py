@@ -458,7 +458,7 @@ def test_target_has_definite_parity(squeezing_db):
 @one_unit
 def test_even_target_is_logical_zero():
     cir = dq.HeraldedGKP(2, [4], epsilon=0.1, cutoff=9)
-    expected = dqp.GKPState(0, 0, epsilon=0.1, cutoff=9, backend='bargmann')
+    expected = dqp.GKPStateBargmann(0, 0, epsilon=0.1, cutoff=9)
     assert cir.target.cutoff == 9
     for actual, reference in zip(cir.target.buffers(), expected.buffers(), strict=True):
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -567,7 +567,7 @@ def test_invalid_data_shape(shape):
 def test_invalid_states():
     cir = dq.HeraldedGKP(3, [1, 1])
     with pytest.raises(TypeError, match='BargmannState'):
-        cir.evaluate(dqp.GKPState(0, 0))
+        cir.evaluate(dqp.GKPStateBosonic(0, 0))
     with pytest.raises(ValueError, match='single mode'):
         cir.evaluate(dqp.BargmannState('vac', nmode=2))
     state = dqp.BargmannState('vac')

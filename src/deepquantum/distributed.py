@@ -8,7 +8,7 @@ import torch.distributed as dist
 
 from .bitmath import all_bits_are_one, flip_bit, flip_bits, get_bit, get_bit_mask, log_base2
 from .communication import comm_exchange_arrays, comm_get_world_size
-from .qmath import block_sample, evolve_state, measure
+from .qmath import block_sample, decimal_to_list, evolve_state, list_to_decimal, measure
 from .state import DistributedQubitState
 from .utils import _matmul
 
@@ -223,6 +223,96 @@ def dist_many_targ_gate(
     return state
 
 
+def _local_marginal(amps: torch.Tensor, traced: list[int]) -> torch.Tensor:
+    """Sum squared amplitudes over the unobserved local axes."""
+    if len(traced) == amps.ndim and amps.is_contiguous() and not amps.is_conj() and amps.numel() >= 256:
+        # For a rank-only measurement we need one number. Short reductions
+        # avoid both a shard-sized probability tensor and the accumulation
+        # error of a single very long float32 norm.
+        flat = torch.view_as_real(amps).view(-1) if amps.is_complex() else amps.view(-1)
+        end = flat.numel() // 256 * 256
+        blocks = torch.linalg.vector_norm(flat[:end].view(-1, 256), dim=-1)
+        mass = blocks.square_().sum()
+        if end < flat.numel():
+            mass += flat[end:].square().sum()
+        return mass
+    probs = amps.real.square()
+    if amps.is_complex():
+        probs.addcmul_(amps.imag, amps.imag)
+    return probs.sum(traced) if traced else probs
+
+
+def _sample_shards(
+    state: 'DistributedQubitState | DistributedFockState',
+    wires: list[int],
+    shots: int,
+    with_prob: bool,
+    block_size: int,
+    *,
+    nglobal: int,
+    nlocal: int,
+    cutoff: int,
+) -> tuple[Counter, torch.Tensor | None]:
+    """Sample integer outcomes in sorted wire order without exchanging amplitudes.
+
+    Only rank zero returns counts. Its optional probability vector follows the
+    insertion order of the counts, including contributions from unsampled ranks.
+    """
+    # The leading digits of a basis index are fixed by the rank. Project them
+    # onto the requested wires and trace out only the unrequested local axes.
+    amps = state.amps.detach().reshape([cutoff] * nlocal)
+    digits = decimal_to_list(state.rank, cutoff, nglobal)
+    prefix = [digits[i] for i in wires if i < nglobal]
+    traced = [i for i in range(nlocal) if i + nglobal not in wires]
+    probs = _local_marginal(amps, traced).reshape(-1)
+    offset = list_to_decimal(prefix, cutoff) * probs.numel()
+
+    values = None
+    if len(wires) <= nlocal or len(prefix) == len(wires):
+        # The marginal fits in a single real shard or a table of rank weights.
+        if prefix:
+            table = probs.new_zeros(cutoff ** len(wires))
+            table[offset : offset + probs.numel()] = probs
+            probs = table
+        dist.reduce(probs, dst=0)
+        if state.rank != 0:
+            return Counter(), None
+        counts = Counter(block_sample(probs, shots, block_size))
+        if with_prob:
+            values = probs[list(counts)]
+    else:
+        # Sample the rank first, then its conditional distribution. Each shot
+        # belongs to exactly one rank, so combining indices needs no full table.
+        masses = probs.new_empty(state.world_size)
+        dist.all_gather_into_tensor(masses, probs.sum().reshape(1))
+        if state.rank == 0:
+            ranks = torch.multinomial(masses, shots, replacement=True)
+        else:
+            ranks = masses.new_empty(shots, dtype=torch.long)
+        dist.broadcast(ranks, src=0)
+        mine = ranks == state.rank
+        nshot = int(mine.sum())
+        indices = ranks.zero_()
+        if nshot:
+            samples = block_sample(probs, nshot, block_size)
+            indices[mine] = indices.new_tensor(samples) + offset
+        if not with_prob:
+            dist.reduce(indices, dst=0)
+            counts = Counter(indices.tolist()) if state.rank == 0 else Counter()
+            return counts, None
+        # Different ranks can share a measured prefix. Sum their probabilities
+        # for each distinct outcome, including ranks that drew no shots.
+        dist.all_reduce(indices)
+        counts = Counter(indices.tolist())
+        keys = indices.new_tensor(list(counts)) - offset
+        valid = (keys >= 0) & (keys < probs.numel())
+        values = probs[keys.clamp(0, probs.numel() - 1)].masked_fill_(~valid, 0)
+        dist.reduce(values, dst=0)
+        if state.rank != 0:
+            return Counter(), None
+    return counts, values
+
+
 def measure_dist(
     state: DistributedQubitState,
     shots: int = 1024,
@@ -233,98 +323,24 @@ def measure_dist(
     """Measure a distributed state vector."""
     if state.world_size == 1:
         return measure(state.amps, shots, with_prob, wires, False, block_size)
-    else:
-        nqubit_local = state.log_num_amps_per_node
-        nqubit_global = state.log_num_nodes
-        if isinstance(wires, int):
-            wires = [wires]
-        num_bits = len(wires) if wires else state.nqubit
-        if wires is not None:
-            wires = sorted(wires)
-            targets = [state.nqubit - wire - 1 for wire in wires]
-            pm_shape = list(range(nqubit_local))
-            swaps = []
-            if num_bits <= nqubit_local:  # All targets move to local qubits
-                if max(targets) >= nqubit_local:
-                    targets_new = get_local_targets(targets, nqubit_local)
-                    for i in range(num_bits):
-                        if targets_new[i] != targets[i]:
-                            dist_swap_gate(state, targets[i], targets_new[i])
-                            swaps.append((targets[i], targets_new[i]))
-                    wires_local = [nqubit_local - target - 1 for target in targets_new]
-                else:
-                    wires_local = [nqubit_local - target - 1 for target in targets]
-                for w in wires_local:
-                    pm_shape.remove(w)
-                pm_shape = wires_local + pm_shape
-                probs = (torch.abs(state.amps) ** 2).reshape([2] * nqubit_local)
-                probs = probs.permute(pm_shape).reshape([2] * num_bits + [-1]).sum(-1).reshape(-1)
-                # Sampling must leave the state's original wire ordering intact.
-                for target1, target2 in reversed(swaps):
-                    dist_swap_gate(state, target1, target2)
-                dist.all_reduce(probs, dist.ReduceOp.SUM)
-                if state.rank == 0:
-                    samples = Counter(block_sample(probs, shots, block_size))
-                    results = {bin(key)[2:].zfill(num_bits): value for key, value in samples.items()}
-                    if with_prob:
-                        for k in results:
-                            index = int(k, 2)
-                            results[k] = results[k], probs[index].item()
-                    return results
-                return {}
-            else:  # All targets are sorted, then move to global qubits
-                targets_sort = sorted(targets, reverse=True)
-                wires_local = []
-                for i, target in enumerate(targets_sort):
-                    if i < nqubit_global:
-                        target_new = state.nqubit - i - 1
-                        if target_new != target:
-                            dist_swap_gate(state, target, target_new)
-                            swaps.append((target, target_new))
-                    else:
-                        wires_local.append(nqubit_local - target - 1)
-                for w in wires_local:
-                    pm_shape.remove(w)
-                pm_shape = wires_local + pm_shape
-                probs = (torch.abs(state.amps) ** 2).reshape([2] * nqubit_local)
-                probs = probs.permute(pm_shape).reshape([2] * len(wires_local) + [-1]).sum(-1).reshape(-1)
-                for target1, target2 in reversed(swaps):
-                    dist_swap_gate(state, target1, target2)
-        else:
-            probs = torch.abs(state.amps) ** 2
-        probs_rank = probs.new_empty(state.world_size)
-        dist.all_gather_into_tensor(probs_rank, probs.sum().unsqueeze(0))
-        if num_bits < nqubit_global:
-            # Unmeasured rank bits must be marginalized before sampling.
-            probs_rank = probs_rank.reshape(2**num_bits, -1).sum(-1)
-            if state.rank == 0:
-                samples = Counter(block_sample(probs_rank, shots, block_size))
-                results = {bin(key)[2:].zfill(num_bits): value for key, value in samples.items()}
-                if with_prob:
-                    for k in results:
-                        results[k] = results[k], probs_rank[int(k, 2)].item()
-                return results
-            return {}
-        blocks = torch.multinomial(probs_rank, shots, replacement=True)
-        dist.broadcast(blocks, src=0)
-        block_dict = Counter(blocks.cpu().numpy())
-        key_offset = state.rank << (num_bits - nqubit_global)
-        if state.rank in block_dict:
-            samples = Counter(block_sample(probs, block_dict[state.rank], block_size))
-            results = {key + key_offset: value for key, value in samples.items()}
-        else:
-            results = {}
-        if with_prob:
-            for k in results:
-                index = k - key_offset
-                results[k] = results[k], probs[index].item()
-        results_lst = [None] * state.world_size
-        dist.all_gather_object(results_lst, results)
-        if state.rank == 0:
-            results = {bin(key)[2:].zfill(num_bits): value for r in results_lst for key, value in r.items()}
-            return results
-        else:
-            return {}
+    if isinstance(wires, int):
+        wires = [wires]
+    wires = sorted(wires) if wires else list(range(state.nqubit))
+    counts, probs = _sample_shards(
+        state,
+        wires,
+        shots,
+        with_prob,
+        block_size,
+        nglobal=state.log_num_nodes,
+        nlocal=state.log_num_amps_per_node,
+        cutoff=2,
+    )
+    values = probs.tolist() if probs is not None else None
+    return {
+        bin(key)[2:].zfill(len(wires)): (count, values[i]) if values is not None else count
+        for i, (key, count) in enumerate(counts.items())
+    }
 
 
 def inner_product_dist(bra: DistributedQubitState, ket: DistributedQubitState) -> torch.Tensor:

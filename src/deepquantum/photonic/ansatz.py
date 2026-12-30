@@ -24,7 +24,7 @@ from .gate import Barrier
 from .gradient import _loss_readout
 from .operation import Channel
 from .qmath import quadrature_to_ladder, sort_dict_fock_basis, takagi
-from .state import BargmannState, FockState, GKPState, GaussianState, _check_grid_params, _grid_ket
+from .state import BargmannState, FockState, GKPStateBargmann, GaussianState, _check_grid_params, _grid_ket
 
 
 def _clements_layout(nmode: int) -> list[tuple[int, int]]:
@@ -205,7 +205,7 @@ class HeraldedGKP(QumodeCircuit):
     Args:
         nmode: The number of modes, at least 2.
         photons: The photon numbers to detect on modes ``0`` to ``nmode - 2``.
-        epsilon: The finite energy damping parameter of the target state, as in ``GKPState``.
+        epsilon: The finite energy damping parameter of the target state, as in ``GKPStateBargmann``.
             It does not affect the circuit. A squeezing of ``s`` dB corresponds to
             ``math.atanh(10 ** (-s / 10))``. Default: 0.05 (about 13 dB)
         cutoff: The Fock space truncation for readout. It does not truncate the simulation. Default: ``None``
@@ -253,7 +253,7 @@ class HeraldedGKP(QumodeCircuit):
             raise ValueError('photons must be a sequence of integers') from exc
         if len(counts) != nmode - 1 or min(counts) < 0:
             raise ValueError(f'photons must contain {nmode - 1} nonnegative integers, one for each mode but the last')
-        _check_grid_params(epsilon, 0.5)
+        _check_grid_params(epsilon, 0.5, 'env_cutoff')
         super().__init__(nmode=nmode, init_state='vac', cutoff=cutoff, backend='gaussian', name='HeraldedGKP')
         self.photons = counts
         self.epsilon = epsilon
@@ -298,11 +298,11 @@ class HeraldedGKP(QumodeCircuit):
     def target(self) -> BargmannState:
         """Get the finite-energy GKP ket with the parity of the detected photon number."""
         if sum(self.photons) % 2 == 0:
-            return GKPState(0, 0, epsilon=self.epsilon, cutoff=self.cutoff, backend='bargmann')
+            return GKPStateBargmann(0, 0, epsilon=self.epsilon, cutoff=self.cutoff)
         # Displace the ideal lattice before damping. The peaks of |1> at odd multiples of sqrt(pi) then
         # alternate in sign, and the damped state keeps its odd parity.
         amplitudes = torch.tensor([0, 1, 0, -1], dtype=torch.cdouble)
-        return _grid_ket(math.pi**0.5, amplitudes, self.epsilon, 1e-4, self.cutoff)
+        return BargmannState(_grid_ket(math.pi**0.5, amplitudes, self.epsilon, 1e-4), cutoff=self.cutoff)
 
     def forward(self, data: torch.Tensor | None = None, state: Any = None, *args: Any, **kwargs: Any) -> Any:
         """Run the circuit and return the Gaussian state ``[cov, mean]`` of all modes before detection.
