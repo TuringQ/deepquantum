@@ -24,7 +24,7 @@ from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_d
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
 from .bargmann import _total_photon_probabilities
-from .channel import DisplacementChannel, OPA, PhotonLoss
+from .channel import DisplacementChannel, OPA, PhotonLoss, _CalibratedLossChannel
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
 from .draw import DrawCircuit
@@ -443,6 +443,26 @@ class QumodeCircuit(Operation):
         for key, value in rhs._ntau_dict.items():
             cir._ntau_dict[key].extend(value)
         return cir
+
+    def _prepare_double(self) -> list[torch.Tensor]:
+        """Evaluate the preparation in FP64 without changing global TF32 settings."""
+        overrides, promoted = {}, {}
+        seen = set()
+        for path, module in self.named_modules():
+            # add(..., wires=...) shallow-copies gates. Swapping a shared registry
+            # twice would restore the temporary tensor instead of the original one.
+            for fields in (module._parameters, module._buffers):
+                if id(fields) in seen:
+                    continue
+                seen.add(id(fields))
+                for name, t in fields.items():
+                    if t is not None and t.dtype in (torch.float32, torch.complex64):
+                        if t not in promoted:
+                            promoted[t] = t.cdouble() if t.is_complex() else t.double()
+                        if name == 'loss_theta' and isinstance(module, _CalibratedLossChannel):
+                            module._restore_full_loss(promoted[t], t == torch.pi)
+                        overrides[f'{path}.{name}' if path else name] = promoted[t]
+        return torch.func.functional_call(self, overrides, (), tie_weights=False)
 
     @_record_loss_fields
     def forward(

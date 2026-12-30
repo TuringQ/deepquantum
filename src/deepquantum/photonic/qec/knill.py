@@ -9,25 +9,29 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 import deepquantum.photonic as dqp
 
-from .._bosonic import (
-    _BLOCK_SIZE,
-    _check_conditional_moments,
-    _check_marginals,
-    _check_size,
-    _prepare_terms,
-    _validate_budget,
-    _weight_roundoff,
-)
 from ..circuit import QumodeCircuit
 from ..measurement import Generaldyne
 from ..moments import gaussian_marginal
 from ..state import BosonicState
-from ._input import _JointInput, _MAX_AMP_CUTOFF, _joint_input
+from ..utils import _check_bosonic_size, _validate_budget
+from .bosonic import (
+    _BLOCK_SIZE,
+    _JointInput,
+    _MAX_AMP_CUTOFF,
+    _check_conditional_moments,
+    _check_marginals,
+    _check_wires,
+    _joint_input,
+    _prepare_terms,
+    _weight_roundoff,
+)
 from .gkp import _check_calibration, _decode_grid
 
 
 class KnillMeasurementError(ValueError):
     """A failed Knill round with the Bell readings obtained before the failure.
+
+    A failed numerical check can indicate insufficient precision during preparation or measurement.
 
     Attributes:
         raw_samples: Detached snapshot of the unscaled readings, either ``[q]`` or ``[q, p]``.
@@ -203,10 +207,11 @@ class KnillGKP(nn.Module):
     Large input displacements can require double precision. CUDA inputs also
     use double precision for circuit execution and measurement when TF32
     matrix multiplication is enabled. Knill retains the input precision
-    when it promotes an FP32 preparation internally. For mixed inputs,
-    keep the covariance in its original dtype or use double precision
-    from construction. Casting an already rounded covariance to double
-    before calling Knill can expose an uncertainty violation.
+    when it promotes an FP32 preparation internally. Near the uncertainty
+    bound, insufficient precision during preparation or measurement can
+    prevent reliable validation of a physical covariance. Keep the original
+    covariance dtype or use double precision from preparation. Converting
+    an already rounded covariance to double cannot recover lost precision.
 
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes
@@ -251,10 +256,7 @@ class KnillGKP(nn.Module):
         self._covariance_units = WeakTensorKeyDictionary()
 
     def _configuration(self) -> tuple[int, int, int, str]:
-        # Public settings can change between calls. Validate before consuming a sample.
-        wires = self.data_wire, self.bell_wire, self.output_wire
-        if any(type(w) is not int or w < 0 for w in wires) or len(set(wires)) != 3:
-            raise ValueError('Knill wires must be three distinct nonnegative integers')
+        wires = _check_wires(self.data_wire, self.bell_wire, self.output_wire)
         recovery = self.recovery
         if not isinstance(recovery, str) or recovery not in ('frame', 'active'):
             raise ValueError("recovery must be 'frame' or 'active'")
@@ -323,7 +325,7 @@ class KnillGKP(nn.Module):
             if state.cov.device.type == 'mps':
                 raise ValueError('This Knill measurement requires a device with float64 support')
             dtype = torch.cdouble
-            _check_size(n, state.weight.shape[1], dtype, self.max_bytes, sampling=samples is None)
+            _check_bosonic_size(n, state.weight.shape[1], dtype, self.max_bytes, sampling=samples is None)
         joint = _prepare_terms(state, dtype)
         # Signed GKP components must give a resolvable positive trace before sampling.
         total = joint[2].detach().sum()

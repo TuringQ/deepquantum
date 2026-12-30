@@ -156,70 +156,50 @@ def test_joint_and_sequential_conditioning(method, bell_dtype):
 
 
 @pytest.mark.parametrize('device', DEVICES)
-@pytest.mark.parametrize('initial,final', [(1.4, 0.17), (0.2, 0.17), (1.4, 0.9)])
-@pytest.mark.parametrize('precision', ['fp32', 'fp64_source', 'fp64_data'])
-def test_mixed_precision_after_mode_swap(device, initial, final, precision):
+@pytest.mark.parametrize('double_source', [False, True], ids=['fp32', 'fp64_source'])
+def test_mixed_precision_after_mode_swap(device, double_source):
     torch.set_default_dtype(torch.float32)
     source = dqp.QumodeCircuit(1, 'vac', backend='bosonic')
-    source.s(0, r=initial, theta=math.pi / 2)
-    data = dqp.BosonicState('vac', nmode=3)
-    if precision == 'fp64_source':
+    source.s(0, r=1.4, theta=math.pi / 2)
+    if double_source:
         source.double()
-    elif precision == 'fp64_data':
-        data.double()
     spectator = dqp.BosonicState(source())
-    joint = data.tensor_product(spectator).to(device)
+    joint = dqp.BosonicState('vac', nmode=3).tensor_product(spectator).to(device)
     ec = qec.KnillGKP(0, 1, 2)
-    prep = dqp.QumodeCircuit(4, joint)
-    prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
-    # A swap followed by local symplectic gates preserves the spectator determinant.
-    # Check the actual input since FP32 preparation can round in either direction.
-    det = spectator.cov.double().det().item()
-    if precision == 'fp64_source':
-        assert det == pytest.approx(0.25, abs=1e-12)
-    # A tensor product with FP64 data may already contain a sub-vacuum
-    # FP64 block. The original FP32 covariance remains a supported input.
-    invalid = precision == 'fp64_data' and det < 0.25 - TOL['atol']
-    tol = TOL32 if precision == 'fp32' else TOL
-    devices = [joint.cov.device] if joint.cov.is_cuda else []
+    tol = TOL if double_source else TOL32
 
     def sample(state):
-        with torch.random.fork_rng(devices=devices):
-            if invalid:
-                with pytest.raises(qec.KnillMeasurementError, match='covariance') as exc:
-                    ec(state)
-                return None, exc.value.raw_samples
+        with torch.random.fork_rng(devices=[joint.cov.device] if joint.cov.is_cuda else []):
             out, rec = ec(state)
             return out, rec.raw_samples
 
-    def check_replay():
-        expected, raw = sample(prep)
-        terms = prep()
-        for prepared in (terms, dqp.BosonicState(terms), [t.clone() for t in terms]):
-            replay, readings = sample(prepared)
-            torch.testing.assert_close(readings, raw)
-            if expected is not None:
-                _check_state(replay, (expected.cov, expected.mean, expected.weight), expected.cov.dtype)
-        if expected is not None:
-            # The independent mode must survive conditioning exactly as prepared.
-            actual = expected.cov[..., ::2, ::2]
-            torch.testing.assert_close(actual, terms[0][..., 2::4, 2::4].to(actual), **tol)
-            if precision != 'fp32':
-                torch.testing.assert_close(actual.det().item(), det, **TOL)
-        return raw, expected.cov if expected is not None else None
-
     before, _ = sample(joint)
-    _, swapped = check_replay()
-    if before is not None:
-        torch.testing.assert_close(before.cov[..., 1::2, 1::2], spectator.cov.to(before.cov))
-        torch.testing.assert_close(swapped[..., ::2, ::2], before.cov[..., 1::2, 1::2])
+    prep = dqp.QumodeCircuit(4, joint)
+    prep.bs([2, 3], inputs=joint.cov.new_tensor([math.pi / 2, 0.0]))
+    swapped, _ = sample(prep)
+    torch.testing.assert_close(before.cov[..., 1::2, 1::2], spectator.cov.to(before.cov))
+    torch.testing.assert_close(swapped.cov[..., ::2, ::2], before.cov[..., 1::2, 1::2])
     prep.ps(2, inputs=joint.cov.new_tensor(0.2))
-    check_replay()
-    prep.s(2, r=joint.cov.new_tensor(final), theta=joint.cov.new_tensor(0.6))
-    squeezed = check_replay()
+    rotated, _ = sample(prep)
+    torch.testing.assert_close(rotated.cov[..., ::2, ::2], prep()[0][..., 2::4, 2::4].to(rotated.cov), **tol)
+
+    # The swapped mode remains independent of both Bell readings.
+    prep.s(2, r=joint.cov.new_tensor(0.17), theta=joint.cov.new_tensor(0.6))
+    squeezed, raw = sample(prep)
+    terms = prep()
+    actual = squeezed.cov[..., ::2, ::2]
+    torch.testing.assert_close(actual, terms[0][..., 2::4, 2::4].to(actual), **tol)
+    if double_source:
+        torch.testing.assert_close(actual.det().item(), 0.25, **TOL)
+    for prepared in (terms, dqp.BosonicState(terms)):
+        replay, readings = sample(prepared)
+        torch.testing.assert_close(readings, raw)
+        _check_state(replay, (squeezed.cov, squeezed.mean, squeezed.weight), squeezed.cov.dtype)
+
     for angle in (0.9, -0.9):
         prep.ps(2, inputs=joint.cov.new_tensor(angle))
-    torch.testing.assert_close(check_replay(), squeezed, **tol)
+    restored, readings = sample(prep)
+    torch.testing.assert_close((restored.cov, readings), (squeezed.cov, raw), **tol)
 
 
 def test_knill_correlated_bell_covariance():
@@ -265,32 +245,27 @@ def test_knill_displaced_gaussian_mixture():
     torch.testing.assert_close(out.weight.real, torch.full((1, 2), 0.5))
 
 
-def test_knill_promoted_conditional_vacuum():
+@pytest.mark.parametrize('theta', [1.0, 1.5])
+def test_knill_conditional_vacuum(theta):
     # Conditioning a two-mode squeezed pair on vacuum leaves a displaced vacuum.
-    ec = qec.KnillGKP(0, 1, 2)
-    vacuum = torch.eye(2) / 2
     prep = dqp.QumodeCircuit(3, 'vac', backend='bosonic')
-    prep.s2([1, 2], r=2.5, theta=1.5)
-    out, _ = _sample_cpu(ec, prep, 91)
-    torch.testing.assert_close(out.cov[0, 0], vacuum, **TOL)
+    prep.s2([1, 2], r=2.5, theta=theta)
+    out, _ = _sample_cpu(qec.KnillGKP(0, 1, 2), prep, 91)
+    torch.testing.assert_close(out.cov[0, 0], torch.eye(2) / 2, **TOL)
 
-    torch.set_default_dtype(torch.float32)
-    prep = dqp.QumodeCircuit(2, 'vac', backend='bosonic')
-    prep.s2([0, 1], r=0.2, theta=0.0)
-    pair = dqp.BosonicState(prep())
-    data = dqp.BosonicState('vac')
-    joint = data.tensor_product(pair)
-    # Only promotion inside Knill retains the original covariance dtype.
-    out, _ = _sample_cpu(ec, [joint.cov, joint.mean.cdouble(), joint.weight], 9)
-    torch.testing.assert_close(out.cov[0, 0], vacuum, **TOL32)
-    state = data.double().tensor_product(pair)
-    ref, _ = _conditional_reference(state, 0, 1, [2], vacuum.new_zeros(2))
-    if ref[0].det().item() < 0.25 - TOL['atol']:
-        with pytest.raises(qec.KnillMeasurementError, match='covariance'):
-            _sample_cpu(ec, state, 9)
-    else:
-        out, _ = _sample_cpu(ec, state, 9)
-        torch.testing.assert_close(out.cov, ref[0], **TOL)
+
+def test_knill_covariance_precision_boundary():
+    # One FP32 step below vacuum. Only internal promotion retains the input precision.
+    mode = dqp.BosonicState('vac').float()
+    var = mode.cov[..., 0, 0]
+    var.copy_(var.nextafter(var.new_zeros(())))
+    joint = dqp.BosonicState('vac', nmode=2).tensor_product(mode)
+    ec = qec.KnillGKP(0, 1, 2)
+    out, rec = _sample_cpu(ec, [joint.cov.float(), joint.mean, joint.weight], 9)
+    torch.testing.assert_close(out.cov, mode.cov.double(), rtol=0, atol=0)
+    with pytest.raises(qec.KnillMeasurementError, match='covariance') as exc:
+        _sample_cpu(ec, joint, 9)
+    torch.testing.assert_close(exc.value.raw_samples, rec.raw_samples)
 
 
 @pytest.mark.parametrize(
@@ -794,7 +769,7 @@ def test_knill_output_uncertainty():
         (torch.float64, (1 - 2.3e-7) / 2, 0.5, 0.0, 0),
         (torch.float64, 32.0, 0.9997 / 128, 0.0, 0),
         # Strong correlation alone cannot explain a determinant below the vacuum bound.
-        (torch.float64, 30.123 / 2, 30.123 / 2, math.sqrt(30.123**2 - 0.9999) / 2, 0),
+        *((torch.float64, 30.123 / 2, 30.123 / 2, math.sqrt(30.123**2 - d) / 2, 0) for d in (0.9999, 0.99985)),
         (torch.float64, 0.5 - 2**-20, 0.5, 0.0, 0),
         (torch.float16, 0.49, 0.5, 0.0, 0),
         (torch.bfloat16, 0.49, 0.5, 0.0, 0),

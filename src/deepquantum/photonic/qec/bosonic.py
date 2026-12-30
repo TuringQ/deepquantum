@@ -1,46 +1,97 @@
-"""Opt-in checks for single-batch Bosonic products and conditional states."""
+"""Bosonic input preparation and numerical checks for single-round GKP correction."""
 
 import math
-import sys
 from fractions import Fraction
+from itertools import chain
 
 import torch
 from torch.nn import functional
+from torch.utils.weak import WeakTensorKeyDictionary
 
 import deepquantum.photonic as dqp
 
-from .moments import gaussian_marginal
-from .state import BosonicState, GKPStateBosonic, QunaughtStateBosonic, _bosonic_dtype
+from ..circuit import QumodeCircuit
+from ..moments import gaussian_marginal
+from ..state import BosonicState, GKPStateBosonic, QunaughtStateBosonic, _bosonic_dtype
+from ..utils import _check_bosonic_size, _uses_tf32
 
 _BLOCK_SIZE = 65_536
 _PROBABILITY_TOL = 1e-5
+_MAX_AMP_CUTOFF = 1e-5
+_JointInput = QumodeCircuit | BosonicState | list[torch.Tensor]
 
 
-def _uses_tf32(device: torch.device) -> bool:
-    """Autocast and CUDA's float32 matmul precision are independent."""
-    if device.type != 'cuda':
-        return False
-    matmul = torch.backends.cuda.matmul
-    if hasattr(matmul, 'fp32_precision'):
-        return matmul.fp32_precision == 'tf32'
-    return matmul.allow_tf32
+def _check_wires(data: int, first: int, second: int) -> tuple[int, int, int]:
+    """Validate mutable wire settings before preparing the input or sampling."""
+    wires = data, first, second
+    if any(not isinstance(w, int) or isinstance(w, bool) or w < 0 for w in wires) or len(set(wires)) != 3:
+        raise ValueError('GKP wires must be three distinct nonnegative integers')
+    return wires
 
 
-def _validate_budget(max_bytes: int | None) -> None:
-    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
-        raise ValueError('max_bytes must be a positive integer or None')
-
-
-def _check_size(nmode: int, nterms: int, dtype: torch.dtype, max_bytes: int | None, *, sampling: bool = True) -> None:
-    """Bound one expanded [real cov, complex mean, complex weight] triple before allocation."""
-    if sampling and nterms > 2**24:
-        raise ValueError(f'Bosonic sampling received {nterms} terms, exceeding the native limit of {2**24}')
-    _validate_budget(max_bytes)
-    dim = 2 * nmode
-    size = nterms * (dim**2 + 2 * dim + 2) * (torch.finfo(dtype).bits // 8)
-    limit = sys.maxsize if max_bytes is None else min(max_bytes, sys.maxsize)
-    if size > limit:
-        raise MemoryError(f'Bosonic measurement requires {size} bytes for expanded tensors, limit is {limit} bytes')
+def _joint_input(
+    state: _JointInput,
+    last_wire: int,
+    max_bytes: int | None,
+    units_seen: WeakTensorKeyDictionary,
+    *,
+    sampling: bool = True,
+    protect_tf32: bool = False,
+) -> tuple[BosonicState, torch.Tensor, torch.dtype, torch.dtype]:
+    """Return the prepared state, original covariance, working dtype and supplied covariance precision."""
+    if isinstance(state, QumodeCircuit):
+        if state.backend != 'bosonic' or state._with_delay or state._uses_submodes:
+            raise NotImplementedError('Single-round GKP correction requires a spatial Bosonic circuit without delays')
+        if last_wire >= state.nmode:
+            raise ValueError('GKP wire outside the input circuit')
+        input_cov = state.init_state.cov
+    elif isinstance(state, BosonicState):
+        input_cov = state.cov
+    elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
+        input_cov, mean, weight = state
+        if input_cov.ndim not in (2, 3, 4) or weight.ndim not in (1, 2):
+            raise ValueError('Invalid Bosonic covariance or weight rank')
+        dim = input_cov.shape[-1]
+        valid_cov = input_cov.shape[-2] == dim and dim > 0 and dim % 2 == 0
+        valid_m = (mean.ndim in (2, 3, 4) and mean.shape[-2:] == (dim, 1)) or (
+            mean.ndim in (2, 3) and mean.shape[-2:] == (weight.shape[-1], dim)
+        )
+        if not (valid_cov and weight.shape[-1] > 0 and valid_m):
+            raise ValueError('Invalid Bosonic [cov, mean, weight] shape')
+        try:
+            state = BosonicState(state)
+        except (AssertionError, RuntimeError) as exc:
+            raise ValueError('Invalid Bosonic input shape') from exc
+    else:
+        raise TypeError('Expected a Bosonic circuit, BosonicState or [cov, mean, weight]')
+    units = (dqp.hbar, dqp.kappa)
+    previous = units_seen.get(input_cov, units)
+    if not all(math.isclose(a, b, rel_tol=1e-14) for a, b in zip(previous, units, strict=True)):
+        raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
+    promoted_fp32 = False
+    if isinstance(state, QumodeCircuit):
+        sources = [s for s in state.sources.values() if isinstance(s, BosonicState)]
+        for source in sources:
+            if isinstance(source, (GKPStateBosonic, QunaughtStateBosonic)):
+                _check_grid_source(source, _MAX_AMP_CUTOFF)
+        device = input_cov.device
+        tf32 = protect_tf32 and _uses_tf32(device)
+        controls = chain(state.operators.parameters(), state.operators.buffers())
+        double_gate = (tf32 or max_bytes is not None) and any(
+            x.dtype in (torch.double, torch.cdouble) for x in controls
+        )
+        inputs = [state.init_state, *sources]
+        _check_product(inputs, max_bytes, sampling=sampling, promote=tf32 or double_gate)
+        # Preserve known FP32 precision only when QEC itself promotes the entire preparation.
+        promoted_fp32 = tf32 and not double_gate and all(s.cov.dtype == torch.float32 for s in inputs)
+        # Always run the declared preparation. Correction gates only ever run on separate circuits.
+        with torch.autocast(device.type, enabled=False):
+            prepared = state._prepare_double() if tf32 else state()
+            state = BosonicState(prepared, cutoff=state.cutoff)
+    if last_wire >= state.nmode:
+        raise ValueError('GKP wire outside the input state')
+    dtype = _check_product([state], max_bytes, sampling=sampling, promote=protect_tf32 and _uses_tf32(state.cov.device))
+    return state, input_cov, dtype, torch.float32 if promoted_fp32 else state.cov.dtype
 
 
 def _check_product(states: list[BosonicState], max_bytes: int | None, *, sampling: bool, promote: bool) -> torch.dtype:
@@ -62,7 +113,7 @@ def _check_product(states: list[BosonicState], max_bytes: int | None, *, samplin
             raise ValueError('Expected a real covariance and numeric mean and weight')
     dtype = torch.promote_types(_bosonic_dtype(states), torch.cdouble if promote else torch.cfloat)
     nterms = math.prod(s.weight.shape[1] for s in states)
-    _check_size(states[0].nmode, nterms, dtype, max_bytes, sampling=sampling)
+    _check_bosonic_size(states[0].nmode, nterms, dtype, max_bytes, sampling=sampling)
     return dtype
 
 
@@ -281,10 +332,12 @@ def _check_moments(
     if reference is not None:
         disagreement = abs(det - reference) / max(limit, abs(reference))
         if disagreement > math.sqrt(work_eps) or det / limit < 1 - math.sqrt(eps):
-            raise ValueError('Unresolved conditional covariance. Increase measurement precision')
+            raise ValueError('Cannot reliably resolve the conditional covariance at the current precision')
         det = reference
     if qq <= 0 or pp <= 0 or det / limit < 1 - tol:
-        raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or prepare at higher precision')
+        raise ValueError(
+            'Invalid or numerically unresolved single-mode covariance. Reduce amp_cutoff or prepare at higher precision'
+        )
     return center.real, moment.real
 
 

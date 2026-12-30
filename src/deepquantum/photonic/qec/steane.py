@@ -8,10 +8,10 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 import deepquantum.photonic as dqp
 
-from .._bosonic import _prepare_terms, _validate_budget
 from ..circuit import QumodeCircuit
 from ..state import BosonicState
-from ._input import _JointInput, _joint_input
+from ..utils import _validate_budget
+from .bosonic import _JointInput, _check_wires, _joint_input, _prepare_terms
 from .gkp import DecodeResult, _check_calibration, gkp_decode
 
 
@@ -48,12 +48,9 @@ class SteaneGKP(nn.Module):
         max_bytes: int | None = None,
     ) -> None:
         super().__init__()
-        wires = (data_wire, q_ancilla_wire, p_ancilla_wire)
-        if any(not isinstance(w, int) or isinstance(w, bool) or w < 0 for w in wires) or len(set(wires)) != 3:
-            raise ValueError('Steane wires must be three distinct nonnegative integers')
-        self.data_wire = data_wire
-        self.q_ancilla_wire = q_ancilla_wire
-        self.p_ancilla_wire = p_ancilla_wire
+        self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire = _check_wires(
+            data_wire, q_ancilla_wire, p_ancilla_wire
+        )
         self._spacing = spacing
         _check_calibration(self.spacing, gain)
         self.gain = gain
@@ -102,7 +99,7 @@ class SteaneGKP(nn.Module):
         """
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
-        data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
+        data, aq, ap = _check_wires(self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire)
         state, input_cov, dtype, _ = _joint_input(state, max(data, aq, ap), self.max_bytes, self._covariance_units)
         n = state.nmode
         joint = _prepare_terms(state, dtype)

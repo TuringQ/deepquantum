@@ -451,14 +451,21 @@ def test_steane_round_trip_without_live_tensor_references():
 
 
 def test_steane_invalid_inputs():
-    for wires in [(0, 0, 1), (0, 1, -1), (0, 1, True), (1, 2, 2.5)]:
+    state = dqp.BosonicState('vac', nmode=3)
+    rng = torch.get_rng_state()
+    for wires in [(0, 2, 2), (1, 1, 2), (0, 1, -1), (0, True, 2), (0, 1, 2.0)]:
         with pytest.raises(ValueError, match='wire'):
             qec.SteaneGKP(*wires)
+        ec = qec.SteaneGKP(0, 1, 2)
+        ec.data_wire, ec.q_ancilla_wire, ec.p_ancilla_wire = wires
+        with pytest.raises(ValueError, match='wire'):
+            ec(state)
+
     ec = qec.SteaneGKP(0, 1, 2)
     with pytest.raises(ValueError, match='wire'):
         ec(dqp.BosonicState('vac', nmode=2))
+    assert torch.equal(torch.get_rng_state(), rng)
     with pytest.raises(TypeError, match='Bosonic'):
         ec(dqp.GaussianState('vac', nmode=3))
-    state = dqp.BosonicState('vac', nmode=3)
     with pytest.raises(ValueError, match='single'):
         ec([s.expand(2, *s.shape[1:]) for s in [state.cov, state.mean, state.weight]])
