@@ -22,6 +22,7 @@ from .bargmann import (
     _apply_bargmann,
     _bargmann_derivative,
     _coefficient_capacity,
+    _gaussian_density_kernel,
     _homodyne_moments,
     _moment_generating,
     _photon_number_moments,
@@ -35,7 +36,7 @@ from .bargmann import (
     vacuum_bargmann,
 )
 from .draw import GaussianGraphVisualizer, plot_marginal, plot_wigner
-from .gradient import _loss_readout
+from .gradient import _loss_readout, _merge_fields
 from .moments import (
     first_order_indices,
     moment_powers,
@@ -534,6 +535,16 @@ class BargmannState(nn.Module):
         return state
 
     @property
+    def device(self) -> torch.device:
+        """Device of the Bargmann coefficients."""
+        return self.mat_a.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Complex dtype of the Bargmann coefficients."""
+        return self.mat_a.dtype
+
+    @property
     def polyexp(self) -> BargmannPolyExp:
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes, self._log_scale)
@@ -633,6 +644,35 @@ class BargmannState(nn.Module):
             return self.polyexp._projector()
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes), self._log_scale
 
+    def to_bosonic(self) -> 'BosonicState':
+        """Convert a finite Gaussian sum to Bosonic components, preserving its trace.
+
+        A ket with K Gaussian terms gives K squared components including the coherences.
+        Individual weights and displacements may be complex. Each covariance must be real
+        and positive definite. Kernels with auxiliary derivatives, including a general
+        photon-counted state, have no such termwise conversion.
+        """
+        if self.polyexp.naux:
+            raise ValueError('Cannot convert auxiliary derivatives to a finite sum of Gaussian components.')
+        density, scale = self._density_terms()
+        generating = _moment_generating(density, list(range(self.nmode)), scale)
+        # Sources are ordered (creation, annihilation). Keep complex displacements
+        # for each coherence. Normal ordering removes the vacuum covariance.
+        identity = torch.eye(self.nmode, device=self.device, dtype=self.dtype)
+        transform = torch.cat([torch.cat([identity, identity], -1), torch.cat([1j * identity, -1j * identity], -1)])
+        vacuum = dqp.hbar / (4 * dqp.kappa**2)
+        mean = vacuum**0.5 * (transform @ generating.vec_b.unsqueeze(-1))
+        cov = vacuum * (
+            transform @ generating.mat_a @ transform.mT
+            + torch.eye(2 * self.nmode, device=self.device, dtype=self.dtype)
+        )
+        weight = generating.coeff_c
+        if not bool(torch.isfinite(weight).all() & torch.isfinite(mean).all()):
+            raise ValueError('Bosonic components must be finite. Check the input kernel and precision.')
+        if bool(((weight == 0) & (density.coeff_c != 0)).any()):
+            raise ValueError('A coherence underflowed in Bosonic conversion. Use higher precision.')
+        return BosonicState([_bosonic_covariance(cov), mean, weight], cutoff=self.cutoff)
+
     def tensor_product(self, other: 'BargmannState') -> 'BargmannState':
         """Append independent modes, broadcasting batches and promoting kets when either state is mixed.
 
@@ -657,7 +697,10 @@ class BargmannState(nn.Module):
             order = ket + bra
         if order is not None:
             polyexp = polyexp.reorder(order)
-        return self._new(polyexp, den_mat=first.den_mat)
+        result = self._new(polyexp, den_mat=first.den_mat)
+        if fields := getattr(other, '_loss_fields', None):
+            result._loss_fields = _merge_fields(getattr(self, '_loss_fields', ()), fields)
+        return result
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
         """Permute modes so new mode :math:`i` is old mode ``wires[i]``, reordering both ket and bra variables."""
@@ -1190,6 +1233,20 @@ class BargmannState(nn.Module):
         )
 
 
+def _bosonic_covariance(cov: torch.Tensor) -> torch.Tensor:
+    """Allow roundoff in real symmetric Gaussian components without discarding complex covariances."""
+    real = cov.real
+    vacuum = dqp.hbar / (4 * dqp.kappa**2)
+    tolerance = 100 * torch.finfo(real.dtype).eps * (vacuum + real.abs())
+    valid = torch.isfinite(cov) & ((real - real.mT).abs() <= tolerance)
+    if cov.is_complex():
+        valid = valid & (cov.imag.abs() <= tolerance)
+    symmetric = (real + real.mT) / 2
+    if not bool(valid.all()) or bool(torch.linalg.cholesky_ex(symmetric).info.any()):
+        raise ValueError('Bosonic conversion requires real positive-definite symmetric component covariances.')
+    return symmetric
+
+
 class BosonicState(nn.Module):
     r"""A Bosoncic state of n modes, representing by a linear combination of Gaussian states.
 
@@ -1289,6 +1346,29 @@ class BosonicState(nn.Module):
         """Get the tensor product of two Bosonic states."""
         return combine_bosonic_states([self, state])
 
+    def to_bargmann(self) -> BargmannState:
+        """Convert the stored Gaussian expansion to a Bargmann density kernel without a Fock cutoff.
+
+        Each Gaussian contributes one term, including signed or complex coherences.
+        Covariances must be real, symmetric and positive definite. Means and weights can be complex.
+        This preserves the supplied weights and any approximation already made in the
+        expansion, e.g. the amplitude threshold of a finite GKP sum.
+        """
+        dtype = torch.promote_types(
+            self.cov.real.dtype, torch.promote_types(self.mean.real.dtype, self.weight.real.dtype)
+        )
+        dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+        cov = _bosonic_covariance(self.cov.to(cdtype if self.cov.is_complex() else dtype))
+        mean, weight = self.mean.to(cdtype), self.weight.to(cdtype)
+        batch, nlin = torch.broadcast_shapes(cov.shape[:2], mean.shape[:2], weight.shape)
+        a, b, c = _gaussian_density_kernel(cov, mean)
+        coeff = c * weight
+        if not bool(torch.isfinite(coeff).all()) or bool(((coeff == 0) & (weight != 0)).any()):
+            raise ValueError('Gaussian coefficients exceed the available precision. Use higher precision.')
+        kernel = BargmannPolyExp._from_tensors(a.expand(batch, nlin, -1, -1), b.expand(batch, nlin, -1), coeff)
+        return BargmannState(kernel, den_mat=True, cutoff=self.cutoff)
+
     def wigner(
         self,
         wire: int,
@@ -1361,6 +1441,23 @@ class BosonicState(nn.Module):
         return marginal_vals
 
 
+def _cat_overlap(intensity: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the relative bra phase, coherent overlap and half the cat norm squared."""
+    # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
+    exponent = -2 * intensity
+    overlap = exponent.exp()
+    # Integer parity has an exact real phase, including for floating-point tensors.
+    parity = p.round() if p.is_floating_point() else p
+    phase = 1 - 2 * (parity % 2)
+    if p.is_floating_point():
+        phase = phase * torch.exp(-1j * torch.pi * (p - parity))
+    norm = -exponent.expm1() + (1 + phase.real) * overlap
+    with _validation_values(norm) as (values, _):
+        if (values == 0).any():
+            raise ValueError('An odd cat state requires a nonzero displacement.')
+    return phase, overlap, norm
+
+
 class CatState(BosonicState):
     r"""Single-mode cat state.
 
@@ -1385,25 +1482,14 @@ class CatState(BosonicState):
         r = _as_real_tensor(r)
         theta = _as_real_tensor(theta)
         if not isinstance(p, torch.Tensor):
-            p = torch.tensor(p, dtype=torch.long)
+            p = torch.as_tensor(p, device=r.device)
         alpha = torch.stack([r * theta.cos(), r * theta.sin()])
         covs = torch.eye(2, dtype=alpha.dtype, device=alpha.device) * (dqp.hbar / (4 * dqp.kappa**2))
         cross = torch.stack([alpha[1], -alpha[0]]) * 1j
         axis = alpha + 0j
         means = torch.stack([axis, -axis, cross, -cross]) * (dqp.hbar**0.5 / dqp.kappa)
 
-        # Keep the small difference 1 - exp(-2 |alpha|^2) for an odd cat.
-        exponent = -2 * alpha.square().sum(0)
-        overlap = exponent.exp()
-        # Integer parity has an exact real phase, including for floating-point tensors.
-        parity = p.round() if p.is_floating_point() else p
-        phase = 1 - 2 * (parity % 2)
-        if p.is_floating_point():
-            phase = phase * torch.exp(-1j * torch.pi * (p - parity))
-        norm = -exponent.expm1() + (1 + phase.real) * overlap
-        with _validation_values(norm) as (values, _):
-            if (values == 0).any():
-                raise ValueError('An odd cat state requires a nonzero displacement.')
+        phase, overlap, norm = _cat_overlap(alpha.square().sum(0), p)
         # Each diagonal term and its interference partner contribute 1/2 to the real trace.
         interference = 0.5 * overlap * phase / norm + 0j
         diagonal = 0.5 - interference.real + 0j

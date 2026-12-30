@@ -1,5 +1,6 @@
 """Photonic input preparations and coefficients in an orthogonal basis."""
 
+import math
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -10,7 +11,8 @@ import deepquantum.photonic as dqp
 from ..qmath import partial_trace
 from .bargmann import BargmannPolyExp, _gaussian_bargmann
 from .qmath import _normalize_coefficients
-from .state import BargmannState
+from .state import BargmannState, GKPStateBargmann, QunaughtStateBargmann, _cat_overlap
+from .utils import _register_scalar
 
 if TYPE_CHECKING:
     from .hardware import _HardwareRun
@@ -158,6 +160,86 @@ class Submodes(nn.Module):
         This finite-gain intensity mode number approaches the Schmidt number at low gain.
         """
         return self.mean_photon_weights(r).square().sum(-1).reciprocal()
+
+
+class _CatSource(nn.Module):
+    """Build the two coherent components of a Bargmann cat on each pass."""
+
+    def __init__(self, r: Any, theta: Any, p: Any) -> None:
+        super().__init__()
+        for name, value in [('r', r), ('theta', theta), ('p', p)]:
+            if value is None:
+                value = torch.rand(()) * (1 if name == 'r' else 2 * torch.pi)
+            value = torch.as_tensor(value)
+            if value.numel() != 1 or value.is_complex() or not bool(torch.isfinite(value).all()):
+                raise ValueError(f'{name} must be a finite real scalar.')
+            _register_scalar(self, name, value)
+
+    def forward(self, state: BargmannState) -> BargmannState:
+        """Prepare a normalized ket at the circuit precision, keeping trainable controls live."""
+        r, theta, p = (x.to(state.mat_a.real).reshape(()) for x in (self.r, self.theta, self.p))
+        alpha = torch.complex(r * theta.cos(), r * theta.sin())
+        intensity = r.square()
+        phase, _, norm = _cat_overlap(intensity, p)
+        # Normalized coherent components of a weak odd cat cancel to order 1/norm.
+        if bool(norm < math.sqrt(torch.finfo(r.dtype).eps)):
+            raise ValueError(
+                'Cat coherence cancellation exceeds the kernel precision. Use a larger r or higher precision.'
+            )
+        if bool(intensity / 2 >= -math.log(torch.finfo(r.dtype).tiny)):
+            raise ValueError('Cat displacement exceeds the kernel precision. Use a smaller r or higher precision.')
+        c = torch.stack([alpha.new_ones(()), phase.conj()]) * ((-intensity / 2).exp() / (2 * norm).sqrt())
+        b = torch.stack([alpha, -alpha])
+        kernel = BargmannPolyExp._from_tensors(alpha.new_zeros(1, 2, 1, 1), b[None, :, None], c[None])
+        return BargmannState(kernel, cutoff=state.cutoff)
+
+
+class _GridSource(nn.Module):
+    """Rebuild a differentiable grid ket from its controls on each circuit pass."""
+
+    def __init__(self, angles: tuple | None, epsilon: Any, env_cutoff: float | None) -> None:
+        super().__init__()
+        self.options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
+        controls = {'epsilon': epsilon}
+        if angles is not None:
+            controls['theta'], controls['phi'] = angles
+        for name, value in controls.items():
+            if value is None and name != 'epsilon':
+                # Circuit angles are sampled once, including when only damping is trained.
+                value = torch.rand(()) * 2 * torch.pi
+            if not isinstance(value, torch.Tensor):
+                value = torch.as_tensor(value, dtype=torch.double)
+            _register_scalar(self, name, value)
+        # The grid constructors default to double even when their controls are float.
+        self.register_buffer('_precision', torch.ones((), dtype=torch.double), persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> '_GridSource':
+        # Match GKPStateBargmann(...).float(): round the prepared ket, keeping external
+        # controls at their input precision. Optimizer parameters follow normal module casts.
+        controls = [value for name, value in self.named_buffers() if name != '_precision']
+        device = fn(self._precision.new_empty(0, dtype=torch.float)).device
+
+        def convert(value: torch.Tensor) -> torch.Tensor:
+            if device.type == 'mps' and value.dtype == torch.double:
+                return fn(value.float())
+            if any(value is control for control in controls):
+                return value.to(device)
+            return fn(value)
+
+        return super()._apply(convert, recurse)
+
+    def forward(self, state: BargmannState) -> BargmannState:
+        """Prepare a fresh ket with the input state's readout cutoff."""
+        cutoff = state.cutoff
+        device = self._precision.device
+        if device.type == 'mps':
+            device = torch.device('cpu')
+        epsilon = self.epsilon.to(device)
+        if hasattr(self, 'theta'):
+            grid = GKPStateBargmann(self.theta.to(device), self.phi.to(device), epsilon, cutoff=cutoff, **self.options)
+        else:
+            grid = QunaughtStateBargmann(epsilon, cutoff=cutoff, **self.options)
+        return grid.to(self._precision)
 
 
 class ThermalSource(nn.Module):

@@ -35,10 +35,12 @@ def _loss_to_theta(inputs: Any, convention: str) -> torch.Tensor | None:
         return torch.arccos(t**0.5) * 2
 
 
-def _vacuum_loss_coefficients(control: torch.Tensor, *, is_power: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _vacuum_loss_coefficients(
+    control: torch.Tensor, *, is_power: bool, detector: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the signed transmitted field and lost power in the supplied coordinate."""
     if is_power:
-        return _loss_field(control), 1 - control
+        return _loss_field(control, detector=detector), 1 - control
     transmitted, reflected = _coupling_fields(control)
     return transmitted, reflected.square()
 

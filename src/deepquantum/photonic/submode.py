@@ -14,9 +14,9 @@ from torch.utils._pytree import register_pytree_node
 
 import deepquantum.photonic as dqp
 
-from ..utils import _default_complex_dtype
+from ..utils import _default_complex_dtype, _tensor_from_values
 from .channel import DisplacementChannel, OPA, PhotonLoss
-from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE
+from .circuit import QumodeCircuit, _ACTIVE, _PASSIVE, _SHEARS
 from .gate import Barrier, UAnyGate
 from .hardware import HardwareModel, Loss, _HardwareRun, _PluginBinding
 from .moments import (
@@ -39,6 +39,7 @@ from .qmath import (
 )
 from .source import SinglePhotonSource, Submodes
 from .state import BargmannState, BosonicState, FockState, GaussianState
+from .utils import _basis_wires
 
 _OpticalState = torch.Tensor | list[torch.Tensor] | BargmannState
 _StateT = TypeVar('_StateT', bound=_OpticalState)
@@ -127,11 +128,11 @@ class SubmodeResult:
 
     def _condition_bargmann_on_counts(
         self,
-        wires: tuple[int, ...],
+        wires: list[int],
         photons: tuple[int, ...],
         detector: str,
         *,
-        keep: list[int] | None = None,
+        positions: list[int] | None = None,
         submode: int | None = None,
         lo: Any = None,
     ) -> tuple[BargmannState, torch.Tensor]:
@@ -142,15 +143,13 @@ class SubmodeResult:
         groups = [[w * self.nsubmode + k for k in range(self.nsubmode)] for w in wires]
         state = joint._condition_on_counts(groups, photons, detector)
         probability = state.norm()
-        if keep is None:
+        if positions is None:
             return state, probability
-        remaining = [w for w in range(self.nmode) if w not in wires]
-        positions = [remaining.index(w) for w in keep]
         if lo is not None:
-            reduced = SubmodeResult(state, len(remaining), self.nsubmode, 'bargmann', state.den_mat, False)
+            reduced = SubmodeResult(state, self.nmode - len(wires), self.nsubmode, 'bargmann', state.den_mat, False)
             return _bargmann_lo_state(reduced, positions, lo), probability
-        basis = range(self.nsubmode) if submode is None else [submode]
-        return state._marginal([w * self.nsubmode + k for w in positions for k in basis]), probability
+        basis = None if submode is None else [submode]
+        return state._marginal(_basis_wires(positions, self.nsubmode, basis)), probability
 
 
 register_pytree_node(
@@ -161,11 +160,6 @@ register_pytree_node(
     ),
     lambda values, context: SubmodeResult(values[0], *context),
 )
-
-
-def _basis_wires(spatial: Sequence[int], size: int) -> list[int]:
-    """Map spatial wires to their consecutive indices in one orthogonal-basis block."""
-    return [w * size + k for w in spatial for k in range(size)]
 
 
 def _post_select_spatial(
@@ -189,7 +183,7 @@ def _post_select_spatial(
         size = len(block)
         retained = [(w, k) for w in keep for k in block if k in retained_submodes]
         selected = [w * size + block.index(k) for w, k in retained]
-        measured = [w * size + k for w in wires for k in range(size)]
+        measured = _basis_wires(wires, size)
         values = _fock_conditional_blocks(state, result.nmode * size, cutoff, measured, selected, result.den_mat)
         if size == 1:
             values = values[(slice(None),) + tuple(slice(0, n + 1) for n in photons)]
@@ -285,17 +279,13 @@ def _join_states(
 
 
 def _profile_rotations(coefficients: torch.Tensor) -> list[tuple[list[int], torch.Tensor]]:
-    """Complete the specified orthogonal basis and decompose its unitary into two-mode rotations."""
-    columns = coefficients.mT
-    n, p = columns.shape
-    remaining = columns
-    if n > p:
-        complement = torch.linalg.qr(columns.detach(), mode='complete').Q[:, p:]
-        for vector in complement.unbind(-1):
-            vector = vector - remaining @ (remaining.mH @ vector)
-            remaining = torch.cat([remaining, (vector / vector.norm()).unsqueeze(-1)], -1)
+    """Reduce the supplied orthonormal columns to basis vectors by two-mode rotations."""
+    remaining = coefficients.mT
+    n, p = remaining.shape
+    # The inverse rotations already define a unitary on all n modes. Unaddressed
+    # columns need no explicit completion (complex QR is unavailable on MPS).
     rotations = []
-    for col in range(n):
+    for col in range(p):
         for row in range(n - 1, col, -1):
             a, b = remaining[col, col], remaining[row, col]
             norm = (a.abs().square() + b.abs().square()).sqrt()
@@ -305,7 +295,9 @@ def _profile_rotations(coefficients: torch.Tensor) -> list[tuple[list[int], torc
             indices = torch.tensor([col, row], device=g.device)
             remaining = remaining.index_copy(0, indices, g @ remaining[indices])
             rotations.append(([col, row], g.mH.resolve_conj()))
-    phases = [([i], remaining[i, i].reshape(1, 1)) for i in range(n)]
+    # Reimpose unit modulus after a dtype change of the calibrated coefficients.
+    diagonal = remaining.diagonal()
+    phases = [([i], phase.reshape(1, 1)) for i, phase in enumerate(diagonal / diagonal.abs())]
     return phases + rotations[::-1]
 
 
@@ -318,6 +310,8 @@ def _lo_coefficients(
         coefficients = reference.new_zeros(nwire, nsubmode, dtype=dtype)
         coefficients[:, 0] = 1
         return coefficients
+    if isinstance(lo, (list, tuple)):
+        lo = _tensor_from_values(lo, dtype)
     coefficients = torch.as_tensor(lo, device=reference.device, dtype=dtype)
     if coefficients.ndim == 1:
         coefficients = coefficients.unsqueeze(0).expand(nwire, -1)
@@ -346,7 +340,7 @@ def _fock_lo_moments(
     first, covariance, mass = 0, 0, 1
     for block, state in factors:
         nmode = result.nmode * len(block)
-        selected = [w * len(block) + k for w in wires for k in range(len(block))]
+        selected = _basis_wires(wires, len(block))
         weight = fock_state_weight(state, nmode, cutoff, result.den_mat)
         safe = torch.where(weight == 0, 1, weight)
         profile = coefficients[:, list(block)]
@@ -385,7 +379,7 @@ def _bargmann_lo_state(result: SubmodeResult, wires: list[int], lo: Any) -> Barg
     for block, state in factors:
         kept = [k for k in block if k in active]
         if kept:
-            selected = [w * len(block) + block.index(k) for w in wires for k in kept]
+            selected = _basis_wires(wires, len(block), [block.index(k) for k in kept])
             states.append(state._marginal(selected))
             blocks.append([active.index(k) for k in kept])
         else:
@@ -440,7 +434,7 @@ def _lo_view(
         reduced, blocks, mass = [], [], 1
         for block, state in factors:
             kept = [k for k in block if k in active]
-            selected = [w * len(block) + block.index(k) for w in wires for k in kept]
+            selected = _basis_wires(wires, len(block), [block.index(k) for k in kept])
             density = _fock_conditional_blocks(state, result.nmode * len(block), cutoff, [], selected, result.den_mat)
             if kept:
                 reduced.append(density.reshape([-1] + [cutoff] * (2 * len(selected))))
@@ -662,7 +656,7 @@ class _SubmodeCircuit(QumodeCircuit):
             for gate in (op.gates if isinstance(op, Delay) else (op,))
         ):
             raise NotImplementedError(
-                'Circuits with submodes support passive optics, squeezing, displacement, OPA and loss.'
+                'Circuits with submodes support passive optics, squeezing, displacement, qp, cx, cz, OPA and loss.'
             )
 
     def forward(
@@ -762,8 +756,8 @@ class _SubmodeCircuit(QumodeCircuit):
             return state
         active = isinstance(op, _ACTIVE)
         if active:
-            controls = ('amplitude',) if isinstance(op, DisplacementChannel) else ('r',)
-            reference = getattr(op, controls[0])
+            control = 'amplitude' if isinstance(op, DisplacementChannel) else 's' if isinstance(op, _SHEARS) else 'r'
+            reference = getattr(op, control)
             ratios = reference.new_zeros(self.nsubmode)
             if modes is None:
                 ratios[0] = 1
@@ -775,9 +769,8 @@ class _SubmodeCircuit(QumodeCircuit):
         def scaled_gate(wires: Sequence[int], ratio: torch.Tensor) -> Operation:
             """Scale gain or drive while retaining the device loss on every basis mode."""
             gate = _clone_operation(op, wires, run.nmode)
-            for name in controls:
-                gate._parameters.pop(name, None)
-                gate._buffers[name] = getattr(op, name) * ratio
+            gate._parameters.pop(control, None)
+            gate._buffers[control] = reference * ratio
             return gate
 
         if self.factorized:

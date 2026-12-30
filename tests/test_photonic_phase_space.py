@@ -25,9 +25,8 @@ def double(value, requires_grad=False):
 
 
 @pytest.fixture(autouse=True, params=[UNITS[0]], ids=['hbar1'])
-def photonic_units(request, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', request.param[0])
-    monkeypatch.setattr(dqp, 'kappa', request.param[1])
+def photonic_units(request, set_photonic_units):
+    set_photonic_units(*request.param)
 
 
 gaussian_cases = pytest.mark.parametrize(

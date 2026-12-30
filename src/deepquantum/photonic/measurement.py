@@ -1,5 +1,6 @@
 """Photonic measurements"""
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -7,15 +8,28 @@ import torch
 from scipy.special import factorial
 from torch import nn, vmap
 from torch.distributions.multivariate_normal import MultivariateNormal
+from torch.utils._pytree import tree_iter
 
 import deepquantum.photonic as dqp
 
-from ..utils import _as_real_tensor, _default_complex_dtype
+from ..utils import _as_real_tensor, _default_complex_dtype, _tensor_from_values
+from .bargmann import _project_homodyne
 from .channel import PhotonLoss
 from .gate import Displacement, PhaseShift
 from .operation import Operation, evolve_den_mat, evolve_state
 from .qmath import sample_homodyne_fock, sample_reject_bosonic
-from .state import FockStateBosonic
+from .state import BargmannState, FockStateBosonic
+from .utils import _basis_wires, _chunk_capacity
+
+
+def _quadrature_records(samples: Any, dtype: torch.dtype) -> torch.Tensor:
+    """Keep Python readings at circuit precision and tensor entries on the autograd graph."""
+    # Validate before a real cast, which can silently drop imaginary parts of NumPy scalars.
+    if any(x.is_complex() if isinstance(x, torch.Tensor) else np.iscomplexobj(x) for x in tree_iter(samples)):
+        raise ValueError('samples must contain real quadrature outcomes.')
+    if isinstance(samples, (list, tuple, float)):
+        return _tensor_from_values(samples, dtype)
+    return torch.as_tensor(samples)
 
 
 class Generaldyne(Operation):
@@ -58,11 +72,10 @@ class Generaldyne(Operation):
         self.register_buffer('cov_m', cov_m)
         self.samples = None
 
-    def _format_samples(self, samples: Any, reference: torch.Tensor, nobs: int) -> torch.Tensor:
+    @staticmethod
+    def _format_samples(samples: Any, reference: torch.Tensor, nobs: int) -> torch.Tensor:
         """Validate one row of real quadrature outcomes per batch item."""
-        values = torch.as_tensor(samples)
-        if values.is_complex():
-            raise ValueError('samples must contain real quadrature outcomes.')
+        values = _quadrature_records(samples, reference.real.dtype)
         batch = reference.shape[0]
         shape = (batch, nobs)
         valid = values.shape == shape
@@ -70,7 +83,7 @@ class Generaldyne(Operation):
             valid = (batch == 1 or nobs == 1) and values.numel() == batch * nobs
         if not valid:
             raise ValueError(f'samples must have shape {shape}, got {tuple(values.shape)}.')
-        return torch.as_tensor(samples, dtype=reference.real.dtype, device=reference.device).reshape(shape)
+        return values.to(reference.real).reshape(shape)
 
     def _condition(
         self, x: list[torch.Tensor], observed: list[int], noise_cov: Any, samples: Any = None
@@ -146,6 +159,171 @@ class Generaldyne(Operation):
             observed = self.wires + [wire + self.nmode for wire in self.wires]
             noise_cov = self.cov_m
         return self._condition(x, observed, noise_cov, samples)
+
+
+@torch.no_grad()
+def _sample_bargmann_quadrature(
+    state: BargmannState, wire: int, coefficients: torch.Tensor, phi: torch.Tensor, shots: int
+) -> torch.Tensor:
+    """Draw a quadrature of one LO mode without a Fock or position cutoff, in shot-major order."""
+    from .submode import SubmodeResult, _bargmann_lo_state
+
+    d = coefficients.numel()
+    ports = SubmodeResult(state, state.nmode // d, d, 'bargmann', state.den_mat, False)
+    marginal = _bargmann_lo_state(ports, [wire], coefficients)
+    cov, mean = marginal.quadrature_moments(phi=phi)
+    center = mean.flatten()
+    if marginal.polyexp.nlin == 1 and marginal.polyexp.naux == 0:
+        return torch.normal(center.repeat(shots), cov.flatten().sqrt().repeat(shots))
+
+    # For a normalized position density f and [q,p]=2iv, Cauchy-Schwarz on the
+    # wavefunction derivative gives integral |f'| <= sigma_p/v = 2H. Thus f <= H.
+    # On the outward tail, the same bound includes sqrt(tail mass). Markov's
+    # inequality gives f(mu+t) <= 2H sqrt(E[(q-mu)^4]) / t^2. These bounds also
+    # hold for mixed states, by applying Cauchy-Schwarz to a purification.
+    v = dqp.hbar / (4 * dqp.kappa**2)
+    conjugate, _ = marginal.quadrature_moments(phi=phi + torch.pi / 2)
+    height = conjugate.flatten().sqrt() / (2 * v)
+    fourth = marginal.quadrature_moments(phi=phi, powers=[(4,)], centered=True)
+    radius = (4 * fourth.flatten()).pow(0.25)
+    if not bool(((height > 0) & (radius > 0) & torch.isfinite(height * radius)).all()):
+        raise ValueError('Invalid quadrature moments for Homodyne sampling.')
+    phase = torch.complex(phi.cos(), -phi.sin()).reshape(1)
+    normalized = marginal.to_dm()._normalize(marginal.norm())
+    pdf, exponent = _project_homodyne(normalized.polyexp, [0], phase, center.new_tensor(v**0.5), True)
+    item_bytes = sum(x[0].numel() * x.element_size() for x in (pdf.mat_a, pdf.vec_b, pdf.coeff_c))
+    capacity = _chunk_capacity(center.device, 4 * item_bytes)
+    # Equal masses in a uniform core and reciprocal tails. Keep the first
+    # accepted draw for each pending shot, including repeated batch rows.
+    batch = center.numel()
+    result = center.new_empty(shots * batch)
+    pending = torch.arange(len(result), device=center.device)
+    for _ in range(4096):
+        width = max(1, min(16, capacity // len(pending)))
+        rows = (pending % batch).repeat_interleave(width)
+        u, choice, accept = torch.rand((3, len(rows)), dtype=center.dtype, device=center.device)
+        u = 1 - u
+        tail = choice >= 0.5
+        sign = torch.where(choice.remainder(0.5) < 0.25, -1, 1)
+        trial = center[rows] + radius[rows] * sign * torch.where(tail, u.reciprocal(), u)
+        bound = height[rows] * torch.where(tail, u.square(), 1.0)
+        density = torch.cat(
+            [
+                pdf._substitute_last(trial[s : s + capacity] / v**0.5, exponent, rows[s : s + capacity]).evaluate().real
+                for s in range(0, len(rows), capacity)
+            ]
+        )
+        density = density.to(center)
+        tol = 200 * torch.finfo(center.dtype).eps * height[rows]
+        if not bool(((density >= -tol) & (density <= bound + tol)).all()):
+            raise ValueError('Invalid quadrature density for Homodyne sampling. Check the state and precision.')
+        valid = (accept * bound < density).reshape(-1, width)
+        found, first = valid.int().max(-1)
+        found = found.bool()
+        result[pending[found]] = trial.reshape(-1, width)[found, first[found]]
+        pending = pending[~found]
+        if not len(pending):
+            return result
+    raise RuntimeError('Homodyne rejection sampling did not converge.')
+
+
+@dataclass(frozen=True)
+class _HomodyneSettings:
+    """One calibrated quadrature angle and affine Gaussian readout per spatial port."""
+
+    phi: torch.Tensor
+    scale: torch.Tensor
+    bias: torch.Tensor
+    variance: torch.Tensor
+
+    def _lo_rows(self, coefficients: torch.Tensor) -> torch.Tensor:
+        """Complex annihilation coefficients for the rotated and scaled LO quadratures."""
+        phase = torch.complex(self.phi.cos(), -self.phi.sin())
+        return coefficients.conj() * (phase * self.scale)[:, None]
+
+    def measure_bargmann(
+        self,
+        state: BargmannState,
+        wires: list[int],
+        coefficients: torch.Tensor,
+        samples: torch.Tensor | None,
+        *,
+        shots: int = 1,
+        conditional: bool = True,
+    ) -> tuple[BargmannState | None, torch.Tensor]:
+        """Sample or condition on calibrated records, removing each measured port and its basis modes."""
+        d = coefficients.shape[1]
+        vacuum = dqp.hbar / (4 * dqp.kappa**2)
+        std = (self.scale.square() * vacuum + self.variance).sqrt()
+        u = self._lo_rows(coefficients) * (vacuum**0.5 / std)[:, None]
+        mixed = d > 1 or self.variance.requires_grad or bool((self.variance != 0).any())
+        remaining = list(range(state.nmode // d))
+        records = []
+        for i, wire in enumerate(wires):
+            position = remaining.index(wire)
+            remaining.remove(wire)
+            if samples is None:
+                with torch.no_grad():
+                    q = _sample_bargmann_quadrature(state, position, coefficients[i], self.phi[i], shots)
+                    value = self.scale[i] * q + self.bias[i]
+                    if bool(self.variance[i] > 0):
+                        value += torch.randn_like(q) * self.variance[i].sqrt()
+                records.append(value)
+                if not conditional and i == len(wires) - 1:
+                    return None, torch.stack(records, -1)
+                if shots > 1:
+                    state = state._select_batch(
+                        torch.arange(state.polyexp.batch_size, device=state.device).repeat(shots)
+                    )
+                    shots = 1
+            else:
+                value = samples[:, i]
+            if mixed:
+                state = state.to_dm()
+            modes = list(range(position * d, (position + 1) * d))
+            source = state.polyexp
+            projected, exponent = _project_homodyne(source, modes, u[i], std[i], state.den_mat)
+            conditioned = projected._substitute_last(
+                (value - self.bias[i]) / std[i], exponent, keep_scale=source.log_scale is not None
+            )
+            state = state._new(conditioned.to(dtype=state.dtype).to(device=state.device))
+        return state, torch.stack(records, -1) if samples is None else samples
+
+    def measure_gaussian(
+        self,
+        state: list[torch.Tensor],
+        wires: list[int],
+        coefficients: torch.Tensor,
+        samples: torch.Tensor | None,
+        *,
+        shots: int = 1,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Regress on a joint LO measurement, resetting every measured spatial port to vacuum."""
+        cov, mean = state
+        d = coefficients.shape[-1]
+        n = cov.shape[-1] // 2
+        rows = coefficients.new_zeros(len(wires), n)
+        modes = _basis_wires(wires, d)
+        rows[:, modes] = torch.block_diag(*self._lo_rows(coefficients).unbind())
+        projection = torch.cat([rows.real, -rows.imag], -1)
+        cross = cov @ projection.mT
+        var = projection @ cross + self.variance.diag()
+        center = (projection @ mean).squeeze(-1) + self.bias
+        distribution = MultivariateNormal(center, var)
+        if samples is None:
+            samples = distribution.sample((shots,)).flatten(0, 1)
+        records = samples.reshape(shots, -1, len(wires))
+        density = distribution.log_prob(records).exp().flatten()
+        regression = torch.cholesky_solve(cross.mT, distribution.scale_tril).mT
+        cov = cov - regression @ cross.mT
+        mean = mean + regression @ (records - center)[..., None]
+        reset = torch.zeros(2 * n, dtype=torch.bool, device=cov.device)
+        reset[modes + [m + n for m in modes]] = True
+        cov = cov.masked_fill(reset[:, None] | reset[None], 0) + torch.diag(
+            reset.to(cov) * (dqp.hbar / (4 * dqp.kappa**2))
+        )
+        mean = mean.masked_fill(reset[:, None], 0)
+        return [cov.repeat(shots, 1, 1), mean.flatten(0, 1)], samples, density
 
 
 class Homodyne(Generaldyne):

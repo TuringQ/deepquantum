@@ -10,13 +10,8 @@ import deepquantum as dq
 import deepquantum.photonic as dqp
 from deepquantum.photonic import qec
 
+pytestmark = pytest.mark.usefixtures('gkp_units')
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
-
-
-@pytest.fixture(autouse=True)
-def photonic_units(monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.0)
-    monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
 
 
 def test_qec_public_api():
@@ -168,10 +163,9 @@ def test_steane_gkp_round_and_replay(device, hbar, monkeypatch):
 
 @pytest.mark.parametrize('wires', [(0, 1, 2), (3, 0, 4), (2, 4, 1)])
 @pytest.mark.parametrize('hbar,kappa', [(1.0, 2**-0.5), (2.0, 2**-0.5), (2.0, 0.5)])
-def test_steane_conditional_mixture_and_reference_modes(wires, hbar, kappa, monkeypatch):
+def test_steane_conditional_mixture_and_reference_modes(wires, hbar, kappa, set_photonic_units):
     """Condition the two measured linear combinations analytically, without the circuit implementation."""
-    monkeypatch.setattr(dqp, 'hbar', hbar)
-    monkeypatch.setattr(dqp, 'kappa', kappa)
+    set_photonic_units(hbar, kappa)
     torch.manual_seed(42)
     n = 5
     data, aq, ap = wires
@@ -292,12 +286,11 @@ def test_steane_preserves_distinct_covariances():
 
 
 @pytest.mark.parametrize('hbar,kappa,scale', [(2.0, 2**-0.5, math.sqrt(2)), (2.0, 0.5, 2.0)])
-def test_steane_default_spacing_follows_circuit(hbar, kappa, scale, monkeypatch):
+def test_steane_default_spacing_follows_circuit(hbar, kappa, scale, set_photonic_units):
     ec = qec.SteaneGKP(0, 1, 2)
     results = []
     for h, k in ((1.0, 2**-0.5), (hbar, kappa)):
-        monkeypatch.setattr(dqp, 'hbar', h)
-        monkeypatch.setattr(dqp, 'kappa', k)
+        set_photonic_units(h, k)
         torch.manual_seed(27)
         cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
         torch.testing.assert_close(cir.init_state.cov[0, 0], torch.eye(6) * h / (4 * k**2))

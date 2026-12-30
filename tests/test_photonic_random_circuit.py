@@ -3,17 +3,9 @@ import numpy as np
 import deepquantum as dq
 
 
-def test_random_circuit_two_approaches():
+def test_random_circuit_two_approaches(random_fock_circuit_input):
     """Compare two approaches for the photonic quantum circuit."""
-    nmode = np.random.randint(2, 7)
-    ndevice = np.random.randint(10, 100)
-    ini_state_pre = np.random.randn(nmode)
-    ini_state_pre = ini_state_pre - ini_state_pre.min()
-    ini_state_pre = np.round(ini_state_pre / ini_state_pre.sum() * nmode)
-    ini_state_pre[ini_state_pre < 0] = 0
-    if ini_state_pre.sum() != nmode:
-        ini_state_pre[ini_state_pre.argmax()] += nmode - ini_state_pre.sum()
-    ini_state_1 = [int(i) for i in ini_state_pre]
+    nmode, ndevice, ini_state_1 = random_fock_circuit_input
     ini_state_2 = [(1, ini_state_1)]
 
     dq_gate_1 = dq.QumodeCircuit(nmode=nmode, init_state=ini_state_1, basis=True)

@@ -5,13 +5,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-
-@pytest.fixture(autouse=True)
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(previous)
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 @pytest.mark.parametrize('delay', [0.0, 1e-23, 1e-12])
@@ -107,9 +101,8 @@ def test_input_isometry_preserves_number_coherences(backend, den_mat):
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'fock'])
-def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.0)
-    monkeypatch.setattr(dqp, 'kappa', 0.6)
+def test_squeezed_modes_matches_explicit_circuit(backend, set_photonic_units):
+    set_photonic_units(1.0, 0.6)
     cir = dqp.QumodeCircuit(2, 'vac', cutoff=4, backend=backend, basis=False, den_mat=backend == 'fock')
     cir.s(0, r=0.3, theta=0.2)
     cir.bs([0, 1], [0.4, 0.1])
@@ -154,10 +147,14 @@ def test_gkp_mixed_angle_precision_and_gradient():
 
 @pytest.mark.parametrize('state', ['cat', 'gkp'])
 @pytest.mark.parametrize('backend', ['gaussian', 'fock', 'bargmann', 'bosonic'])
-def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):
+def test_cat_and_gkp_replace_supported_sources_only(backend, state):
     cir = dqp.QumodeCircuit(1, 'vac', backend=backend, basis=False, cutoff=5)
     prepare = getattr(cir, state)
-    inputs = dict(r=1.0, theta=0.0, p=1) if state == 'cat' else dict(theta=0.0, phi=0.0, amp_cutoff=0.1, epsilon=0.2)
+    if state == 'cat':
+        inputs = dict(r=1.0, theta=0.0, p=1)
+    else:
+        inputs = dict(theta=0.0, phi=0.0, epsilon=0.2)
+        inputs['env_cutoff' if backend == 'bargmann' else 'amp_cutoff'] = 0.1
     if backend == 'bosonic':
         prepare(0, **inputs)
         cir()
@@ -169,13 +166,22 @@ def test_bosonic_preparation_preserves_sources_on_rejection(backend, state):
     if backend != 'gaussian':
         cir.single_photon(0)
     cir()
+    if backend == 'bargmann':
+        prepare(0, **inputs)
+        assert cir.state is None
+        output = cir()
+        torch.testing.assert_close(output.norm(), torch.ones(1))
+        ket = output.to_fock()[0]
+        if state == 'cat':
+            assert ket[3].abs() > 0.1
+            torch.testing.assert_close(ket[::2], torch.zeros_like(ket[::2]))
+        else:
+            assert ket[0].abs() > 0.1
+            torch.testing.assert_close(ket[1::2], torch.zeros_like(ket[1::2]))
+        return
     before = cir.photon_number_mean_var()[0]
-    if backend == 'bargmann' and state == 'gkp':
-        with pytest.raises(ValueError, match='amp_cutoff'):
-            prepare(0, **inputs)
-    else:
-        with pytest.raises(NotImplementedError, match='Bosonic'):
-            prepare(0, **inputs)
+    with pytest.raises(NotImplementedError, match='Bosonic'):
+        prepare(0, **inputs)
     cir()
     torch.testing.assert_close(cir.photon_number_mean_var()[0], before)
 
@@ -943,6 +949,10 @@ def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
             cir.gkp(0, **kwargs)
     with pytest.raises(TypeError):
         cir.gkp(0, 0.0, 0.0, 0.1, 0.32)
+    if backend == 'bargmann':
+        # The trainable source must also validate before replacing the existing input.
+        with pytest.raises(ValueError, match='epsilon'):
+            cir.gkp(0, label='+i', epsilon=torch.tensor(-0.1, requires_grad=True))
     assert cir.sources['0'] is previous_source
     assert cir.state is previous_state
 
@@ -971,6 +981,21 @@ def test_gkp_bell_matches_optical_circuit(backend, method):
         torch.testing.assert_close(cir().to_fock(), ref().to_fock())
 
 
+def test_gkp_bell_shared_damping_gradient():
+    epsilon = torch.nn.Parameter(torch.tensor(0.32))
+    cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.gkp_bell([1, 0], epsilon=epsilon, env_cutoff=0.02)
+    (parameter,) = cir.parameters()
+    assert parameter is epsilon
+    cir()
+    # The beam splitter preserves the two-mode vacuum. Both inputs contribute to the derivative.
+    probability = cir.get_prob([0, 0])
+    single = dqp.QunaughtStateBargmann(epsilon, env_cutoff=0.02)
+    expected = single.to_fock(1)[:, 0].abs() ** 4
+    torch.testing.assert_close(probability, expected)
+    torch.testing.assert_close(torch.autograd.grad(probability, epsilon), torch.autograd.grad(expected, epsilon))
+
+
 def test_gkp_bell_rejection_preserves_inputs():
     cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
     cir.qunaught(0, epsilon=0.32)
@@ -978,7 +1003,7 @@ def test_gkp_bell_rejection_preserves_inputs():
     with pytest.raises(ValueError, match='wire'):
         cir.gkp_bell([0, True])
     with pytest.raises(ValueError, match='epsilon'):
-        cir.gkp_bell([0, 1], epsilon=(0.38, -1.0))
+        cir.gkp_bell([0, 1], epsilon=(0.38, torch.tensor(-1.0, requires_grad=True)))
     with pytest.raises(NotImplementedError, match='Bosonic'):
         cir.gkp_bell([0, 1], method='controlled')
     assert cir.state is previous

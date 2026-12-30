@@ -8,13 +8,7 @@ from torch.func import functional_call, stack_module_state, vmap
 import deepquantum.photonic as dqp
 from deepquantum.photonic.hardware import _PARAMETERS
 
-
-@pytest.fixture(autouse=True)
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(previous)
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 def circuit():
@@ -282,6 +276,69 @@ def test_bindings_and_use_match_manual_circuit():
     ref.ps(1, torch.tensor(0.23))
     ref.loss_db(1, torch.tensor(0.1))
     assert_state_close(cir(), ref.to(torch.double)())
+
+
+@pytest.mark.parametrize('by_identity', [True, False])
+def test_select_one_mzi_control_on_repeated_wires(by_identity):
+    def build(values):
+        cir = dqp.QumodeCircuit(3, 'vac', backend='gaussian')
+        cir.d(0, 0.4, 0.42)
+        cir.s(1, 0.35, 0.8)
+        cir.mzi([1, 2], [0.17, 0.22])
+        cir.mzi([0, 1], values[:2])
+        cir.mzi([0, 1], values[2:])
+        return cir
+
+    values = torch.tensor([0.17, 0.36, 0.44, 0.21], requires_grad=True)
+    cir, ref = build(values), build(torch.cat([values[:1] * 0 + 0.2, values[1:]]))
+    model = dqp.HardwareModel()
+    first = cir.operators[3]
+    selector = model.on(first) if by_identity else model.mzi([1, 0], index=0)
+    selector.theta.quantize(step=0.1, name='grid')
+    cir.set_hardware_model(model)
+    actual, expected = cir(), ref()
+    assert_state_close(actual, expected)
+    grads = [torch.autograd.grad(sum(t.sum() for t in result), values)[0] for result in (actual, expected)]
+    torch.testing.assert_close(*grads)
+    assert grads[0][0] == 0 and grads[0][1:].count_nonzero() == 3
+    torch.testing.assert_close(torch.stack([op.theta for op in cir.operators[3:]]), values[::2])
+    cir.operators[3], cir.operators[4] = cir.operators[4], cir.operators[3]
+    assert model.bindings.grid.resolve(cir.operators) == [(4 if by_identity else 3,)]
+
+
+def test_beam_splitter_variants_and_top_level_index():
+    cir = dqp.QumodeCircuit(2, 'vac', backend='gaussian')
+    pair = [1, 0]
+    cir.delay(0, ntau=1, convention='mzi')
+    cir.bs_theta(pair, 0.1)
+    cir.bs_phi(pair, 0.2)
+    cir.bs_rx(pair, 0.3)
+    cir.bs_ry(pair, 0.4)
+    cir.bs_h(pair, 0.5)
+    cir.bs(pair, [0.6, 0.7])
+    cir.mzi(pair, [0.8, 0.9])
+    model = dqp.HardwareModel()
+    model.on(cir.operators[0].gates[0]).phi.quantize(step=0.1, name='inner')
+    model.bs_theta().theta.quantize(step=0.1, name='theta')
+    model.bs_phi().phi.quantize(step=0.1, name='phi')
+    model.bs_single(index=1).theta.quantize(step=0.1, name='single')
+    model.bs().after.loss(t=0.8, name='loss')
+    model.mzi(index=0).phi.quantize(step=0.1, name='phase')
+    cir.set_hardware_model(model)
+    assert [rule.resolve(cir.operators) for rule in model.bindings.values()] == [
+        [(0, 0)],
+        [(1,)],
+        [(2,)],
+        [(4,)],
+        [(6,)],
+        [(7,)],
+    ]
+    assert not hasattr(model.on(cir.operators[1]), 'phi')
+    assert not hasattr(model.on(cir.operators[2]), 'theta')
+    with pytest.raises(ValueError, match='index'):
+        model.mzi(index=True).phi.gaussian()
+    with pytest.raises(ValueError, match='matches no operations'):
+        cir.set_hardware_model(dqp.HardwareModel().bs(index=1).theta.gaussian())
 
 
 def test_parameter_noise_override_order_and_sampling():
@@ -855,7 +912,10 @@ def test_standalone_gate_noise_and_gradients(gate_type):
     inputs = torch.linspace(0.1, 0.2, len(names)).requires_grad_()
     gate = gate_type(inputs=inputs.squeeze() if len(names) == 1 else inputs, nmode=2, cutoff=3).to(torch.double)
     mu, sigma = [torch.nn.Parameter(torch.tensor(value)) for value in [0.02, 0.03]]
-    model = dqp.HardwareModel(seed=9).on(gate).gaussian(mu, sigma)
+    model = dqp.HardwareModel(seed=9)
+    selector = model.on(gate)
+    assert all(getattr(selector, name).parameter == name for name in names)
+    selector.gaussian(mu, sigma)
     if isinstance(gate, (dqp.OPA, dqp.DisplacementChannel)):
         state = [torch.eye(4, dtype=torch.double), torch.arange(4, dtype=torch.double).reshape(4, 1) / 10]
         backend = 'gaussian'

@@ -1658,6 +1658,19 @@ class QuadraticPhase(SingleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        r"""Return the quadratic shear kernel with the positive vacuum amplitude of the Fock gate.
+
+        For :math:`t=s/2` the output-input coupling is :math:`1/(1-it)`.
+        Using the shear directly keeps the derivative finite at zero strength.
+        """
+        t = self.s / 2
+        scale = (1 + t.square()).reciprocal()
+        diagonal = -t.square() * scale + _times_i(t * scale)
+        coupling = scale + _times_i(t * scale)
+        mat_a = torch.stack([diagonal, coupling, coupling, diagonal]).reshape(2, 2)
+        return _gaussian_bargmann(mat_a, mat_a.new_zeros(2), scale**0.25)
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
         s = self.inputs_to_tensor(inputs)
@@ -1670,6 +1683,25 @@ class QuadraticPhase(SingleGate):
 
     def extra_repr(self) -> str:
         return f'wires={self.wires}, s={self.s.item()}'
+
+
+def _controlled_bargmann(s: torch.Tensor, *, controlled_z: bool) -> BargmannPolyExp:
+    r"""Return the two-mode shear kernel in output-input order.
+
+    With Bogoliubov blocks U, V, the three independent blocks are
+    :math:`V(U^*)^{-1}`, :math:`(U^\dagger)^{-1}` and :math:`-(U^*)^{-1}V^*`.
+    Both gates have :math:`\det U=1+(s/2)^2`.
+    """
+    t = s / 2
+    scale = (1 + t.square()).reciprocal()
+    a, b = t * scale, t.square() * scale
+    if controlled_z:
+        x = _times_i(a)
+        rows = [[-b, x, scale, x], [x, -b, x, scale], [scale, x, -b, x], [x, scale, x, -b]]
+    else:
+        rows = [[-b, a, scale, -a], [a, b, a, scale], [scale, a, -b, -a], [-a, scale, -a, b]]
+    mat_a = torch.stack([torch.stack(row) for row in rows]).reshape(4, 4) + 0j
+    return _gaussian_bargmann(mat_a, mat_a.new_zeros(4), scale.sqrt())
 
 
 class ControlledX(DoubleGate):
@@ -1827,6 +1859,10 @@ class ControlledX(DoubleGate):
         self.matrix_xp = matrix_xp.detach()
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
+
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Return the controlled-X kernel, with output variables before input variables."""
+        return _controlled_bargmann(self.s, controlled_z=False)
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
@@ -1989,6 +2025,10 @@ class ControlledZ(DoubleGate):
         self.matrix_xp = matrix_xp.detach()
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
+
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Return the controlled-Z kernel, with output variables before input variables."""
+        return _controlled_bargmann(self.s, controlled_z=True)
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""

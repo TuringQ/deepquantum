@@ -6,8 +6,10 @@ that limit directly. For native power inputs, _Field and _Readout pass the
 curvature of a built-in readout through the ordinary backward call.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any
 
@@ -15,7 +17,22 @@ import torch
 from torch.autograd.function import FunctionCtx
 
 _Fields = list[tuple[torch.Tensor, torch.Tensor]]
-_recording: ContextVar[_Fields | None] = ContextVar('loss_fields', default=None)
+
+
+@dataclass
+class _Recording:
+    """Keep each shared detector field on one node for the duration of a joint readout."""
+
+    fields: _Fields
+    detectors: dict[torch.Tensor, torch.Tensor] = field(default_factory=dict)
+
+
+_recording: ContextVar[_Recording | None] = ContextVar('loss_fields', default=None)
+
+
+def _merge_fields(*groups: _Fields) -> _Fields:
+    """Count each field only once when combining correlated outputs of an earlier circuit."""
+    return list({id(pair[0]): pair for group in groups for pair in group}.values())
 
 
 def _coupling_fields(theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -102,9 +119,9 @@ class _Field(torch.autograd.Function):
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(field)
         ctx.save_for_forward(field)
-        fields = _recording.get()
-        if fields is not None and power.requires_grad and bool((power == 0).any()):
-            fields.append((field, curvature))
+        recording = _recording.get()
+        if recording is not None and power.requires_grad and bool((power == 0).any()):
+            recording.fields.append((field, curvature))
 
     @staticmethod
     def vmap(info: Any, in_dims: tuple, power: torch.Tensor) -> tuple:
@@ -136,9 +153,14 @@ class _Field(torch.autograd.Function):
         return torch.where(zero, _field_power_slope(first, second), regular)
 
 
-def _loss_field(power: torch.Tensor) -> torch.Tensor:
+def _loss_field(power: torch.Tensor, *, detector: torch.Tensor | None = None) -> torch.Tensor:
     if not torch.is_grad_enabled():
         return power.sqrt()
+    if detector is not None and power.requires_grad and (recording := _recording.get()) is not None:
+        # The curvature includes products of the same field at different times and ports.
+        if detector not in recording.detectors:
+            recording.detectors[detector] = _Field.apply(power)[0]
+        return recording.detectors[detector]
     return _Field.apply(power)[0]
 
 
@@ -179,6 +201,8 @@ class _Readout(torch.autograd.Function):
 def _attach(value: Any, fields: _Fields) -> Any:
     if not fields or not torch.is_grad_enabled():
         return value
+    from .submode import SubmodeResult
+
     if isinstance(value, torch.Tensor) and value.requires_grad:
         roots, curvatures = zip(*fields, strict=True)
         return _Readout.apply(value, roots, *curvatures)
@@ -196,7 +220,19 @@ def _attach(value: Any, fields: _Fields) -> Any:
         # Probability tables are also stored as circuit.state.
         for key, probability in value.items():
             value[key] = _attach(probability, fields)
+    if isinstance(value, SubmodeResult):
+        return replace(value, data=_attach(value.data, fields))
     return value
+
+
+@contextmanager
+def _record_fields(fields: _Fields) -> Iterator[None]:
+    """Collect loss fields for one call and restore the enclosing recording on exit."""
+    token = _recording.set(_Recording(fields))
+    try:
+        yield
+    finally:
+        _recording.reset(token)
 
 
 def _record_loss_fields(forward: Callable) -> Callable:
@@ -206,37 +242,33 @@ def _record_loss_fields(forward: Callable) -> Callable:
 
         parent = _recording.get()
         fields = []
-        token = _recording.set(fields)
-        try:
+        with _record_fields(fields):
             value = forward(circuit, *args, **kwargs)
-        finally:
-            _recording.reset(token)
+        inherited = getattr(value, '_loss_fields', ())
+        if inherited or len(fields) > 1:
+            fields = _merge_fields(inherited, fields)
         if isinstance(value, BargmannState):
-            inherited = getattr(value, '_loss_fields', ())
-            if inherited:
-                fields = list({id(pair[0]): pair for pair in (*inherited, *fields)}.values())
             value._loss_fields = fields
         circuit._loss_fields = fields
         if parent is not None:
-            parent.extend(fields)
+            parent.fields.extend(fields)
             return value
         return _attach(value, fields)
 
     return run
 
 
-def _loss_readout(readout: Callable) -> Callable:
+def _loss_readout(readout: Callable, *, detector: bool = False) -> Callable:
     @wraps(readout)
     def read(owner: Any, *args: Any, **kwargs: Any) -> Any:
         fields = getattr(owner, '_loss_fields', None)
-        if not fields or _recording.get() is not None or not torch.is_grad_enabled():
+        if (not fields and not detector) or _recording.get() is not None or not torch.is_grad_enabled():
             return readout(owner, *args, **kwargs)
-        # Nested readouts contribute once, at the outermost observable.
-        token = _recording.set([])
-        try:
+        # A detector can introduce its own zero field after the optical forward pass.
+        # Collect it on this call only, without changing the saved circuit.
+        fields = list(fields or ())
+        with _record_fields(fields):
             value = readout(owner, *args, **kwargs)
-        finally:
-            _recording.reset(token)
         return _attach(value, fields)
 
     return read

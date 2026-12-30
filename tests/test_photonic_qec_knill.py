@@ -9,6 +9,7 @@ import torch
 import deepquantum.photonic as dqp
 from deepquantum.photonic import qec
 
+pytestmark = pytest.mark.usefixtures('gkp_units', 'double_precision')
 DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 SPACING = math.sqrt(math.pi)
 BRANCHES = [(0, 0), (1, 0), (0, 1), (1, 1)]
@@ -17,20 +18,8 @@ TOL = dict(atol=1e-10, rtol=1e-10)
 TOL32 = dict(atol=2e-5, rtol=2e-5)
 
 
-@pytest.fixture(autouse=True)
-def photonic_units(monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.0)
-    monkeypatch.setattr(dqp, 'kappa', 2**-0.5)
-    dtype = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(torch.double)
-        yield
-    finally:
-        torch.set_default_dtype(dtype)
-
-
 @pytest.fixture(params=[torch.float32, torch.float64], ids=['fp32', 'fp64'])
-def bell_dtype(request):
+def bell_dtype(request, double_precision):
     torch.set_default_dtype(request.param)
     return request.param
 

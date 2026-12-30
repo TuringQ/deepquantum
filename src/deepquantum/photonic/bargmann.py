@@ -426,7 +426,7 @@ class BargmannPolyExp:
         coeff_c = self.coeff_c * factor.reshape(*factor.shape, *([1] * len(self.aux_sizes)))
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, coeff_c, self.aux_sizes)
 
-    def _scaled_exponential(self, exponent: torch.Tensor, prefactor: torch.Tensor) -> 'BargmannPolyExp':
+    def _scaled_exponential(self, exponent: torch.Tensor, prefactor: torch.Tensor | float = 1.0) -> 'BargmannPolyExp':
         """Keep the real exponential separate until the remaining variables are contracted."""
         shift = exponent.real.detach()
         kernel = self._scale_terms(torch.exp(exponent - shift) * prefactor)
@@ -465,6 +465,25 @@ class BargmannPolyExp:
         if self.log_scale is not None:
             exponent = exponent + self.log_scale
         return kernel, exponent, prefactor.reshape(batch, nlin)
+
+    def _substitute_last(
+        self, value: torch.Tensor, exponent: torch.Tensor, rows: torch.Tensor | None = None, *, keep_scale: bool = False
+    ) -> 'BargmannPolyExp':
+        """Evaluate the full exponent at the measured value, before taking auxiliary derivatives."""
+        index = self.nfree - 1
+        keep = [i for i in range(self.nvar) if i != index]
+        x = value.to(self.device).to(self.mat_a.real.dtype).reshape(-1, 1)
+        a, b, c = self.mat_a, self.vec_b, self.coeff_c
+        if rows is not None:
+            rows = rows.to(self.device)
+            a, b, c, exponent = a[rows], b[rows], c[rows], exponent[rows]
+        exponent = exponent + (a[..., index, index] * x / 2 + b[..., index]) * x
+        kernel = self._from_tensors(
+            a[..., keep, :][..., keep], b[..., keep] + a[..., keep, index] * x[..., None], c, self.aux_sizes
+        )
+        if keep_scale and kernel.nfree:
+            return kernel._scaled_exponential(exponent)
+        return kernel._scale_terms(exponent.exp())
 
     def _term_blocks(self, rows: slice, width: int) -> Iterator['BargmannPolyExp']:
         """Yield views of consecutive terms for a slice of batch rows."""
@@ -697,6 +716,19 @@ def gaussian_to_bargmann(
         raise ValueError('cov and mean batch dimensions must be broadcastable') from exc
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
+    nmode = cov.shape[-1] // 2
+    mat_a, solved_mean, coeff_c = _gaussian_density_kernel(cov, mean)
+    if not den_mat:
+        tolerance = 100 * torch.finfo(cov.dtype).eps
+        if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
+            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
+        # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
+        mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
+    return mat_a, solved_mean, coeff_c
+
+
+def _gaussian_density_kernel(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert Gaussian components with broadcastable leading axes and possibly complex means."""
     identity = torch.eye(cov.shape[-1], dtype=cov.dtype, device=cov.device)
     # Q = W Gamma W^dagger with unitary W. Solve the real Gamma system:
     # this avoids a complex LU factorization (unsupported by PyTorch MPS).
@@ -710,15 +742,15 @@ def gaussian_to_bargmann(
     mat_a = (identity - inverse) @ exchange
     # A is complex symmetric (transpose, not conjugate transpose).
     mat_a = (mat_a + mat_a.mT) / 2
-    log_c = -(torch.linalg.slogdet(gamma)[1] + (beta.squeeze(-1).conj() * solved_mean).sum(-1).real) / 2
-    coeff_c = log_c.exp()
-    if not den_mat:
-        tolerance = 100 * torch.finfo(cov.dtype).eps
-        if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
-            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
-        # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
-        mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
-    return mat_a, solved_mean, coeff_c
+    # For real means J beta equals beta*. For complex Bosonic displacements the
+    # quadratic form is analytic in the mean and must not conjugate its entries.
+    dual = beta.squeeze(-1)
+    dual = dual.roll(nmode, -1) if mean.is_complex() else dual.conj()
+    exponent = (dual * solved_mean).sum(-1)
+    if not mean.is_complex():
+        exponent = exponent.real
+    log_c = -(torch.linalg.slogdet(gamma)[1] + exponent) / 2
+    return mat_a, solved_mean, log_c.exp()
 
 
 def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> BargmannPolyExp:
@@ -728,6 +760,41 @@ def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.
     return BargmannPolyExp._from_tensors(
         mat_a.to(dtype).reshape(1, 1, nvar, nvar), vec_b.to(dtype).reshape(1, 1, nvar), coeff_c.to(dtype).reshape(1, 1)
     )
+
+
+def _project_homodyne(
+    state: BargmannPolyExp, modes: list[int], u: torch.Tensor, std: torch.Tensor, den_mat: bool
+) -> tuple[BargmannPolyExp, torch.Tensor]:
+    r"""Leave the centered record in vacuum standard deviations as the last free variable.
+
+    For a density operator, the POVM kernel in the measured ket and bra variables z is
+    exp(z^T J z / 2 - (x - u^T z)^2 / 2) / (sqrt(2 pi) std). The exchange term traces
+    every orthogonal mode, including the part of the LO lost to detector noise. For an
+    ideal single-mode ket use the quadrature wavefunction, with vacuum factor exp(-x^2/4).
+    Keeping x symbolic during the Gaussian integral avoids separate large exponentials.
+    """
+    # On distant grid peaks the integral and the record can cancel by thousands
+    # of exponent units. Promote only scaled kernels, as in phase-space readout.
+    if state.log_scale is not None and state.dtype == torch.complex64:
+        if state.device.type == 'mps':
+            state = state.to(device='cpu')
+            u, std = u.cpu(), std.cpu()
+        state = state.to(dtype=torch.cdouble)
+        u, std = u.to(state.mat_a), std.to(state.mat_a.real)
+    if den_mat:
+        modes = modes + [m + state.nfree // 2 for m in modes]
+        u = torch.cat((u, u.conj()))
+    block = -torch.outer(u, u)
+    if den_mat:
+        block = block + torch.eye(len(u), dtype=u.dtype, device=u.device).roll(len(u) // 2, -1)
+    row = torch.cat((u.new_tensor([-1.0 if den_mat else -0.5]), u))
+    mat_a = torch.cat((row[None], torch.cat((u[:, None], block), dim=1)))
+    coeff_c = (math.sqrt(2 * math.pi) * std).reciprocal()
+    kernel = _gaussian_bargmann(mat_a, torch.zeros_like(row), coeff_c if den_mat else coeff_c.sqrt())
+    joint = state.tensor_product(kernel)
+    pairs = [(m, state.nfree + 1 + i) for i, m in enumerate(modes)]
+    projected, exponent, prefactor = joint._integrate(pairs)
+    return projected._scale_terms(prefactor), exponent
 
 
 def gaussian_channel_to_bargmann(
@@ -950,6 +1017,23 @@ def _coefficient_capacity(bounds: tuple[int, ...], sizes: tuple[int, ...], a: to
     return _count_capacity(fock, counts, sum(sizes), a)
 
 
+def _count_rows(counts: tuple[int, ...]) -> int:
+    """Keep small grids in one solve and split larger ones along their widest count axis."""
+    return max(counts) if len(counts) > 1 and math.prod(counts) >= 256 else 1
+
+
+def _count_layer(fock: tuple[int, ...], rows: int, width: int, dim: int) -> tuple[int, int]:
+    """Bound the number of Fock targets evaluated together and the workspace per target and order."""
+    grid = math.prod(fock)
+    layer = grid // max(fock)
+    inputs = len(fock) + 1
+    # With several rows, gather a convolution matrix per Fock input before pairing row indices.
+    workspace = 3 * width if rows == 1 else 2 * width * inputs + 3 * rows
+    workspace += 4 * inputs
+    # Keep these temporaries comparable in size to the resolvent and the output grid.
+    return min(layer, max(1, 4 * (dim**2 + grid) // workspace)), workspace
+
+
 def _count_capacity(fock: tuple[int, ...], counts: tuple[int, ...], dim: int, a: torch.Tensor) -> int:
     """Budget for matrix powers, the triangular solve and products of truncated series."""
     if not fock and len(counts) == 1:
@@ -958,12 +1042,16 @@ def _count_capacity(fock: tuple[int, ...], counts: tuple[int, ...], dim: int, a:
         elements = 3 * steps * (dim**2 + steps)
     else:
         size, grid = math.prod(counts), math.prod(fock)
-        shared = 8 * (4 * size**2 + 6 * size * dim) + 80 * grid * len(fock)
-        elements = 4 * size * (dim**2 + size)
+        rows = _count_rows(counts)
+        width = size // rows
+        # Only indices within a row are needed to solve the exponential series.
+        shared = 8 * (4 * width**2 + 6 * size * dim) + 80 * grid * len(fock)
+        elements = 4 * size * (dim**2 + width)
         if fock:
-            # For each target in the widest possible layer we form products of two count series.
-            layer = grid // max(fock)
-            elements += 4 * grid * size + layer * size * (3 * size + 4 * (len(fock) + 1))
+            layer, workspace = _count_layer(fock, rows, width, dim)
+            if rows > 1:
+                shared += 8 * 4 * rows**2
+            elements += 4 * grid * size + layer * size * workspace
     return _kernel_capacity(a, shared, elements * a.element_size())
 
 
@@ -975,6 +1063,11 @@ def _grouped_coefficients(
         return _single_count_series(a, b, a.new_ones(len(a)), bounds[0])
     axes = sorted(range(len(sizes)), key=lambda i: sizes[i] > 1)
     n = sizes.count(1)
+    if _count_rows(tuple(bounds[i] for i in axes[n:])) > 1:
+        # Use the widest axis for the row recurrence, preserving the other axes.
+        widest = max(axes[n:], key=bounds.__getitem__)
+        axes.remove(widest)
+        axes.insert(n, widest)
     if axes != list(range(len(sizes))):
         offsets = [sum(sizes[:i]) for i in range(len(sizes))]
         order = [offsets[i] + k for i in axes for k in range(sizes[i])]
@@ -1035,6 +1128,54 @@ def _count_resolvent(
     return torch.cat(layers, dim=1).index_select(1, torch.cat(targets).argsort().to(a.device))
 
 
+def _count_exponential(g: torch.Tensor, degrees: torch.Tensor, differences: torch.Tensor, rows: int) -> torch.Tensor:
+    r"""Exponentiate the log series, solving only the first row as a triangular system.
+
+    Write the count generating function as :math:`P(x,z)=\sum_i p_i(z)x^i` and
+    :math:`L=\log P`. The Euler derivative supplies :math:`g_t=|t| L_t`.
+    The row at x=0 uses the Euler recurrence in z alone. Differentiating only
+    in x then gives :math:`i p_i=\sum_{j=1}^i j L_j p_{i-j}`, with truncated
+    multiplication in z. All rows share one convolution matrix per positive j.
+    """
+    width = len(differences)
+    first = g if rows == 1 else g[:, : width - 1]
+    # Indices 0 and -1 denote the missing constant term and out-of-grid differences.
+    lower = functional.pad(first, (1, 1))[:, differences[1:, 1:]]
+    system = degrees[: width - 1].diag() - lower
+    p = torch.linalg.solve_triangular(system, first.unsqueeze(-1), upper=False).squeeze(-1)
+    p = functional.pad(p, (1, 0), value=1)
+    if rows == 1:
+        return p
+    # Reverse the positive rows so that a suffix multiplies p_0, ..., p_{i-1} in order.
+    j = torch.arange(1, rows, device=g.device)
+    factors = j[:, None] / degrees[width - 1 :].reshape(-1, width).to(g.real.dtype)
+    log_rows = g[:, width - 1 :].reshape(len(g), -1, width) * factors
+    blocks = functional.pad(log_rows.flip(1), (0, 1))[:, :, differences].transpose(1, 2).flatten(-2)
+    for i in range(1, rows):
+        value = (blocks[:, :, -i * width :] @ p.unsqueeze(-1)).squeeze(-1)
+        p = torch.cat([p, value / i], dim=-1)
+    return p
+
+
+def _count_products(
+    left: torch.Tensor, right: torch.Tensor, pairs: torch.Tensor, differences: torch.Tensor | None
+) -> torch.Tensor:
+    """Sum truncated series products over the contracted Fock index."""
+    if differences is None:
+        products = left @ right
+        return functional.pad(products.flatten(-2), (0, 1))[..., pairs].sum(-1)
+    # Convolve trailing axes before summing pairs of row indices. Flatten the two
+    # contracted dimensions (trailing count, Fock input) into one matrix product.
+    rows, width = len(pairs), len(differences)
+    left = left.unflatten(-2, (rows, width))
+    left = functional.pad(left, (0, 0, 0, 1))[..., differences, :]  # (..., row, target, count, input)
+    left = left.transpose(-3, -4).flatten(-2).flatten(-3, -2)
+    right = right.unflatten(-1, (rows, width)).movedim(-1, -3).flatten(-3, -2)
+    products = (left @ right).unflatten(-2, (width, rows))
+    terms = functional.pad(products.flatten(-2), (0, 1))[..., pairs].sum(-1)
+    return terms.transpose(-1, -2).flatten(-2)
+
+
 def _count_series(
     a: torch.Tensor, b: torch.Tensor, bounds: tuple[int, ...], sizes: tuple[int, ...], counts: tuple[int, ...]
 ) -> torch.Tensor:
@@ -1056,16 +1197,17 @@ def _count_series(
     trace = (r * ap.mT[:, None]).sum((-1, -2))
     linear = (r @ bp[:, None, :, None]).squeeze(-1)
     g = (trace + degrees * (linear * bp[:, None]).sum(-1)) / 2
-    # Multiplication of two series uses u and t-u for every u <= t, component by component.
-    indices = torch.arange(size, device=a.device)
+    rows = _count_rows(counts)
+    width = size // rows
+    indices = torch.arange(width, device=a.device)
     diff = indices[:, None] - indices
     valid = diff >= 0
     if len(counts) > 1:
-        for column in orders.to(a.device).T:
+        for column in orders[:width].to(a.device).T:
             valid = valid & (column[:, None] >= column)
-    lower = functional.pad(g, (1, 0))[:, diff[1:, 1:].masked_fill(~valid[1:, 1:], 0)]
-    p = torch.linalg.solve_triangular(degrees.diag() - lower, g.unsqueeze(-1), upper=False).squeeze(-1)
-    p = functional.pad(p, (1, 0), value=1)
+    # Fock pairs also discard invalid offsets, so only the masked table needs to survive the solve.
+    diff = diff.masked_fill(~valid, -1)
+    p = _count_exponential(g, degrees, diff, rows)
     if not n:
         return p.reshape(batch, *counts)
     # The same normalized Fock recurrence now multiplies series. Stack [A | b] so one matrix
@@ -1074,16 +1216,27 @@ def _count_series(
     coeff = a[:, None, :n, n:] @ r @ cross[:, None].mT
     initial = torch.cat([a[:, :n, :n], b[:, :n, None]], dim=-1)
     coeff = torch.cat([initial[:, None], coeff], dim=1).transpose(1, 2)
-    convolution = (diff * size + indices).masked_fill(~valid, -1)
+    if rows == 1:
+        differences = None
+    else:
+        differences = diff
+        indices = torch.arange(rows, device=a.device)
+        diff = indices[:, None] - indices
+        valid = diff >= 0
+    pairs = (diff * len(indices) + indices).masked_fill(~valid, -1)
     levels, targets = [p[:, None]], [indices[:1]]
     two_back = levels[0]
+    layer, _ = _count_layer(bounds, rows, width, a.shape[-1])
     for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, a):
-        quadratic = two_back[:, lower] * weights[..., None]
-        linear = levels[-1][:, previous] * inverse_sqrt[:, None]
-        products = coeff[:, mode] @ torch.cat([quadratic, linear.unsqueeze(-2)], dim=-2)
-        terms = functional.pad(products.flatten(-2), (0, 1))[..., convolution].sum(-1)
+        blocks = []
+        for start in range(0, len(ids), layer):
+            block = slice(start, start + layer)
+            quadratic = two_back[:, lower[block]] * weights[block, :, None]
+            linear = levels[-1][:, previous[block]] * inverse_sqrt[block, None]
+            values = torch.cat([quadratic, linear.unsqueeze(-2)], dim=-2)
+            blocks.append(_count_products(coeff[:, mode[block]], values, pairs, differences))
         two_back = levels[-1]
-        levels.append(terms)
+        levels.append(blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=1))
         targets.append(ids)
     order = torch.cat(targets).argsort()
     return torch.cat(levels, dim=1).index_select(1, order).reshape(batch, *bounds, *counts)

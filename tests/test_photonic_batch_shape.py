@@ -147,10 +147,7 @@ def test_gaussian_pnrd_get_prob_mixed_totals_in_requested_order():
     ],
     ids=['double-pure-single', 'double-loss-batch', 'float-pure-batch', 'float-loss-single'],
 )
-def test_gaussian_threshold_probabilities_in_requested_order(dtype, lossy, angles, request):
-    previous_dtype = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous_dtype))
-    torch.set_default_dtype(torch.float64)
+def test_gaussian_threshold_probabilities_in_requested_order(dtype, lossy, angles, double_precision):
     cir = dq.QumodeCircuit(2, 'vac', cutoff=1, backend='gaussian', detector='threshold')
     cir.s(0, r=0.55)
     cir.d(1, r=0.23, theta=0.4)
