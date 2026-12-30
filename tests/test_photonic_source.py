@@ -982,6 +982,21 @@ def test_gkp_bell_matches_optical_circuit(backend, method):
         torch.testing.assert_close(cir().to_fock(), ref().to_fock())
 
 
+def test_gkp_bell_shared_damping_gradient():
+    epsilon = torch.nn.Parameter(torch.tensor(0.32))
+    cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.gkp_bell([1, 0], epsilon=epsilon, env_cutoff=0.02)
+    (parameter,) = cir.parameters()
+    assert parameter is epsilon
+    cir()
+    # The beam splitter preserves the two-mode vacuum. Both inputs contribute to the derivative.
+    probability = cir.get_prob([0, 0])
+    single = dqp.QunaughtStateBargmann(epsilon, env_cutoff=0.02)
+    expected = single.to_fock(1)[:, 0].abs() ** 4
+    torch.testing.assert_close(probability, expected)
+    torch.testing.assert_close(torch.autograd.grad(probability, epsilon), torch.autograd.grad(expected, epsilon))
+
+
 def test_gkp_bell_rejection_preserves_inputs():
     cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
     cir.qunaught(0, epsilon=0.32)
@@ -989,7 +1004,7 @@ def test_gkp_bell_rejection_preserves_inputs():
     with pytest.raises(ValueError, match='wire'):
         cir.gkp_bell([0, True])
     with pytest.raises(ValueError, match='epsilon'):
-        cir.gkp_bell([0, 1], epsilon=(0.38, -1.0))
+        cir.gkp_bell([0, 1], epsilon=(0.38, torch.tensor(-1.0, requires_grad=True)))
     with pytest.raises(NotImplementedError, match='Bosonic'):
         cir.gkp_bell([0, 1], method='controlled')
     assert cir.state is previous

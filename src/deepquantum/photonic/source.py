@@ -230,10 +230,7 @@ class _GridSource(nn.Module):
 
     def forward(self, state: BargmannState) -> BargmannState:
         """Prepare a fresh ket with the input state's readout cutoff."""
-        return self.build(state.cutoff)
-
-    def build(self, cutoff: int) -> BargmannState:
-        """Apply the standalone constructor at the requested output precision."""
+        cutoff = state.cutoff
         device = self._precision.device
         if device.type == 'mps':
             device = torch.device('cpu')
@@ -243,16 +240,6 @@ class _GridSource(nn.Module):
         else:
             grid = QunaughtStateBargmann(epsilon, cutoff=cutoff, **self.options)
         return grid.to(self._precision)
-
-
-class _TrainableGrid(BargmannState):
-    """Initial ket for validating a trainable grid and inspecting its precision before source registration."""
-
-    def __init__(self, *angles: Any, epsilon: Any, cutoff: int, env_cutoff: float | None = None) -> None:
-        source = _GridSource(angles or None, epsilon, env_cutoff)
-        with torch.no_grad():
-            super().__init__(source.build(cutoff), cutoff=cutoff)
-        self.source = source
 
 
 class ThermalSource(nn.Module):
