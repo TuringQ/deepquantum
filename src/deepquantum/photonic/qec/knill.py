@@ -202,8 +202,11 @@ class KnillGKP(nn.Module):
 
     Large input displacements can require double precision. CUDA inputs also
     use double precision for circuit execution and measurement when TF32
-    matrix multiplication is enabled. This cannot recover precision lost
-    while preparing the input tensors.
+    matrix multiplication is enabled. Covariance checks use the supplied
+    covariance dtype and the precision of the conditional updates. For
+    strongly squeezed inputs, use double precision before preparing the
+    state. Casting an already rounded covariance to double cannot restore
+    lost precision and may lead to an uncertainty violation.
 
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes

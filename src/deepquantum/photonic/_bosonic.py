@@ -160,32 +160,49 @@ def _sheared_determinant(base: torch.Tensor, spread: torch.Tensor, axis: int, sl
     return (xx + u) * (transverse + w) - (cross - s * xx + v) ** 2
 
 
+def _shared_component(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Collapse identical local rows, ignoring components excluded by the reading."""
+    if len(values) == 1 or torch.equal(values, values[:1].expand_as(values)):
+        return values[:1]
+    if (weights == 0).any():
+        ref = values[weights.abs().argmax()]
+        if ((values == ref).flatten(1).all(1) | (weights == 0)).all():
+            return ref.unsqueeze(0)
+    return values
+
+
 @torch.no_grad()
 def _check_moments(
-    state: BosonicState,
-    wire: int,
-    input_scale: float = 0.0,
-    *,
-    promoted: bool = False,
-    roundoff: float = 0.0,
+    state: BosonicState, wire: int, input_variances: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate and return the real mean and covariance of a single mode."""
     cov, mean = gaussian_marginal([state.cov[0], state.mean[0]], [wire])
-    if len(cov) > 1 and torch.equal(cov, cov[:1].expand_as(cov)):
-        cov = cov[:1]
-    mean = mean[..., 0]
     weights = state.weight[0]
+    cov = _shared_component(cov, weights)
+    mean = mean[..., 0]
     center, base, spread = _mixture_moments(cov, mean, weights)
     moment = base + spread
     (qq, qp), (pq, pp) = moment.real.tolist()
     vacuum = float(dqp.hbar / (4 * dqp.kappa**2))
     eps = torch.finfo(cov.dtype).eps
-    if promoted or roundoff:
-        # Preserve FP32 allowances only for a single Gaussian, never a signed mixture.
-        if len(cov) != 1 or spread.any():
-            roundoff = 0.0
-        elif promoted:
-            eps = torch.finfo(torch.float32).eps
+    input_scale = eq = ep = 0.0
+    if input_variances is not None:
+        input_variances = _shared_component(input_variances, weights)
+        if len(input_variances) > 1:
+            mass = weights.abs()
+            input_scale = float((input_variances.amax(-1).to(cov.dtype) * (mass / mass.sum())).sum())
+        else:
+            q0, p0 = input_variances[0].tolist()
+            input_scale = max(q0, p0)
+            # Only a single local Gaussian has a common variance reduction.
+            if len(cov) == 1 and not spread.any() and len(_shared_component(mean, weights)) == 1:
+                # Estimate cancellation at the computation precision before
+                # allowing for the precision of the supplied covariance.
+                gamma = 2 * eps / (1 - 2 * eps)  # gamma_4: division, product and two subtractions
+                eq = gamma * (max(0.0, q0 - qq) / vacuum)
+                ep = gamma * (max(0.0, p0 - pp) / vacuum)
+                if input_variances.dtype == torch.float32:
+                    eps = torch.finfo(torch.float32).eps
     weight_tol = 64 * torch.finfo(weights.dtype).eps * weights.abs().sum() / weights.sum().abs()
     real_mean = center.imag.abs().amax() <= weight_tol * math.sqrt(vacuum)
     real_cov = moment.imag.abs().amax() <= weight_tol * vacuum
@@ -194,7 +211,6 @@ def _check_moments(
     # Conditional updates can cancel large off-diagonal terms.
     cross_scale = max(vacuum, math.sqrt(abs(qq)) * math.sqrt(abs(pp)))
     symmetry_tol = min(math.sqrt(eps) * cross_scale, 64 * eps * max(input_scale, cross_scale))
-    symmetry_tol = max(symmetry_tol, roundoff * vacuum)
     if not all(map(math.isfinite, (qq, pp, qp, pq))) or abs(qp - pq) > symmetry_tol:
         raise ValueError('Expected a finite symmetric single-mode covariance')
     # Symmetrize and compare exactly, since even float64 products can round to the same value.
@@ -210,74 +226,25 @@ def _check_moments(
         shear = (int(pp > qq), float(cross) / max(qq, pp))
         _, base, spread = _mixture_moments(cov, mean, weights, shear=shear)
         det = _sheared_determinant(base, spread, *shear)
-    normalized_cross = float(cross) / vacuum
-    scale = (qq / vacuum) * (pp / vacuum) + normalized_cross * normalized_cross
-    tol = min(math.sqrt(eps), 64 * eps * (1 + scale))
-    tol = max(tol, roundoff)
+    q, p, c = qq / vacuum, pp / vacuum, float(cross) / vacuum
+    scale = q * p + c * c
+    # Each homodyne subtracts a rank-one covariance. Cauchy-Schwarz bounds
+    # the sum of absolute cross terms by the geometric mean of the variance drops.
+    ec = math.sqrt(eq) * math.sqrt(ep)
+    extra = abs(p) * eq + abs(q) * ep + 2 * abs(c) * ec + eq * ep + ec * ec
+    tol = min(math.sqrt(eps), 64 * eps * (1 + scale) + extra)
     if qq <= 0 or pp <= 0 or det / Fraction(vacuum) ** 2 < 1 - tol:
-        raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or increase precision')
+        raise ValueError('Unphysical single-mode covariance. Reduce amp_cutoff or prepare at higher precision')
     return center.real, moment.real
-
-
-def _input_roundoff(prepared: torch.Tensor) -> list[float]:
-    """Estimate local roundoff from the prepared covariance, independent of its preparation path."""
-    dim = prepared.shape[-1]
-    cov = prepared[0]
-    if len(cov) > 1 and not torch.equal(cov, cov[:1].expand_as(cov)):
-        return [0.0] * (dim // 2)
-    vacuum = dqp.hbar / (4 * dqp.kappa**2)
-    u = torch.finfo(torch.float32).eps
-
-    raw = cov[0]
-    q, p = raw.diagonal().chunk(2)
-    cross = raw.diagonal(dim // 2)
-    trace = q + p
-    exact = (raw == raw.float()).reshape(2, -1, dim).all((0, 2))
-    limit = u * torch.minimum(trace.square(), 64 * (vacuum**2 + q * p + cross.square())) / vacuum**2
-
-    def fp32_step(x: torch.Tensor) -> torch.Tensor:
-        x = x.float()
-        return (x.nextafter(torch.full_like(x, math.inf)) - x).double()
-
-    def aligned(x: torch.Tensor, step: torch.Tensor, tol: torch.Tensor) -> torch.Tensor:
-        return (step > 2 * tol) & ((x - (x / step).round() * step).abs() <= tol)
-
-    # Phase shifts preserve the trace. Near the uncertainty limit the smaller
-    # variance is at least vacuum**2 / trace, up to rounding.
-    eps = torch.finfo(raw.dtype).eps
-    tol = 64 * eps * trace
-    rotated = aligned(trace, fp32_step(0.5 * vacuum**2 / trace), tol)
-    # A squeeze preserves the determinant. When the two products nearly cancel,
-    # check for FP32 product spacing at the local cross-term scale. Allow an
-    # FP64 perturbation of eps * ||cov||_F**2 when comparing determinants.
-    det = q * p - cross.square()
-    det_tol = eps * (q.square() + p.square() + 2 * cross.square())
-    squeezed = (cross.abs() >= vacuum) & aligned(det, fp32_step(cross.abs()).square(), det_tol)
-    deficit = (vacuum**2 - det + det_tol) / vacuum**2
-    inherited = torch.where(squeezed, torch.minimum(limit, deficit), 0.0)
-    bound = torch.where(rotated, 0.5 * u * (trace / vacuum).square(), inherited)
-    skew = cross - raw.diagonal(-dim // 2)
-    inferred = torch.where((trace > 2 * vacuum) & (skew.abs() <= tol), bound, 0.0)
-    errors = torch.where(exact, limit, inferred.clamp_max(math.sqrt(0.5 * u)))
-    return errors.clamp(0, math.sqrt(u)).tolist()
 
 
 @torch.no_grad()
 def _check_conditional_moments(
     state: BosonicState, input_cov: torch.Tensor, keep: list[int]
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Scale each surviving mode's symmetry check by its input variances and posterior mass."""
-    variances = input_cov.diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, -1)).amax(2).to(state.cov.dtype)
-    if variances.shape[1] > 1:
-        mass = state.weight.abs()
-        variances *= (mass / mass.sum())[..., None]
-    scales = variances.sum((0, 1)).tolist()
-    promoted = state.cov.dtype == torch.double and input_cov.dtype == torch.float32
-    errors = _input_roundoff(input_cov) if input_cov.dtype == torch.double else [0.0] * len(scales)
-    return [
-        _check_moments(state, wire, scales[original], promoted=promoted, roundoff=errors[original])
-        for wire, original in enumerate(keep)
-    ]
+    """Match each surviving mode to its q and p variances before the Bell measurement."""
+    variances = input_cov[0].diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, -1))
+    return [_check_moments(state, wire, variances[:, :, original]) for wire, original in enumerate(keep)]
 
 
 def _index_centers(mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
