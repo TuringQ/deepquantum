@@ -47,10 +47,7 @@ def test_qubit_deepcopy_trainable_mps():
         torch.testing.assert_close(torch.autograd.grad(z, theta)[0], -theta.sin())
 
 
-def test_qubit_default_double_precision(request):
-    previous = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous))
-    torch.set_default_dtype(torch.double)
+def test_qubit_default_double_precision(double_precision):
     cir = dq.QubitCircuit(1)
     cir.h(0)
     cir.ry(0, 0.35)

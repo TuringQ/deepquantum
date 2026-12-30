@@ -9,7 +9,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-pytestmark = pytest.mark.usefixtures('photonic_double_precision')
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 def _normal(x, variance):
@@ -17,9 +17,9 @@ def _normal(x, variance):
 
 
 @pytest.mark.parametrize('noisy', [False, True])
-def test_heralded_photon_then_homodyne(noisy, photonic_device, nondefault_photonic_units):
+def test_heralded_photon_then_homodyne(noisy, torch_device, nondefault_photonic_units):
     """Project a split single photon. The off-diagonal entry tests LO phase and signed gain."""
-    device = photonic_device
+    device = torch_device
     v = dqp.hbar / (4 * dqp.kappa**2)
     dtype = torch.float if device == 'mps' else torch.double
     variables = tuple(torch.tensor(x, requires_grad=True) for x in (0.54, 0.63, 0.28, -0.2))
@@ -262,9 +262,9 @@ def _submode_reference(backend):
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
-def test_submode_fixed_records_and_gradients(backend, photonic_device):
+def test_submode_fixed_records_and_gradients(backend, torch_device):
     reference = _submode_reference(backend)
-    actual = _submode_feedback(backend, photonic_device, torch.float)
+    actual = _submode_feedback(backend, torch_device, torch.float)
     torch.testing.assert_close(actual, reference, atol=4e-5, rtol=3e-4)
 
 

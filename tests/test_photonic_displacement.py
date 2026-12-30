@@ -3,7 +3,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-pytestmark = pytest.mark.usefixtures('photonic_double_precision')
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'fock'])

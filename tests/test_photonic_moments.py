@@ -161,9 +161,8 @@ def test_registered_quadratures_and_explicit_queries(backend):
 
 @pytest.mark.parametrize('backend', ['fock', 'gaussian', 'bosonic', 'bargmann'])
 @pytest.mark.parametrize('units', [(2.0, 2**-0.5), (1.3, 0.8)])
-def test_gaussian_moments_and_mode_order(backend, units, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', units[0])
-    monkeypatch.setattr(dqp, 'kappa', units[1])
+def test_gaussian_moments_and_mode_order(backend, units, set_photonic_units):
+    set_photonic_units(*units)
 
     def build(name, cutoff=14):
         cir = dq.QumodeCircuit(2, 'vac', cutoff=cutoff, backend=name, basis=False, den_mat=True)
@@ -211,21 +210,15 @@ def test_gaussian_moments_and_mode_order(backend, units, monkeypatch):
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_non_gaussian_moments_against_operator_matrices(backend, den_mat):
-    torch.manual_seed(41)
-    ket = torch.randn(2, 3, 3, dtype=torch.complex128)
-    ket = ket / ket.flatten(1).norm(dim=-1)[:, None, None]
-    vector = ket.flatten(1)
-    density = vector[:, :, None] * vector[:, None, :].conj()
-    if den_mat:
-        density = 0.65 * density + 0.35 * density.flip((-1, -2))
-    source = 0.2 * density.reshape(2, 3, 3, 3, 3) if den_mat else math.sqrt(0.2) * ket
+def test_non_gaussian_moments_against_operator_matrices(backend, den_mat, make_fock_batch):
+    state, density = make_fock_batch((2, 3, 3), den_mat, seed=41)
+    source = (0.2 if den_mat else math.sqrt(0.2)) * state
     cir = dq.QumodeCircuit(2, source, cutoff=3, backend=backend, basis=False, den_mat=den_mat)
     state = cir()
 
     # One extra level keeps quadrature products exact at the highest occupied Fock level.
     padded = torch.zeros(2, 4, 4, 4, 4, dtype=torch.complex128)
-    padded[:, :3, :3, :3, :3] = density.reshape(2, 3, 3, 3, 3)
+    padded[:, :3, :3, :3, :3] = density
     density = padded.reshape(2, 16, 16)
     annihilation = torch.diag(torch.arange(1, 4, dtype=torch.double).sqrt().to(torch.complex128), diagonal=1)
     x = (annihilation + annihilation.mH) * dqp.hbar**0.5 / (2 * dqp.kappa)
@@ -565,24 +558,13 @@ def gradient_device(request):
     return request.param
 
 
-def _require_complex_solve(device):
-    if device == 'mps':
-        matrix = torch.eye(1, device=device, dtype=torch.complex64)
-        try:
-            torch.linalg.solve(matrix, matrix)
-        except RuntimeError as error:
-            if 'MPS only supports floats' not in str(error):
-                raise
-            pytest.skip('This PyTorch MPS backend requires a real matrix for torch.linalg.solve')
-
-
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann', 'fock'])
 @pytest.mark.parametrize('nloss', [1, 2])
-def test_transmittance_grad_of_complete_objective(backend, nloss, gradient_device):
+def test_transmittance_grad_of_complete_objective(backend, nloss, gradient_device, require_complex_solve):
     # One field squared and two transmitted fields in succession both give T.
     device, dtype = gradient_device
     if backend == 'bargmann':
-        _require_complex_solve(device)
+        require_complex_solve(device)
     cir = dq.QumodeCircuit(1, 'vac', cutoff=10, backend=backend, basis=False, den_mat=True)
     cir.d(0, 0.5, 0.0)
     for _ in range(nloss):
@@ -624,10 +606,10 @@ def test_transmittance_grad_of_fock_basis_survival():
 
 @pytest.mark.parametrize('detector', ['pnrd', 'threshold', 'click'])
 @pytest.mark.parametrize('coordinate', ['power', 'angle'])
-def test_full_loss_gaussian_count_gradients(detector, coordinate, gradient_device):
+def test_full_loss_gaussian_count_gradients(detector, coordinate, gradient_device, require_complex_solve):
     device, dtype = gradient_device
     if detector != 'click':
-        _require_complex_solve(device)
+        require_complex_solve(device)
     cir = dq.QumodeCircuit(1, 'vac', backend='gaussian', cutoff=3, detector=detector)
     cir.thermal(0, nbar=torch.tensor(0.1, dtype=dtype))
     cir.d(0, 0.5, 0.0)

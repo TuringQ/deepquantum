@@ -91,16 +91,9 @@ def test_post_select_circuit_detector_and_override(backend):
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_threshold_multimode_against_explicit_fock_sum(backend, den_mat):
-    torch.manual_seed(37)
-    ket = torch.randn(2, 3, 3, 3, dtype=torch.complex128)
-    ket = ket / ket.flatten(1).norm(dim=-1)[:, None, None, None]
-    vector = ket.flatten(1)
-    density = vector[:, :, None] * vector[:, None, :].conj()
-    if den_mat:
-        density = 0.65 * density + 0.35 * density.flip((-1, -2))
-    density = density.reshape(2, *([3] * 6))
-    cir = dq.QumodeCircuit(3, density if den_mat else ket, cutoff=3, backend=backend, basis=False, den_mat=den_mat)
+def test_threshold_multimode_against_explicit_fock_sum(backend, den_mat, make_fock_batch):
+    state, density = make_fock_batch((2, 3, 3, 3), den_mat, seed=37)
+    cir = dq.QumodeCircuit(3, state, cutoff=3, backend=backend, basis=False, den_mat=den_mat)
     cir()
     for clicks in ([1, 0], [1, 1]):
         selected, probability = cir.post_select([2, 0], clicks, detector='threshold', normalize=False)
@@ -570,15 +563,15 @@ def test_conditional_fock_budget_preserves_gradients(monkeypatch, den_mat):
 
 @pytest.mark.parametrize('backend', ['fock', 'gaussian'])
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_device_dtype(photonic_device, backend, den_mat):
+def test_device_dtype(torch_device, backend, den_mat):
     cir = dq.QumodeCircuit(2, 'vac', cutoff=4, backend=backend, basis=False, den_mat=den_mat)
     cir.s2([0, 1], 0.2)
-    cir.to(device=photonic_device, dtype=torch.float32)
+    cir.to(device=torch_device, dtype=torch.float32)
     cir()
     state, prob = post_select_tensor(cir, 0, 1, cutoff=4, normalize=False)
     assert state.dtype == torch.complex64
     assert prob.dtype == torch.float32
-    assert state.device.type == prob.device.type == photonic_device
+    assert state.device.type == prob.device.type == torch_device
     reference = (1 - math.tanh(0.2) ** 2) * math.tanh(0.2) ** 2
     assert math.isclose(prob.item(), reference, abs_tol=2e-6)
 

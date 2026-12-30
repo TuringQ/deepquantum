@@ -5,7 +5,7 @@ import deepquantum as dq
 import deepquantum.photonic as dqp
 
 
-def test_scalar_controls_preserve_default_double_precision(photonic_double_precision):
+def test_scalar_controls_preserve_default_double_precision(double_precision):
     cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     cir.s(0, 0.35)
     cir.d(0, 0.27)
@@ -19,7 +19,7 @@ def test_scalar_controls_preserve_default_double_precision(photonic_double_preci
 
 
 @pytest.mark.parametrize('backend, stepwise', [('gaussian', False), ('bosonic', True), ('fock', False)])
-def test_scalar_gates_with_single_precision_input(backend, stepwise, photonic_double_precision):
+def test_scalar_gates_with_single_precision_input(backend, stepwise, double_precision):
     cir = dq.QumodeCircuit(1, 'vac', backend=backend, basis=False, cutoff=12)
     cir.init_state.to(torch.float32)
     cir.d(0, 0.35, 0.27)
@@ -33,7 +33,7 @@ def test_scalar_gates_with_single_precision_input(backend, stepwise, photonic_do
     torch.testing.assert_close(torch.autograd.grad(mean.sum(), x)[0], -0.7 * phase.sin().float())
 
 
-def test_fock_mps_product_state_precision(photonic_double_precision):
+def test_fock_mps_product_state_precision(double_precision):
     cir = dq.QumodeCircuit(2, [1, 0], cutoff=2, basis=False, mps=True)
     assert all(site.dtype == torch.cdouble for site in cir.init_state.tensors)
     # Exercise mixed precision separately from the initial product state.
@@ -43,7 +43,7 @@ def test_fock_mps_product_state_precision(photonic_double_precision):
     torch.testing.assert_close(state[0, 1].real, torch.tensor(0.35).sin(), atol=1e-12, rtol=0)
 
 
-def test_double_precision_controls_act_on_single_precision_means(photonic_double_precision):
+def test_double_precision_controls_act_on_single_precision_means(double_precision):
     cir = dq.QumodeCircuit(1, 'vac', backend='gaussian')
     cir.d(0, 1.0)
     cir.float()

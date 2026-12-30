@@ -14,20 +14,9 @@ except ModuleNotFoundError as exc:
     pytest.skip(f'{exc.name} is required for this comparison', allow_module_level=True)
 
 
-def test_random_circuit():
+def test_random_circuit(random_fock_circuit_input):
     """Compare with Perceval."""
-    max_mode = 7
-    max_device = 100
-    nmode = np.random.randint(2, max_mode)
-    ndevice = np.random.randint(10, max_device)
-    ini_state_pre = np.random.randn(nmode)
-    ini_state_pre = ini_state_pre - ini_state_pre.min()
-    ini_state_pre = np.round(ini_state_pre / ini_state_pre.sum() * nmode)
-    ini_state_pre[ini_state_pre < 0] = 0
-    if ini_state_pre.sum() != nmode:
-        ini_state_pre[ini_state_pre.argmax()] += nmode - ini_state_pre.sum()
-    ini_state = [int(i) for i in ini_state_pre]
-    assert np.sum(ini_state_pre) == nmode
+    nmode, ndevice, ini_state = random_fock_circuit_input
     cir_pcvl = pcvl.Circuit(nmode)
     cir_dq = dq.QumodeCircuit(nmode=nmode, init_state=ini_state, cutoff=sum(ini_state) + 1, basis=True)
     encode = True

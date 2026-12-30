@@ -5,7 +5,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-pytestmark = pytest.mark.usefixtures('photonic_double_precision')
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 @pytest.mark.parametrize('delay', [0.0, 1e-23, 1e-12])
@@ -101,9 +101,8 @@ def test_input_isometry_preserves_number_coherences(backend, den_mat):
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'fock'])
-def test_squeezed_modes_matches_explicit_circuit(backend, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.0)
-    monkeypatch.setattr(dqp, 'kappa', 0.6)
+def test_squeezed_modes_matches_explicit_circuit(backend, set_photonic_units):
+    set_photonic_units(1.0, 0.6)
     cir = dqp.QumodeCircuit(2, 'vac', cutoff=4, backend=backend, basis=False, den_mat=backend == 'fock')
     cir.s(0, r=0.3, theta=0.2)
     cir.bs([0, 1], [0.4, 0.1])

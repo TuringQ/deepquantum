@@ -117,9 +117,8 @@ def test_gaussian_fourth_moment_of_one_mode(squeezed):
 
 @pytest.mark.parametrize('device', _cpu_mps)
 @pytest.mark.parametrize('centered', [False, True])
-def test_gaussian_single_mode_matches_joint_recurrence(device, centered, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 0.5)
-    monkeypatch.setattr(dqp, 'kappa', 1.0)
+def test_gaussian_single_mode_matches_joint_recurrence(device, centered, set_photonic_units):
+    set_photonic_units(0.5, 1.0)
     dtype = torch.double if device == 'cpu' else torch.float
     cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     cir.thermal(0, 0.4)
@@ -183,10 +182,8 @@ def test_fock_number_state_non_gaussian_moments(den_mat):
 
 
 @pytest.mark.parametrize('units', [(2.0, 2 ** (-0.5)), (1.0, 0.5), (0.5, 1.0), (2.0, 1.0)])
-def test_four_backend_parity_with_loss_and_units(units, monkeypatch):
-    hbar, kappa = units
-    monkeypatch.setattr(dqp, 'hbar', hbar)
-    monkeypatch.setattr(dqp, 'kappa', kappa)
+def test_four_backend_parity_with_loss_and_units(units, set_photonic_units):
+    set_photonic_units(*units)
 
     def build(backend):
         kw = {}
@@ -495,27 +492,16 @@ def test_batched_autograd_gradients_match_finite_difference(backend):
     torch.testing.assert_close(data.grad, fd_grad, atol=1e-6, rtol=1e-5)
 
 
-def _require_complex_solve(device: str) -> None:
-    if device == 'mps':
-        matrix = torch.eye(1, device=device, dtype=torch.complex64)
-        try:
-            torch.linalg.solve(matrix, matrix)
-        except RuntimeError as error:
-            if 'MPS only supports floats' not in str(error):
-                raise
-            pytest.skip('This PyTorch MPS backend requires a real matrix for torch.linalg.solve')
-
-
-@pytest.mark.parametrize('device', ['cpu', 'cuda', pytest.param('mps', marks=_requires_mps)])
+# Keep the existing [backend-dtype-device] IDs when routing devices through the shared fixture.
+@pytest.mark.parametrize('torch_device', ['cpu', 'cuda', 'mps'], indirect=True)
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'bargmann', 'fock'])
-def test_photon_number_moments_device_dtype_and_grad(device, dtype, backend):
-    if device == 'cuda' and not torch.cuda.is_available():
-        pytest.skip('CUDA is unavailable')
+def test_photon_number_moments_device_dtype_and_grad(torch_device, dtype, backend, require_complex_solve):
+    device = torch_device
     if device == 'mps' and dtype == torch.float64:
         pytest.skip('MPS does not support float64')
     if backend == 'bargmann':
-        _require_complex_solve(device)
+        require_complex_solve(device)
 
     def build_and_eval(target_device):
         if backend == 'bosonic':

@@ -7,7 +7,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-pytestmark = pytest.mark.usefixtures('photonic_double_precision')
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 def _marginal_at(state, x, phi):
@@ -240,8 +240,8 @@ def test_odd_cat_cancellation():
 
 
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, photonic_device):
-    device = photonic_device
+def test_scaled_grid_after_conditioning_on_a_qunaught(den_mat, torch_device):
+    device = torch_device
     pair = dqp.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
     pair.qunaught(0, 0.34, env_cutoff=0.03)
     pair.gkp(1, label='+i')
@@ -275,8 +275,8 @@ def test_trainable_grid_draws_missing_angles_only_once():
 
 
 @pytest.mark.parametrize('source', ['gkp', 'label', 'qunaught'])
-def test_grid_controls_are_live_across_forward_and_backward(source, photonic_device):
-    device = photonic_device
+def test_grid_controls_are_live_across_forward_and_backward(source, torch_device):
+    device = torch_device
     cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
     epsilon = torch.nn.Parameter(torch.tensor(0.32))
     theta = torch.tensor(0.63, requires_grad=True)

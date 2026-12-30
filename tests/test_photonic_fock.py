@@ -11,10 +11,8 @@ from deepquantum.qmath import evolve_state
 
 @pytest.mark.parametrize('backend', ['fock', 'bargmann'])
 @pytest.mark.parametrize('den_mat', [False, True])
-def test_fock_amplitude_list_precision_and_gradient(backend, den_mat, request):
-    previous = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous))
-    torch.set_default_dtype(torch.float32)
+def test_fock_amplitude_list_precision_and_gradient(backend, den_mat, set_default_dtype):
+    set_default_dtype(torch.float32)
     t = torch.tensor(0.35, dtype=torch.double, requires_grad=True)
     state = [(t.cos(), [0]), (t.sin(), [1])]
     cir = dq.QumodeCircuit(1, state, backend=backend, basis=False, cutoff=2, den_mat=den_mat)
@@ -24,7 +22,7 @@ def test_fock_amplitude_list_precision_and_gradient(backend, den_mat, request):
     torch.testing.assert_close(torch.autograd.grad(mean, t)[0], 2 * (2 * t).cos(), atol=1e-12, rtol=0)
 
 
-def test_fock_amplitude_list_device_and_promotion(photonic_double_precision):
+def test_fock_amplitude_list_device_and_promotion(double_precision):
     a = torch.tensor(0.6, dtype=torch.float32)
     b = torch.tensor(0.8j, dtype=torch.cfloat)
     with torch.device('meta'):
@@ -113,7 +111,7 @@ def test_large_photon_normalization_and_homodyne(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS is not available')
-def test_product_factorial_mps_dtype(photonic_double_precision):
+def test_product_factorial_mps_dtype(double_precision):
     counts = torch.tensor([3], dtype=torch.long, device='mps')
     expected = torch.tensor([6.0], dtype=torch.float32, device='mps')
     torch.testing.assert_close(product_factorial(counts), expected)

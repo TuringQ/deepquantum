@@ -17,10 +17,8 @@ cdtype = torch.complex128
 
 
 @pytest.mark.parametrize('default', [torch.float32, torch.float64])
-def test_bargmann_construction_precision(default, request):
-    previous = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous))
-    torch.set_default_dtype(default)
+def test_bargmann_construction_precision(default, set_default_dtype):
+    set_default_dtype(default)
     for state in ('vac', [1], [(0.35j, [1])]):
         assert dq.BargmannState(state).to_fock(2).dtype == torch.tensor(0j).dtype
 

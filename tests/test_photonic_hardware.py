@@ -8,7 +8,7 @@ from torch.func import functional_call, stack_module_state, vmap
 import deepquantum.photonic as dqp
 from deepquantum.photonic.hardware import _PARAMETERS
 
-pytestmark = pytest.mark.usefixtures('photonic_double_precision')
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 def circuit():
