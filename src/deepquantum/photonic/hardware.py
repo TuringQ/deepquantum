@@ -35,15 +35,7 @@ from .gate import (
 from .measurement import Homodyne, _HomodyneSettings
 from .operation import Delay, Operation
 from .source import Submodes
-
-
-def _register_scalar(module: nn.Module, name: str, value: float | torch.Tensor) -> None:
-    if not isinstance(value, torch.Tensor):
-        value = torch.tensor(value, dtype=torch.get_default_dtype())
-    if isinstance(value, nn.Parameter):
-        module.register_parameter(name, value)
-    else:
-        module.register_buffer(name, value)
+from .utils import _register_scalar
 
 
 def _check_scalar(value: torch.Tensor, name: str, low: float | None = None, high: float | None = None) -> None:

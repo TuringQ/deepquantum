@@ -6,7 +6,8 @@ that limit directly. For native power inputs, _Field and _Readout pass the
 curvature of a built-in readout through the ordinary backward call.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
@@ -224,6 +225,16 @@ def _attach(value: Any, fields: _Fields) -> Any:
     return value
 
 
+@contextmanager
+def _record_fields(fields: _Fields) -> Iterator[None]:
+    """Collect loss fields for one call and restore the enclosing recording on exit."""
+    token = _recording.set(_Recording(fields))
+    try:
+        yield
+    finally:
+        _recording.reset(token)
+
+
 def _record_loss_fields(forward: Callable) -> Callable:
     @wraps(forward)
     def run(circuit: Any, *args: Any, **kwargs: Any) -> Any:
@@ -231,11 +242,8 @@ def _record_loss_fields(forward: Callable) -> Callable:
 
         parent = _recording.get()
         fields = []
-        token = _recording.set(_Recording(fields))
-        try:
+        with _record_fields(fields):
             value = forward(circuit, *args, **kwargs)
-        finally:
-            _recording.reset(token)
         inherited = getattr(value, '_loss_fields', ())
         if inherited or len(fields) > 1:
             fields = _merge_fields(inherited, fields)
@@ -259,11 +267,8 @@ def _loss_readout(readout: Callable, *, detector: bool = False) -> Callable:
         # A detector can introduce its own zero field after the optical forward pass.
         # Collect it on this call only, without changing the saved circuit.
         fields = list(fields or ())
-        token = _recording.set(_Recording(fields))
-        try:
+        with _record_fields(fields):
             value = readout(owner, *args, **kwargs)
-        finally:
-            _recording.reset(token)
         return _attach(value, fields)
 
     return read

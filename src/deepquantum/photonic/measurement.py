@@ -19,7 +19,7 @@ from .gate import Displacement, PhaseShift
 from .operation import Operation, evolve_den_mat, evolve_state
 from .qmath import sample_homodyne_fock, sample_reject_bosonic
 from .state import BargmannState, FockStateBosonic
-from .utils import _chunk_capacity
+from .utils import _basis_wires, _chunk_capacity
 
 
 def _quadrature_records(samples: Any, dtype: torch.dtype) -> torch.Tensor:
@@ -236,6 +236,11 @@ class _HomodyneSettings:
     bias: torch.Tensor
     variance: torch.Tensor
 
+    def _lo_rows(self, coefficients: torch.Tensor) -> torch.Tensor:
+        """Complex annihilation coefficients for the rotated and scaled LO quadratures."""
+        phase = torch.complex(self.phi.cos(), -self.phi.sin())
+        return coefficients.conj() * (phase * self.scale)[:, None]
+
     def measure_bargmann(
         self,
         state: BargmannState,
@@ -250,8 +255,7 @@ class _HomodyneSettings:
         d = coefficients.shape[1]
         vacuum = dqp.hbar / (4 * dqp.kappa**2)
         std = (self.scale.square() * vacuum + self.variance).sqrt()
-        phase = torch.complex(self.phi.cos(), -self.phi.sin())
-        u = coefficients.conj() * (phase * self.scale * vacuum**0.5 / std)[:, None]
+        u = self._lo_rows(coefficients) * (vacuum**0.5 / std)[:, None]
         mixed = d > 1 or self.variance.requires_grad or bool((self.variance != 0).any())
         remaining = list(range(state.nmode // d))
         records = []
@@ -299,10 +303,9 @@ class _HomodyneSettings:
         d = coefficients.shape[-1]
         n = cov.shape[-1] // 2
         rows = coefficients.new_zeros(len(wires), n)
-        modes = [w * d + k for w in wires for k in range(d)]
-        rows[:, modes] = torch.block_diag(*coefficients.conj().unbind())
-        rows = rows * torch.complex(self.phi.cos(), -self.phi.sin())[:, None]
-        projection = torch.cat([rows.real, -rows.imag], -1) * self.scale[:, None]
+        modes = _basis_wires(wires, d)
+        rows[:, modes] = torch.block_diag(*self._lo_rows(coefficients).unbind())
+        projection = torch.cat([rows.real, -rows.imag], -1)
         cross = cov @ projection.mT
         var = projection @ cross + self.variance.diag()
         center = (projection @ mean).squeeze(-1) + self.bias

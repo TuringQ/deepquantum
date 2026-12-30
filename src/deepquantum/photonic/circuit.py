@@ -106,7 +106,7 @@ from .state import (
     combine_bosonic_states,
 )
 from .torontonian_ import torontonian
-from .utils import _chunk_capacity
+from .utils import _basis_wires, _chunk_capacity
 
 if TYPE_CHECKING:
     from .submode import _SubmodeBlocks, _SubmodeCircuit
@@ -857,9 +857,7 @@ class QumodeCircuit(Operation):
         if self.backend == 'bosonic' and cov.ndim == 3:
             cov = cov.unsqueeze(0)
         if self.hardware_model is not None:
-            wires = self.wires
-            if self._with_delay:
-                wires = [self._unroll_dict[wire][-1] for wire in self.wires]
+            wires = self._concurrent_wires(self.wires)
             cov, mean = self.hardware_model([cov, mean], operators, self.backend, wires, self.operators)
         elif stepwise:
             cov, mean = operators([cov, mean])
@@ -912,7 +910,7 @@ class QumodeCircuit(Operation):
             if not self.den_mat:
                 raise ValueError('A Bargmann kernel representing a density operator requires den_mat=True')
             state = state.to_dm()
-        spatial = [self._unroll_dict[w][-1] for w in self.wires] if self._with_delay else self.wires
+        spatial = self._concurrent_wires(self.wires)
         result = self._evolve_mapped_modes(state, data if self.ndata else None, spatial, state.nmode)
         if self._with_delay:
             result = self._shift_state(result)
@@ -954,7 +952,7 @@ class QumodeCircuit(Operation):
                     like = fresh if isinstance(fresh, BargmannState) else view.init_state
                     loops = self._tdm_vacuum((nmode - self.nmode) * len(block), like)
                 inputs.append((block, view, self._join_tdm_memory(loops, fresh, len(block))))
-        spatial = [self._unroll_dict[w][-1] for w in self.wires]
+        spatial = self._concurrent_wires(self.wires)
         run = self.hardware_model._new_run(self.backend, spatial) if self.hardware_model is not None else None
         states, blocks = [], []
         for block, view, joint in inputs:
@@ -973,10 +971,8 @@ class QumodeCircuit(Operation):
         """Return the spatial readout circuit, tracing out TDM loop modes on the first readout."""
         plan = self._submode_circuit
         if plan is not None and self._with_delay and plan.state is None:
-            from .submode import _basis_wires
-
             result = self._get_output_state()
-            spatial = [self._unroll_dict[w][-1] for w in self.wires]
+            spatial = self._concurrent_wires(self.wires)
             states = tuple(
                 self._tdm_marginal(state, _basis_wires(spatial, len(block))) for block, state in result._factors()
             )
@@ -1007,11 +1003,9 @@ class QumodeCircuit(Operation):
     ) -> list[torch.Tensor] | BargmannState:
         """Place the loop memory and independent spatial inputs in concurrent wire order."""
         nloop = (self._nmode_tdm - self.nmode) * nsubmode
-        spatial = [self._unroll_dict[w][-1] for w in self.wires]
+        spatial = self._concurrent_wires(self.wires)
         loops = list(self._tdm_loop_map())
         if nsubmode > 1:
-            from .submode import _basis_wires
-
             spatial, loops = _basis_wires(spatial, nsubmode), _basis_wires(loops, nsubmode)
         if self.backend == 'bargmann':
             if not isinstance(memory, BargmannState) or memory.nmode != nloop:
@@ -1048,8 +1042,6 @@ class QumodeCircuit(Operation):
         loops = list(self._tdm_loop_map())
         nmode = self._nmode_tdm
         if self._uses_submodes:
-            from .submode import _basis_wires
-
             if (
                 not isinstance(state, dqp.SubmodeResult)
                 or state.backend != self.backend
@@ -1236,6 +1228,12 @@ class QumodeCircuit(Operation):
                 self._out_fock_basis = self._get_all_fock_basis(state[0])
         return state
 
+    def _concurrent_wires(self, wires: list[int]) -> list[int]:
+        """Map spatial ports to this step's output modes in the requested order."""
+        if not self._with_delay:
+            return wires
+        return [self._unroll_dict[wire][-1] for wire in wires]
+
     def _prepare_unroll_dict(self) -> dict[int, list]:
         """Reuse TDM mappings while operation identities and wiring remain unchanged."""
         structure = (
@@ -1286,9 +1284,7 @@ class QumodeCircuit(Operation):
                     self._tdm_gate_map.append(((index, j), gate, (wire,) if j == 0 else (), loop_wires))
             else:
                 self._tdm_gate_map.append(((index,), op, tuple(op.wires), None))
-        self._tdm_measurement_map = [
-            (op, tuple(self._unroll_dict[wire][-1] for wire in op.wires)) for op in self.measurements
-        ]
+        self._tdm_measurement_map = [(op, tuple(self._concurrent_wires(op.wires))) for op in self.measurements]
         self._tdm_structure = structure
         return self._unroll_dict
 
@@ -1320,7 +1316,7 @@ class QumodeCircuit(Operation):
         if not self._with_delay:
             return self.operators
         if spatial_wires is None:
-            spatial_wires = [self._unroll_dict[wire][-1] for wire in self.wires]
+            spatial_wires = self._concurrent_wires(self.wires)
         nmode = self._nmode_tdm if nmode is None else nmode
         operators = nn.Sequential()
         for _, gate, wires in self._mapped_gates(spatial_wires, step, loop_wire_map):
@@ -1356,10 +1352,7 @@ class QumodeCircuit(Operation):
             raise ValueError('tdm_output_wires() requires at least one delay loop')
         if not isinstance(nstep, int) or isinstance(nstep, bool) or nstep < 1:
             raise ValueError('nstep must be a positive integer')
-        first = torch.tensor(
-            [self._unroll_dict[wire][-1] for wire in range(self.nmode)],
-            dtype=torch.long,
-        )
+        first = torch.tensor(self._concurrent_wires(list(range(self.nmode))), dtype=torch.long)
         if nstep == 1:
             return first.unsqueeze(0)
         later = torch.arange(
@@ -1473,7 +1466,7 @@ class QumodeCircuit(Operation):
         self, time_steps: range | torch.Tensor, wires: list[int], data: torch.Tensor | None, window: int | None
     ) -> 'Generator[list[torch.Tensor] | BargmannState | dqp.SubmodeResult, None, None]':
         """Propagate the loop modes and retained outputs, with one state per independent basis block."""
-        from .submode import _basis_wires, _build_submode_circuit, _tdm_submode_inputs
+        from .submode import _build_submode_circuit, _tdm_submode_inputs
 
         loop_map = self._tdm_loop_map()
         nloop = len(loop_map)
@@ -1556,7 +1549,7 @@ class QumodeCircuit(Operation):
     def _tdm_marginal(state: list[torch.Tensor] | BargmannState, keep: list[int]) -> list[torch.Tensor] | BargmannState:
         """Trace out the complement of ``keep`` and restore the requested mode order."""
         if isinstance(state, BargmannState):
-            return state if keep == list(range(state.nmode)) else state._marginal(keep)
+            return state._marginal(keep)
         return gaussian_marginal(state, keep)
 
     def _prepare_tdm_readout(
@@ -1731,10 +1724,11 @@ class QumodeCircuit(Operation):
         operation_map = defaultdict(list)
         wire_map = []
         for i in range(nstep):
-            spatial_wires = [
-                self._unroll_dict[wire][-1] if i == 0 else self._nmode_tdm + self.nmode * (i - 1) + wire
-                for wire in self.wires
-            ]
+            spatial_wires = (
+                self._concurrent_wires(self.wires)
+                if i == 0
+                else [self._nmode_tdm + self.nmode * (i - 1) + wire for wire in self.wires]
+            )
             wire_map.append(spatial_wires)
             for op_location, gate, gate_wires in self._mapped_gates(spatial_wires, i):
                 encode = self.operators[op_location[0]] in self.encoders
@@ -1790,8 +1784,6 @@ class QumodeCircuit(Operation):
                     else:
                         idx_shift.extend(shift_func(idx, nstep))
         if nsubmode > 1:
-            from .submode import _basis_wires
-
             idx_shift = _basis_wires(idx_shift, nsubmode)
         if isinstance(state, BargmannState):
             return state.reorder(idx_shift)
@@ -2032,8 +2024,8 @@ class QumodeCircuit(Operation):
             if refer_state is not None or unitary is not None:
                 raise ValueError('Bargmann probabilities use the most recent forward state.')
             counts = tuple(_spatial_counts(final_state, self.nmode))
-            ports = self._bargmann_ports(detector)
-            wires = tuple(self._unroll_dict[w][-1] for w in self.wires) if self._with_delay else tuple(self.wires)
+            ports = self._readout_ports()
+            wires = self._concurrent_wires(self.wires)
             _, weight = ports._condition_bargmann_on_counts(wires, counts, detector)
             return self._event_weight(weight)
         if (submode_circuit := self._spatial_submode_readout()) is not None:
@@ -2519,20 +2511,17 @@ class QumodeCircuit(Operation):
         if not isinstance(shots, int) or isinstance(shots, bool) or shots < int(with_state):
             raise ValueError('shots must be a nonnegative integer and with_state=True requires at least one shot.')
         wires = moment_wires(wires, self.nmode)
-        source = self._state_for_photon_counting(detector)
-        nsubmode = 1
-        if isinstance(source, dqp.SubmodeResult):
-            nsubmode, source = source.nsubmode, source.to_joint()
+        ports = self._readout_ports(as_bargmann=self.backend == 'gaussian', threshold=detector == 'threshold')
+        source, nsubmode = ports.to_joint(), ports.nsubmode
         if self.backend == 'fock':
             if self.basis or self.mps or isinstance(self, DistributedQumodeCircuit):
                 raise NotImplementedError('Fock conditional trajectories require state tensors (basis=False).')
             return self._sample_fock_count_records(source, shots, wires, nsubmode, detector, with_prob)
         if not isinstance(source, BargmannState):
             raise NotImplementedError('Native conditional trajectories require a Gaussian or Bargmann output.')
-        ports = [self._unroll_dict[w][-1] for w in wires] if self._with_delay else wires
         remaining = list(range(source.nmode))
         positions = []
-        for port in ports:
+        for port in self._concurrent_wires(wires):
             group = [port * nsubmode + k for k in range(nsubmode)]
             positions.append([remaining.index(w) for w in group])
             remaining = [w for w in remaining if w not in group]
@@ -2912,8 +2901,7 @@ class QumodeCircuit(Operation):
 
         See https://arxiv.org/pdf/2108.01622
         """
-        if self._with_delay:
-            wires = [self._unroll_dict[wire][-1] for wire in wires]
+        wires = self._concurrent_wires(wires)
         if isinstance(self.state, dict) and detector == self._state_detector:
             return self._measure_dict(shots, with_prob, wires)
         cov, mean = self._get_output_state()
@@ -3096,8 +3084,7 @@ class QumodeCircuit(Operation):
         if wires is None:
             wires = self.wires
         wires = sorted(self._convert_indices(wires))
-        if self._with_delay:
-            wires = [self._unroll_dict[wire][-1] for wire in wires]
+        wires = self._concurrent_wires(wires)
         state = self._get_output_state()
         if self.backend == 'bargmann':
             return state.photon_number_mean_var(wires)
@@ -3248,7 +3235,7 @@ class QumodeCircuit(Operation):
             raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
         if self.backend == 'bargmann':
             if self._with_delay:
-                wires = [self._unroll_dict[w][-1] for w in moment_wires(wires, self.nmode)]
+                wires = self._concurrent_wires(moment_wires(wires, self.nmode))
             return state.photon_number_moments(
                 wires,
                 powers=powers,
@@ -3294,15 +3281,13 @@ class QumodeCircuit(Operation):
             )
         raise NotImplementedError(f'photon_number_moments does not support backend {self.backend!r}')
 
-    def _quadrature_settings(self, wires: int | list[int] | None, phi: Any) -> tuple[list[int], Any]:
-        """Resolve terminal quadrature coordinates, preserving registration or query order."""
-        if wires is None and phi is None and self.measurements:
+    def _quadrature_settings(self, wires: int | list[int] | None, phi: Any) -> tuple[list[int], Any, bool]:
+        """Resolve spatial ports and angles before mapping delays or binding detector rules."""
+        registered = wires is None and phi is None and bool(self.measurements)
+        if registered:
             wires = [measurement.wires[0] for measurement in self.measurements]
             phi = torch.cat([measurement.phi for measurement in self.measurements])
-        selected = moment_wires(self.wires if wires is None else wires, self.nmode)
-        if self._with_delay and self._submode_circuit is None:
-            selected = [self._unroll_dict[w][-1] for w in selected]
-        return selected, phi
+        return moment_wires(wires, self.nmode), phi, registered
 
     def _submode_quadratures(
         self,
@@ -3366,9 +3351,10 @@ class QumodeCircuit(Operation):
                 stacklevel=2,
             )
         state = self._get_output_state()
-        wires, phi = self._quadrature_settings(wires, phi)
+        wires, phi, _ = self._quadrature_settings(wires, phi)
         if (selected := self._submode_quadratures(wires, phi, normalize=normalize, lo=lo)) is not None:
             return selected
+        wires = self._concurrent_wires(wires)
         if self.backend == 'bargmann':
             if normalize is None:
                 # Preserve the two-argument call and tensor angles for existing state subclasses.
@@ -3470,13 +3456,14 @@ class QumodeCircuit(Operation):
         if centered is None:
             centered = powers is None
         state = self._get_output_state()
-        wires, phi = self._quadrature_settings(wires, phi)
+        wires, phi, _ = self._quadrature_settings(wires, phi)
         if (
             selected := self._submode_quadratures(
                 wires, phi, powers=powers, centered=centered, normalize=normalize, lo=lo
             )
         ) is not None:
             return selected
+        wires = self._concurrent_wires(wires)
         if self.backend == 'bargmann':
             if phi is None and powers is None:
                 # Existing state subclasses can implement the original covariance/mean signature.
@@ -3526,11 +3513,7 @@ class QumodeCircuit(Operation):
             reference = state.real
         else:
             reference = state[0].real
-        registered = wires is None and phi is None and len(self.measurements) > 0
-        if registered:
-            wires = [measurement.wires[0] for measurement in self.measurements]
-            phi = torch.cat([measurement.phi for measurement in self.measurements])
-        selected = moment_wires(wires, self.nmode)
+        selected, phi, registered = self._quadrature_settings(wires, phi)
         angles = quadrature_angles(phi, len(selected), reference)
         model = self.hardware_model
         if model is None:
@@ -3581,19 +3564,15 @@ class QumodeCircuit(Operation):
         if lo is not None and self._submode_circuit is None:
             raise ValueError('Configure orthogonal basis modes before specifying local-oscillator coefficients.')
         wires, settings = self._homodyne_settings(wires, phi)
-        if self._with_delay:
-            wires = [self._unroll_dict[w][-1] for w in wires]
-        source = self._state_for_photon_counting('pnrd') if as_bargmann else self._get_output_state()
-        d = 1
-        if isinstance(source, dqp.SubmodeResult):
-            d = source.nsubmode
-            source = source.to_joint()
+        wires = self._concurrent_wires(wires)
+        ports = self._readout_ports(as_bargmann=as_bargmann)
+        source = ports.to_joint()
         reference = source.mat_a if isinstance(source, BargmannState) else source[0]
         if samples is not None:
             samples = Generaldyne._format_samples(samples, reference, len(wires))
             if not bool(torch.isfinite(samples).all()):
                 raise ValueError('samples must contain finite quadrature outcomes.')
-        coefficients = _lo_coefficients(lo, len(wires), d, reference)
+        coefficients = _lo_coefficients(lo, len(wires), ports.nsubmode, reference)
         return wires, settings, source, coefficients, samples
 
     @partial(_loss_readout, detector=True)
@@ -3632,30 +3611,30 @@ class QumodeCircuit(Operation):
             result of ``post_select(..., normalize=False)``, it includes that input weight.
             ``info['conditional_density']`` divides it out.
         """
-        from .submode import _basis_wires
-
         if self.backend not in ('gaussian', 'bargmann'):
             raise NotImplementedError('post_select_homodyne supports Gaussian and Bargmann outputs.')
         if samples is None:
             raise ValueError('Specify the observed Homodyne records in samples.')
         wires, settings, state, coefficients, samples = self._homodyne_inputs(wires, phi, lo, samples, as_bargmann=True)
-        remaining = [w for w in range(self._nmode_tdm) if w not in wires]
-        keep = remaining if keep is None else moment_wires(keep, self._nmode_tdm)
-        if set(keep) & set(wires):
-            raise ValueError('Only unmeasured ports can be retained.')
+        keep, positions = self._retained_ports(wires, keep)
         state, _ = settings.measure_bargmann(state, wires, coefficients, samples)
-        state = state._marginal(_basis_wires([remaining.index(w) for w in keep], coefficients.shape[-1]))
-        density = self._event_weight(state.norm())
-        if normalize and keep:
-            if bool((density <= 0).any()):
-                raise ValueError('Cannot normalize a zero-density record.')
-            state = state._normalize(density)
+        state = state._marginal(_basis_wires(positions, coefficients.shape[-1]))
+        state, density = self._homodyne_output(state, normalize=normalize and bool(keep))
         output = state if keep else None
         if not return_info:
             return output, density
         weight, conditional = self._conditional_weight(density)
         info = {'remaining_wires': tuple(keep), 'input_weight': weight, 'conditional_density': conditional}
         return output, density, info
+
+    def _homodyne_output(self, state: BargmannState, *, normalize: bool = True) -> tuple[BargmannState, torch.Tensor]:
+        """Extract the record density before normalizing a retained Bargmann kernel."""
+        density = self._event_weight(state.norm())
+        if normalize:
+            if bool((density <= 0).any()):
+                raise ValueError('Cannot normalize a zero-density record.')
+            state = state._normalize(density)
+        return state, density
 
     def _get_local_covs_means(
         self, cov: torch.Tensor, mean: torch.Tensor, wires: list[int]
@@ -3770,8 +3749,6 @@ class QumodeCircuit(Operation):
         if self.backend != 'fock' and self._submode_circuit is None and (submode is not None or lo is not None):
             raise NotImplementedError('submode and lo require the Fock backend or orthogonal basis modes')
         wires, photons, cutoff = self._prepare_post_select(wires, photons, detector, cutoff)
-        if self._with_delay:
-            wires = tuple(self._unroll_dict[w][-1] for w in wires)
         if self.backend == 'fock' and cutoff > self.cutoff:
             raise ValueError('Output cutoff must lie within the simulated Fock space')
         state, probability, remaining = self._post_select_spatial(
@@ -3783,29 +3760,22 @@ class QumodeCircuit(Operation):
             state = state[(slice(None), *([slice(cutoff)] * (state.ndim - 1)))]
         return self._finish_post_select(state, probability, remaining, normalize=normalize, return_info=return_info)
 
-    def _state_for_photon_counting(
-        self, detector: str
-    ) -> 'torch.Tensor | BargmannState | dqp.SubmodeResult | list[torch.Tensor] | tuple[torch.Tensor, ...]':
-        """Get the retained state for photon counting, converting Gaussian moments to a Bargmann kernel."""
+    def _readout_ports(self, *, as_bargmann: bool = False, threshold: bool = False) -> 'dqp.SubmodeResult':
+        """Group ordinary and multimode outputs by port, optionally converting Gaussian moments to a kernel."""
         source = self._get_output_state()
-        if self.backend != 'gaussian':
-            return source
+        if isinstance(source, dqp.SubmodeResult):
+            ports = source
+        else:
+            den_mat = source.den_mat if isinstance(source, BargmannState) else self.den_mat
+            ports = dqp.SubmodeResult(source, self._nmode_tdm, 1, self.backend, den_mat, False)
+        if self.backend != 'gaussian' or not as_bargmann:
+            return ports
         if self._state_units != (dqp.hbar, dqp.kappa):
             raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
-        pure = self._known_pure_gaussian_output() if detector == 'pnrd' else self._state_gaussian_ket
-        submodes = isinstance(source, dqp.SubmodeResult)
-        cov, mean = source.to_joint() if submodes else source
-        state = BargmannState([cov, mean], cutoff=self.cutoff, den_mat=detector == 'threshold' or not pure)
-        if submodes:
-            return replace(source, data=state, backend='bargmann', den_mat=state.den_mat, factorized=False, blocks=())
-        return state
-
-    def _bargmann_ports(self, detector: str) -> 'dqp.SubmodeResult':
-        """Give ordinary and multimode ports the same grouping and retained-wire semantics."""
-        source = self._state_for_photon_counting(detector)
-        if isinstance(source, BargmannState):
-            return dqp.SubmodeResult(source, source.nmode, 1, 'bargmann', source.den_mat, False)
-        return source
+        den_mat = threshold or not self._known_pure_gaussian_output()
+        cov, mean = ports.to_joint()
+        state = BargmannState([cov, mean], cutoff=self.cutoff, den_mat=den_mat)
+        return replace(ports, data=state, backend='bargmann', den_mat=state.den_mat, factorized=False, blocks=())
 
     def _known_pure_gaussian_output(self) -> bool:
         """Check the saved preparation once when Gaussian unitaries preserve its purity."""
@@ -3835,8 +3805,8 @@ class QumodeCircuit(Operation):
         photons: int | list[int] | tuple[int, ...] | torch.Tensor,
         detector: str,
         cutoff: int | None,
-    ) -> tuple[tuple[int, ...], tuple[int, ...], int]:
-        """Validate the detector, measured outcomes and output cutoff."""
+    ) -> tuple[list[int], tuple[int, ...], int]:
+        """Validate the measured outcomes and cutoff and map the detector ports."""
         if detector == 'click':
             raise NotImplementedError('Click-counting post-selection is not implemented')
         if self.mps or (self._with_delay and self.backend == 'fock') or isinstance(self, DistributedQumodeCircuit):
@@ -3879,7 +3849,7 @@ class QumodeCircuit(Operation):
             raise ValueError('cutoff must be a positive integer') from exc
         if cutoff < 1:
             raise ValueError('cutoff must be a positive integer')
-        return wires, photons, cutoff
+        return self._concurrent_wires(list(wires)), photons, cutoff
 
     @staticmethod
     def _event_weight(probability: torch.Tensor) -> torch.Tensor:
@@ -3897,8 +3867,14 @@ class QumodeCircuit(Operation):
             weight = self._get_output_state().norm()
         else:
             weight = math.prod(block.norm() for _, block in self._get_output_state()._factors())
-        safe = torch.where(weight > 0, weight, torch.ones_like(weight))
-        return weight, torch.where(weight > 0, value / safe, torch.full_like(weight, float('nan')))
+        return weight, self._weight_fraction(value, weight)
+
+    @staticmethod
+    def _weight_fraction(value: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Report undefined fractions as NaN without dividing by zero in the backward pass."""
+        positive = weight > 0
+        safe = torch.where(positive, weight, torch.ones_like(weight))
+        return torch.where(positive, value / safe, torch.full_like(weight, float('nan')))
 
     def _finish_post_select(
         self,
@@ -3929,26 +3905,32 @@ class QumodeCircuit(Operation):
             state = FockState(state, basis=False, den_mat=True)
         if not return_info:
             return state, probability
-        safe_probability = torch.where(probability > 0, probability, torch.ones_like(probability))
-        fraction = (
-            None
-            if native
-            else torch.where(probability > 0, mass / safe_probability, torch.full_like(probability, float('nan')))
-        )
         info = {
             'remaining_wires': tuple(remaining),
             'representation': 'dm' if state.den_mat else 'ket',
             'probability_in_cutoff': mass,
-            'retained_fraction': fraction,
+            'retained_fraction': None if native else self._weight_fraction(mass, probability),
             'source_cutoff': self.cutoff if self.backend == 'fock' else None,
         }
         if native:
             info['input_weight'], info['conditional_probability'] = self._conditional_weight(probability)
         return state, probability, info
 
+    def _retained_ports(self, wires: list[int], keep: int | list[int] | None) -> tuple[list[int], list[int]]:
+        """Return original port labels and their positions after removing the measured ports."""
+        measured = set(wires)
+        remaining = [w for w in range(self._nmode_tdm) if w not in measured]
+        if keep is None:
+            return remaining, list(range(len(remaining)))
+        keep = moment_wires(keep, self._nmode_tdm)
+        if measured.intersection(keep):
+            raise ValueError('Only unmeasured ports can be retained.')
+        positions = {wire: i for i, wire in enumerate(remaining)}
+        return keep, [positions[w] for w in keep]
+
     def _post_select_spatial(
         self,
-        wires: tuple[int, ...],
+        wires: list[int],
         photons: tuple[int, ...],
         keep: int | list[int] | None = None,
         detector: str = 'pnrd',
@@ -3959,11 +3941,7 @@ class QumodeCircuit(Operation):
         """Return the weighted conditional state, event weight and retained spatial labels."""
         from .qmath import _condition_fock_on_counts
 
-        wires, photons = list(wires), list(photons)
-        nmode = self._nmode_tdm if self._with_delay else self.nmode
-        keep = [w for w in range(nmode) if w not in wires] if keep is None else moment_wires(keep, nmode)
-        if not keep or set(keep) & set(wires):
-            raise ValueError('Retain at least one unmeasured spatial wire.')
+        keep, positions = self._retained_ports(wires, keep)
         submode_circuit = self._submode_circuit
         d = 1 if submode_circuit is None else submode_circuit.nsubmode
         if self.backend == 'fock' and detector == 'pnrd' and any(n > d * (self.cutoff - 1) for n in photons):
@@ -3973,10 +3951,12 @@ class QumodeCircuit(Operation):
         if submode is not None and (type(submode) is not int or not 0 <= submode < d):
             raise ValueError('submode must index the common submode basis.')
         if self.backend != 'fock':
-            state, probability = self._bargmann_ports(detector)._condition_bargmann_on_counts(
-                tuple(wires), tuple(photons), detector, keep=keep, submode=submode, lo=lo
+            ports = self._readout_ports(as_bargmann=True, threshold=detector == 'threshold')
+            state, probability = ports._condition_bargmann_on_counts(
+                wires, photons, detector, positions=positions, submode=submode, lo=lo
             )
             return state, probability, tuple(keep)
+        photons = list(photons)
         retained = list(range(d)) if submode is None else [submode]
         if lo is not None:
             from .submode import _lo_coefficients
@@ -3984,7 +3964,7 @@ class QumodeCircuit(Operation):
             reference = self.init_state.state
             coefficients = _lo_coefficients(lo, len(keep), d, reference)
             retained = (coefficients.abs().sum(0) != 0).nonzero().flatten().tolist()
-        selected = [w * d + k for w in keep for k in retained]
+        selected = _basis_wires(keep, d, retained)
         measured = [[w * d + k for k in range(d)] for w in wires]
         if submode_circuit is not None and submode_circuit.factorized:
             from .submode import _post_select_spatial
@@ -4019,8 +3999,6 @@ class QumodeCircuit(Operation):
         self, shots: int, wires: int | list[int] | None, phi: Any, lo: Any, samples: Any
     ) -> tuple[BargmannState | list[torch.Tensor] | None, torch.Tensor, torch.Tensor | None]:
         """Return the full conditional state, records and joint density in shot-major order."""
-        from .submode import _basis_wires
-
         if type(shots) is not int or shots < 1:
             raise ValueError('shots must be a positive integer.')
         if self.measurements:
@@ -4035,10 +4013,7 @@ class QumodeCircuit(Operation):
         )
         if state is None:
             return None, records, None
-        density = self._event_weight(state.norm())
-        if bool((density <= 0).any()):
-            raise ValueError('Cannot normalize a zero-density record.')
-        state = state._normalize(density)
+        state, density = self._homodyne_output(state)
         # Embed the retained conditional modes back at their concurrent positions.
         d = coefficients.shape[-1]
         keep = _basis_wires([w for w in range(self._nmode_tdm) if w not in wires], d)
@@ -4117,7 +4092,7 @@ class QumodeCircuit(Operation):
             if phi is None:
                 selected = sorted(selected)
             self._prepare_unroll_dict()
-            mapped = [self._unroll_dict[w][-1] for w in selected] if self._with_delay else selected
+            mapped = self._concurrent_wires(selected)
             if calibrated:
                 self._validate_hardware_model(self.hardware_model)
                 return self._measure_homodyne_hardware(shots, mapped, phi, self.hardware_model, selected)
@@ -4127,11 +4102,7 @@ class QumodeCircuit(Operation):
         if phi is not None and not self.measurements:
             selected = self.wires if wires is None else self._convert_indices(wires)
             reference = self.state if self.backend == 'fock' else self.state[0]
-            angles = torch.as_tensor(phi, device=reference.device, dtype=reference.real.dtype).flatten()
-            if angles.numel() == 1:
-                angles = angles.expand(len(selected))
-            if len(angles) != len(selected):
-                raise ValueError('phi must be scalar or match the measured wires.')
+            angles = quadrature_angles(phi, len(selected), reference, flatten=True)
             if self.backend == 'fock':
                 view = copy(self)
                 view.state = self.tensor_rep(self.state)
@@ -4227,11 +4198,7 @@ class QumodeCircuit(Operation):
     ) -> torch.Tensor:
         """Apply detector rules to a saved state without constructing shot-wise conditional states."""
         reference = self.state.real if self.backend == 'fock' else self.state[0]
-        angles = torch.as_tensor(0.0 if phi is None else phi, dtype=reference.dtype, device=reference.device).flatten()
-        if angles.numel() == 1:
-            angles = angles.expand(len(wires))
-        if angles.numel() != len(wires):
-            raise ValueError('phi must be scalar or match the measured wires.')
+        angles = quadrature_angles(phi, len(wires), reference, flatten=True)
         sources = [
             Homodyne(angle, max(spatial_wires) + 1, wire) for wire, angle in zip(spatial_wires, angles, strict=True)
         ]
@@ -4427,15 +4394,14 @@ class QumodeCircuit(Operation):
             p: Relative phase in units of :math:`\pi`. Use 0 for even or 1 for odd. Default: 1
         """
         if self.backend == 'bargmann':
-            (wire,) = self._convert_indices(wires)
-            self.sources[str(wire)] = _CatSource(r, theta, p).to(self.init_state.device)
-            self._invalidate_state()
-            return
-        if self.backend != 'bosonic':
+            state = _CatSource(r, theta, p)
+        elif self.backend == 'bosonic':
+            state = CatState(r=r, theta=theta, p=p, cutoff=self.cutoff)
+        else:
             raise NotImplementedError('Cat states require the Bosonic or Bargmann backend.')
-        self._set_local_state(wires, CatState(r=r, theta=theta, p=p, cutoff=self.cutoff))
+        self._set_local_state(wires, state)
 
-    def _set_local_state(self, wire: int, state: BosonicState | BargmannState) -> None:
+    def _set_local_state(self, wire: int, state: BosonicState | BargmannState | _CatSource) -> None:
         """Register an independent one-mode input, replacing only the source on its wire."""
         (wire,) = self._convert_indices(wire)
         device = self.init_state.mat_a.device if self.backend == 'bargmann' else self.init_state.cov.device

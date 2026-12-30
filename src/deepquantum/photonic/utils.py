@@ -3,6 +3,7 @@
 import gzip
 import pickle
 from bisect import bisect_left
+from collections.abc import Sequence
 from functools import cache
 from operator import index
 from typing import Any
@@ -16,6 +17,22 @@ import deepquantum.photonic as dqp
 
 _DEFAULT_CHUNK_BYTES = 8 * 1024**2
 _chunk_budgets: dict[torch.device, int] = {}
+
+
+def _register_scalar(module: torch.nn.Module, name: str, value: float | torch.Tensor) -> None:
+    """Keep supplied parameters trainable and register other controls as buffers."""
+    if isinstance(value, torch.nn.Parameter):
+        module.register_parameter(name, value)
+    else:
+        if not isinstance(value, torch.Tensor):
+            value = torch.tensor(value, dtype=torch.get_default_dtype())
+        module.register_buffer(name, value)
+
+
+def _basis_wires(spatial: Sequence[int], size: int, basis: Sequence[int] | None = None) -> list[int]:
+    """Map ports to joint mode indices in spatial-then-basis order."""
+    basis = range(size) if basis is None else basis
+    return [w * size + k for w in spatial for k in basis]
 
 
 def set_hbar(hbar: float) -> None:

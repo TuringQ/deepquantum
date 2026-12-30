@@ -12,6 +12,7 @@ from ..qmath import partial_trace
 from .bargmann import BargmannPolyExp, _gaussian_bargmann
 from .qmath import _normalize_coefficients
 from .state import BargmannState, GKPStateBargmann, QunaughtStateBargmann, _cat_overlap
+from .utils import _register_scalar
 
 if TYPE_CHECKING:
     from .hardware import _HardwareRun
@@ -172,24 +173,22 @@ class _CatSource(nn.Module):
             value = torch.as_tensor(value)
             if value.numel() != 1 or value.is_complex() or not bool(torch.isfinite(value).all()):
                 raise ValueError(f'{name} must be a finite real scalar.')
-            if isinstance(value, nn.Parameter):
-                self.register_parameter(name, value)
-            else:
-                self.register_buffer(name, value)
+            _register_scalar(self, name, value)
 
     def forward(self, state: BargmannState) -> BargmannState:
         """Prepare a normalized ket at the circuit precision, keeping trainable controls live."""
         r, theta, p = (x.to(state.mat_a.real).reshape(()) for x in (self.r, self.theta, self.p))
         alpha = torch.complex(r * theta.cos(), r * theta.sin())
-        phase, _, norm = _cat_overlap(r.square(), p)
+        intensity = r.square()
+        phase, _, norm = _cat_overlap(intensity, p)
         # Normalized coherent components of a weak odd cat cancel to order 1/norm.
         if bool(norm < math.sqrt(torch.finfo(r.dtype).eps)):
             raise ValueError(
                 'Cat coherence cancellation exceeds the kernel precision. Use a larger r or higher precision.'
             )
-        if bool(r.square() / 2 >= -math.log(torch.finfo(r.dtype).tiny)):
+        if bool(intensity / 2 >= -math.log(torch.finfo(r.dtype).tiny)):
             raise ValueError('Cat displacement exceeds the kernel precision. Use a smaller r or higher precision.')
-        c = torch.stack([alpha.new_ones(()), phase.conj()]) * ((-r.square() / 2).exp() / (2 * norm).sqrt())
+        c = torch.stack([alpha.new_ones(()), phase.conj()]) * ((-intensity / 2).exp() / (2 * norm).sqrt())
         b = torch.stack([alpha, -alpha])
         kernel = BargmannPolyExp._from_tensors(alpha.new_zeros(1, 2, 1, 1), b[None, :, None], c[None])
         return BargmannState(kernel, cutoff=state.cutoff)
@@ -208,12 +207,9 @@ class _GridSource(nn.Module):
             if value is None and name != 'epsilon':
                 # Circuit angles are sampled once, including when only damping is trained.
                 value = torch.rand(()) * 2 * torch.pi
-            if isinstance(value, nn.Parameter):
-                self.register_parameter(name, value)
-            else:
-                if not isinstance(value, torch.Tensor):
-                    value = torch.as_tensor(value, dtype=torch.double)
-                self.register_buffer(name, value)
+            if not isinstance(value, torch.Tensor):
+                value = torch.as_tensor(value, dtype=torch.double)
+            _register_scalar(self, name, value)
         # The grid constructors default to double even when their controls are float.
         self.register_buffer('_precision', torch.ones((), dtype=torch.double), persistent=False)
 

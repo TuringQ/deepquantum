@@ -39,6 +39,7 @@ from .qmath import (
 )
 from .source import SinglePhotonSource, Submodes
 from .state import BargmannState, BosonicState, FockState, GaussianState
+from .utils import _basis_wires
 
 _OpticalState = torch.Tensor | list[torch.Tensor] | BargmannState
 _StateT = TypeVar('_StateT', bound=_OpticalState)
@@ -127,11 +128,11 @@ class SubmodeResult:
 
     def _condition_bargmann_on_counts(
         self,
-        wires: tuple[int, ...],
+        wires: list[int],
         photons: tuple[int, ...],
         detector: str,
         *,
-        keep: list[int] | None = None,
+        positions: list[int] | None = None,
         submode: int | None = None,
         lo: Any = None,
     ) -> tuple[BargmannState, torch.Tensor]:
@@ -142,15 +143,13 @@ class SubmodeResult:
         groups = [[w * self.nsubmode + k for k in range(self.nsubmode)] for w in wires]
         state = joint._condition_on_counts(groups, photons, detector)
         probability = state.norm()
-        if keep is None:
+        if positions is None:
             return state, probability
-        remaining = [w for w in range(self.nmode) if w not in wires]
-        positions = [remaining.index(w) for w in keep]
         if lo is not None:
-            reduced = SubmodeResult(state, len(remaining), self.nsubmode, 'bargmann', state.den_mat, False)
+            reduced = SubmodeResult(state, self.nmode - len(wires), self.nsubmode, 'bargmann', state.den_mat, False)
             return _bargmann_lo_state(reduced, positions, lo), probability
-        basis = range(self.nsubmode) if submode is None else [submode]
-        return state._marginal([w * self.nsubmode + k for w in positions for k in basis]), probability
+        basis = None if submode is None else [submode]
+        return state._marginal(_basis_wires(positions, self.nsubmode, basis)), probability
 
 
 register_pytree_node(
@@ -161,11 +160,6 @@ register_pytree_node(
     ),
     lambda values, context: SubmodeResult(values[0], *context),
 )
-
-
-def _basis_wires(spatial: Sequence[int], size: int) -> list[int]:
-    """Map spatial wires to their consecutive indices in one orthogonal-basis block."""
-    return [w * size + k for w in spatial for k in range(size)]
 
 
 def _post_select_spatial(
@@ -189,7 +183,7 @@ def _post_select_spatial(
         size = len(block)
         retained = [(w, k) for w in keep for k in block if k in retained_submodes]
         selected = [w * size + block.index(k) for w, k in retained]
-        measured = [w * size + k for w in wires for k in range(size)]
+        measured = _basis_wires(wires, size)
         values = _fock_conditional_blocks(state, result.nmode * size, cutoff, measured, selected, result.den_mat)
         if size == 1:
             values = values[(slice(None),) + tuple(slice(0, n + 1) for n in photons)]
@@ -346,7 +340,7 @@ def _fock_lo_moments(
     first, covariance, mass = 0, 0, 1
     for block, state in factors:
         nmode = result.nmode * len(block)
-        selected = [w * len(block) + k for w in wires for k in range(len(block))]
+        selected = _basis_wires(wires, len(block))
         weight = fock_state_weight(state, nmode, cutoff, result.den_mat)
         safe = torch.where(weight == 0, 1, weight)
         profile = coefficients[:, list(block)]
@@ -385,7 +379,7 @@ def _bargmann_lo_state(result: SubmodeResult, wires: list[int], lo: Any) -> Barg
     for block, state in factors:
         kept = [k for k in block if k in active]
         if kept:
-            selected = [w * len(block) + block.index(k) for w in wires for k in kept]
+            selected = _basis_wires(wires, len(block), [block.index(k) for k in kept])
             states.append(state._marginal(selected))
             blocks.append([active.index(k) for k in kept])
         else:
@@ -440,7 +434,7 @@ def _lo_view(
         reduced, blocks, mass = [], [], 1
         for block, state in factors:
             kept = [k for k in block if k in active]
-            selected = [w * len(block) + block.index(k) for w in wires for k in kept]
+            selected = _basis_wires(wires, len(block), [block.index(k) for k in kept])
             density = _fock_conditional_blocks(state, result.nmode * len(block), cutoff, [], selected, result.den_mat)
             if kept:
                 reduced.append(density.reshape([-1] + [cutoff] * (2 * len(selected))))
