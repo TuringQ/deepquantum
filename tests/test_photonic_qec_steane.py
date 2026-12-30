@@ -20,7 +20,14 @@ def photonic_units(monkeypatch):
 
 
 def test_qec_public_api():
-    assert set(qec.__all__) == {'SteaneGKP', 'gkp_decode', 'DecodeResult'}
+    assert set(qec.__all__) == {
+        'SteaneGKP',
+        'KnillGKP',
+        'KnillMeasurementError',
+        'KnillRecord',
+        'gkp_decode',
+        'DecodeResult',
+    }
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -205,6 +212,28 @@ def test_steane_conditional_mixture_and_reference_modes(wires, hbar, kappa, monk
     torch.testing.assert_close(out.weight[0], posterior + 0j, atol=1e-11, rtol=1e-11)
 
 
+def test_steane_circuit_matches_joint_state():
+    cir = dq.QumodeCircuit(3, 'vac', backend='bosonic', cutoff=9)
+    for wire, label in enumerate(('+i', '+', '0')):
+        cir.gkp(wire, label=label, epsilon=0.7, amp_cutoff=1e-5)
+    cir.loss_t(0, 0.9)
+    ec = qec.SteaneGKP(0, 1, 2)
+    with pytest.raises(MemoryError):
+        qec.SteaneGKP(0, 1, 2, max_bytes=1)(cir)
+    assert cir.state is None
+    joint = dqp.BosonicState(cir(), cutoff=cir.cutoff)
+    cir(state=dqp.BosonicState('vac', nmode=3))
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(19)
+        expected, ref = ec(joint)
+        torch.default_generator.manual_seed(19)
+        out, result = ec(cir)
+    assert out.cutoff == 9 and len(cir.operators) == 1 and not cir.measurements
+    torch.testing.assert_close(result.samples, ref.samples)
+    torch.testing.assert_close(result.displacement, ref.displacement)
+    torch.testing.assert_close((out.cov, out.mean, out.weight), (expected.cov, expected.mean, expected.weight))
+
+
 def test_steane_signed_gkp_conditioning():
     """Condition signed GKP terms analytically at the sampled readouts."""
     torch.manual_seed(27)
@@ -309,6 +338,19 @@ def test_steane_real_inputs_match_complex(cov_dtype, mean_dtype, real_mean, real
         torch.testing.assert_close(getattr(out, key), getattr(expected, key))
 
 
+@pytest.mark.parametrize('dtype', [torch.float32, torch.long])
+def test_steane_integer_inputs(dtype):
+    dqp.set_hbar(2.0)
+    ec = qec.SteaneGKP(0, 1, 2)
+    terms = [torch.eye(6, dtype=dtype), torch.zeros(6, 1, dtype=torch.long), torch.tensor([1])]
+    with torch.random.fork_rng(devices=[]):
+        _, reference = ec(dqp.BosonicState('vac', nmode=3).float())
+    for state in (terms, dqp.BosonicState(terms)):
+        with torch.random.fork_rng(devices=[]):
+            _, record = ec(state)
+        torch.testing.assert_close(record.samples, reference.samples)
+
+
 def test_steane_zero_gain_marks_feedback_applied():
     _, record = qec.SteaneGKP(0, 1, 2, gain=0.0)(dqp.BosonicState('vac', nmode=3))
     assert record.feedback_applied and not record.displacement.any()
@@ -360,19 +402,23 @@ def test_steane_checks_original_covariance_units(rank):
         ec(joint)
 
 
-def test_steane_rejects_changed_units(monkeypatch):
+@pytest.mark.parametrize('protocol', [qec.SteaneGKP, qec.KnillGKP])
+def test_gkp_rejects_changed_units(monkeypatch, protocol):
     monkeypatch.setattr(dqp, 'hbar', 2.0)
-    ec = qec.SteaneGKP(0, 1, 2)
+    ec = protocol(0, 1, 2)
     cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
     cir.loss_t(0, inputs=0.8, encode=True)
     joint = cir(torch.tensor([0.8], requires_grad=True))
     state, _ = ec(joint)
+    ec(cir)
+    prepared = cir.state
     monkeypatch.setattr(dqp, 'hbar', 1.0)
     # Only covariances seen by this corrector are known. A fresh state in
     # the new units can reuse dimensionless weights from an earlier run.
-    for obj in (joint, dqp.BosonicState(joint), state):
+    for obj in (joint, dqp.BosonicState(joint), state, cir, prepared, dqp.BosonicState(prepared)):
         with pytest.raises(ValueError, match='units changed'):
             ec(obj)
+    assert cir.state is prepared
     fresh = dqp.BosonicState('vac', nmode=3)
     _, result = ec([fresh.cov, fresh.mean, joint[2]])
     assert result.spacing == math.sqrt(math.pi)
@@ -405,14 +451,21 @@ def test_steane_round_trip_without_live_tensor_references():
 
 
 def test_steane_invalid_inputs():
-    for wires in [(0, 0, 1), (0, 1, -1), (0, 1, True), (1, 2, 2.5)]:
+    state = dqp.BosonicState('vac', nmode=3)
+    rng = torch.get_rng_state()
+    for wires in [(0, 2, 2), (1, 1, 2), (0, 1, -1), (0, True, 2), (0, 1, 2.0)]:
         with pytest.raises(ValueError, match='wire'):
             qec.SteaneGKP(*wires)
+        ec = qec.SteaneGKP(0, 1, 2)
+        ec.data_wire, ec.q_ancilla_wire, ec.p_ancilla_wire = wires
+        with pytest.raises(ValueError, match='wire'):
+            ec(state)
+
     ec = qec.SteaneGKP(0, 1, 2)
     with pytest.raises(ValueError, match='wire'):
         ec(dqp.BosonicState('vac', nmode=2))
+    assert torch.equal(torch.get_rng_state(), rng)
     with pytest.raises(TypeError, match='Bosonic'):
         ec(dqp.GaussianState('vac', nmode=3))
-    state = dqp.BosonicState('vac', nmode=3)
     with pytest.raises(ValueError, match='single'):
         ec([s.expand(2, *s.shape[1:]) for s in [state.cov, state.mean, state.weight]])

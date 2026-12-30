@@ -24,7 +24,7 @@ from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_d
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
 from .bargmann import _total_photon_probabilities
-from .channel import DisplacementChannel, OPA, PhotonLoss
+from .channel import DisplacementChannel, OPA, PhotonLoss, _CalibratedLossChannel
 from .decompose import UnitaryDecomposer
 from .distributed import measure_dist
 from .draw import DrawCircuit
@@ -456,6 +456,26 @@ class QumodeCircuit(Operation):
             cir._ntau_dict[key].extend(value)
         return cir
 
+    def _prepare_double(self) -> list[torch.Tensor]:
+        """Evaluate the preparation in FP64 without changing global TF32 settings."""
+        overrides, promoted = {}, {}
+        seen = set()
+        for path, module in self.named_modules():
+            # add(..., wires=...) shallow-copies gates. Swapping a shared registry
+            # twice would restore the temporary tensor instead of the original one.
+            for fields in (module._parameters, module._buffers):
+                if id(fields) in seen:
+                    continue
+                seen.add(id(fields))
+                for name, t in fields.items():
+                    if t is not None and t.dtype in (torch.float32, torch.complex64):
+                        if t not in promoted:
+                            promoted[t] = t.cdouble() if t.is_complex() else t.double()
+                        if name == 'loss_theta' and isinstance(module, _CalibratedLossChannel):
+                            module._restore_full_loss(promoted[t], t == torch.pi)
+                        overrides[f'{path}.{name}' if path else name] = promoted[t]
+        return torch.func.functional_call(self, overrides, (), tie_weights=False)
+
     @_record_loss_fields
     def forward(
         self,
@@ -472,7 +492,7 @@ class QumodeCircuit(Operation):
 
         Args:
             data: The input data for the ``encoders``. Default: ``None``
-            state: Overrides local inputs prepared by ``gkp``, ``qunaught`` or ``cat`` for this forward pass.
+            state: Overrides inputs prepared by ``gkp``, ``qunaught``, ``gkp_bell`` or ``cat`` for this forward pass.
                 Mutually exclusive with ``memory`` and physical sources such as ``thermal`` and ``single_photon``.
                 On a delay circuit it may include the entire concurrent state, including the spatial inputs.
                 With submodes, supply a spatial input or a native concurrent state in the circuit's common
@@ -4410,9 +4430,9 @@ class QumodeCircuit(Operation):
         self.sources[str(wire)] = state.source if isinstance(state, _TrainableGrid) else state
         self._invalidate_state()
 
-    def _prepare_grid(
-        self, wire: int, angles: tuple | None, epsilon: Any, amp_cutoff: float | None, env_cutoff: float | None
-    ) -> None:
+    def _grid_state(
+        self, angles: tuple | None, epsilon: Any, amp_cutoff: float | None, env_cutoff: float | None
+    ) -> BosonicState | BargmannState:
         """Select the standalone constructor and let it supply the numerical defaults."""
         if self.backend == 'bosonic':
             if env_cutoff is not None:
@@ -4430,8 +4450,7 @@ class QumodeCircuit(Operation):
             options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
         else:
             raise NotImplementedError('Grid states require the Bosonic or Bargmann backend.')
-        state = constructor(*(angles or ()), epsilon=epsilon, cutoff=self.cutoff, **options)
-        self._set_local_state(wire, state)
+        return constructor(*(angles or ()), epsilon=epsilon, cutoff=self.cutoff, **options)
 
     def gkp(
         self,
@@ -4470,7 +4489,7 @@ class QumodeCircuit(Operation):
             if not isinstance(label, str) or label not in _GKP_ANGLES:
                 raise ValueError(f'GKP label must be one of {tuple(_GKP_ANGLES)}')
             theta, phi = _GKP_ANGLES[label]
-        self._prepare_grid(wires, (theta, phi), epsilon, amp_cutoff, env_cutoff)
+        self._set_local_state(wires, self._grid_state((theta, phi), epsilon, amp_cutoff, env_cutoff))
 
     def qunaught(
         self, wires: int, epsilon: Any = 0.05, *, amp_cutoff: float | None = None, env_cutoff: float | None = None
@@ -4488,7 +4507,60 @@ class QumodeCircuit(Operation):
 
         The circuit cutoff controls Fock readout. Other input wires retain their joint marginal.
         """
-        self._prepare_grid(wires, None, epsilon, amp_cutoff, env_cutoff)
+        self._set_local_state(wires, self._grid_state(None, epsilon, amp_cutoff, env_cutoff))
+
+    def gkp_bell(
+        self,
+        wires: list[int],
+        *,
+        method: str = 'qunaught_bs',
+        epsilon: Any = 0.05,
+        amp_cutoff: float | None = None,
+        env_cutoff: float | None = None,
+    ) -> None:
+        """Register two independent grid inputs and append their entangling gate.
+
+        Args:
+            wires: Two distinct input wires in preparation order.
+            method: ``'qunaught_bs'`` mixes two qunaughts on a balanced beam splitter.
+                ``'controlled'`` applies a unit SUM from logical plus to logical zero (Bosonic only).
+            epsilon: Positive damping for both sources or a pair in wire order.
+            amp_cutoff: Bosonic Gaussian weight threshold, as in :meth:`gkp`.
+            env_cutoff: Bargmann relative peak envelope threshold, as in :meth:`qunaught`.
+
+        The sources replace inputs before all gates. The beam splitter or SUM runs at the
+        current circuit position, even when ``state=`` overrides the inputs for one forward pass.
+        Register the pair on the target circuit or on the left of ``+``, since circuit addition
+        inherits only the left circuit's sources.
+        """
+        wires = self._convert_indices(wires)
+        if len(wires) != 2 or any(isinstance(wire, bool) for wire in wires):
+            raise ValueError('GKP Bell preparation requires two integer wires')
+        if method == 'qunaught_bs':
+            angles = (None, None)
+        elif method == 'controlled':
+            if self.backend != 'bosonic':
+                raise NotImplementedError('Controlled GKP Bell preparation requires the Bosonic backend')
+            angles = (_GKP_ANGLES['+'], _GKP_ANGLES['0'])
+        else:
+            raise ValueError("Expected method 'qunaught_bs' or 'controlled'")
+        damping = epsilon if isinstance(epsilon, (tuple, list)) else (epsilon, epsilon)
+        if len(damping) != 2 or any(e is None for e in damping):
+            raise ValueError('epsilon must be a scalar or a pair in wire order')
+        # Construct both inputs before replacing either source on the circuit.
+        pair = [self._grid_state(a, e, amp_cutoff, env_cutoff) for a, e in zip(angles, damping, strict=True)]
+        for wire, source in zip(wires, pair, strict=True):
+            self._set_local_state(wire, source)
+        if self.backend == 'bargmann':
+            ref = pair[0].mat_a.real
+            dtype = ref.dtype
+        else:
+            ref = self.init_state.cov
+            dtype = torch.promote_types(ref.dtype, torch.promote_types(pair[0].cov.dtype, pair[1].cov.dtype))
+        if method == 'qunaught_bs':
+            self.bs(wires, inputs=ref.new_tensor([math.pi / 4, 0.0], dtype=dtype))
+        else:
+            self.cx(wires, inputs=ref.new_tensor(1.0, dtype=dtype))
 
     def add(self, op: Operation, encode: bool = False, wires: int | list[int] | None = None) -> None:
         """A method that adds an operation to the photonic quantum circuit.

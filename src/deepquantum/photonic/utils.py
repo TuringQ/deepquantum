@@ -2,6 +2,7 @@
 
 import gzip
 import pickle
+import sys
 from bisect import bisect_left
 from collections.abc import Sequence
 from functools import cache
@@ -69,6 +70,35 @@ def save_adj(filename: str, data: ArrayLike | torch.Tensor) -> None:
     """Save the adjacent matrix with the given filename"""
     np.save('./data/' + filename + '.npy', data)
     return
+
+
+def _uses_tf32(device: torch.device) -> bool:
+    """Autocast and CUDA's float32 matmul precision are independent."""
+    if device.type != 'cuda':
+        return False
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, 'fp32_precision'):
+        return matmul.fp32_precision == 'tf32'
+    return matmul.allow_tf32
+
+
+def _validate_budget(max_bytes: int | None) -> None:
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError('max_bytes must be a positive integer or None')
+
+
+def _check_bosonic_size(
+    nmode: int, nterms: int, dtype: torch.dtype, max_bytes: int | None, *, sampling: bool = True
+) -> None:
+    """Bound one expanded [real cov, complex mean, complex weight] triple before allocation."""
+    if sampling and nterms > 2**24:
+        raise ValueError(f'Bosonic sampling received {nterms} terms, exceeding the native limit of {2**24}')
+    _validate_budget(max_bytes)
+    dim = 2 * nmode
+    size = nterms * (dim**2 + 2 * dim + 2) * (torch.finfo(dtype).bits // 8)
+    limit = sys.maxsize if max_bytes is None else min(max_bytes, sys.maxsize)
+    if size > limit:
+        raise MemoryError(f'Bosonic measurement requires {size} bytes for expanded tensors, limit is {limit} bytes')
 
 
 def set_chunk_budget(device: torch.device | str, nbytes: int | None) -> None:
