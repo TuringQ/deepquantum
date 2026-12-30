@@ -811,6 +811,10 @@ class QumodeCircuit(Operation):
                 mean = mean.unsqueeze(0)
         else:
             assert data.ndim == 2
+            if self.backend == 'gaussian' and len(cov) != len(mean):
+                # Map both moments along with the data when only one of them is batched.
+                batch = max(len(cov), len(mean))
+                cov, mean = cov.expand(batch, -1, -1), mean.expand(batch, -1, -1)
             randomness = 'same' if self.hardware_model is not None else 'error'
             if cov.shape[0] == 1:
                 cov, mean = vmap(self._forward_helper_gaussian, in_dims=(0, None, None), randomness=randomness)(

@@ -248,7 +248,10 @@ class HeraldedGKP(QumodeCircuit):
         if nmode < 2:
             raise ValueError('HeraldedGKP requires at least 2 modes')
         try:
-            counts = tuple(index(n) for n in photons)
+            values = tuple(photons.tolist() if isinstance(photons, torch.Tensor) else photons)
+            if any(isinstance(n, bool) for n in values):
+                raise TypeError
+            counts = tuple(index(n) for n in values)
         except TypeError as exc:
             raise ValueError('photons must be a sequence of integers') from exc
         if len(counts) != nmode - 1 or min(counts) < 0:
@@ -324,14 +327,21 @@ class HeraldedGKP(QumodeCircuit):
             state = GaussianState(state, nmode=self.nmode, cutoff=self.cutoff)
         result = super().forward(data, state, *args, **kwargs)
         if direct:
-            # A state is a module. Keep this execution result out of the registered module tree.
-            self.__dict__['_kernel'] = self._evolve_kernel(data, self.init_state if state is None else state)
+            # States are modules. Keep these execution results out of the registered module tree.
+            initial = self.init_state if state is None else state
+            self.__dict__['_kernel'], self.__dict__['_pure_kernel'] = self._evolve_kernels(data, initial)
+            # A readout can use either evolution, each with its own fields at complete loss.
+            self._loss_fields = [*self._loss_fields, *self._kernel._loss_fields]
         return result
 
     @staticmethod
     @torch.no_grad()
-    def _pure_input_rows(cov: torch.Tensor) -> torch.Tensor:
-        """Test V Omega V^T = Omega in vacuum units with entrywise rounding bounds."""
+    def _input_purity(cov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Test V Omega V^T = Omega in vacuum units.
+
+        Returns:
+            Masks of the pure rows and of those whose deviation can be either a rounding error or a real mixture.
+        """
         n = cov.shape[-1] // 2
         eye = torch.eye(2 * n, dtype=cov.dtype, device=cov.device)
         q, p = eye.chunk(2, dim=-1)
@@ -348,42 +358,53 @@ class HeraldedGKP(QumodeCircuit):
         vq, vp = v.diagonal(dim1=-2, dim2=-1).chunk(2, dim=-1)
         squeezed = (vq != vp) | (y[..., :n, :].diagonal(dim1=-2, dim2=-1) != 0)
         local = torch.where(squeezed, vq + vp, 0).repeat(1, 2)
-        bound = size + size.mT + local.unsqueeze(-1) + local.unsqueeze(-2)
-        error = (product - product.mT - omega).abs()
-        pure = (error <= 3 * torch.finfo(cov.dtype).eps * bound).all((-2, -1))
+        bound = 3 * (size + size.mT) + (local.unsqueeze(-1) + local.unsqueeze(-2))
+        error = (product - product.mT - omega).abs() / torch.finfo(cov.dtype).eps
+        pure = (error <= 3).all((-2, -1))
         if cov.dtype == torch.double:
             # cir.double() may have promoted an already rounded single-precision vacuum.
             vacuum = eye.float() * dqp.hbar / (4 * dqp.kappa**2)
             pure |= (cov == vacuum).all((-2, -1))
-        return pure
+        return pure, ~pure & (error <= bound).all((-2, -1))
 
-    def _input_kernel(self, initial: GaussianState) -> BargmannState:
-        """Convert the centered input first, keeping the displacement exponent separate."""
+    def _input_kernels(self, initial: GaussianState) -> tuple[BargmannState, BargmannState | None]:
+        """Convert the input, and also its closest pure state if the moments cannot tell whether it is pure."""
         cov, mean = initial.cov, initial.mean
         den_mat = not self._known_pure_gaussian_output()
         displaced = (
             mean.requires_grad or torch.autograd.forward_ad.unpack_dual(mean).tangent is not None or bool(mean.any())
         )
+        # Convert the centered input first, keeping the displacement exponent separate.
         centered = [cov, torch.zeros_like(mean)] if displaced else initial
-        state = BargmannState(centered, cutoff=self.cutoff, den_mat=den_mat)
+        states = [BargmannState(centered, cutoff=self.cutoff, den_mat=den_mat)]
         if den_mat:
-            # Pure inputs have no ket-bra coupling. Remove only the conversion residue,
-            # before any physical loss, preserving derivatives of trainable covariances.
-            n = self.nmode
-            pure = self._pure_input_rows(cov)[:, None, None, None]
-            a = state.mat_a
-            residue = torch.where(pure, a[..., :n, n:].detach(), 0)
-            if bool(residue.any()):
-                a = a.clone()
-                a[..., :n, n:] -= residue
-                a[..., n:, :n] -= residue.mT
-                state = state._with_tensors(a, state.vec_b, state.coeff_c)
-                weight = torch.where(pure.flatten(), state.norm(), 1)
-                state = state._normalize(weight)
-        if not displaced:
+            pure, uncertain = self._input_purity(cov)
+            if bool(uncertain.any()):
+                with torch.no_grad():
+                    states.append(self._remove_mixing(states[0], pure | uncertain))
+            states[0] = self._remove_mixing(states[0], pure)
+        if displaced:
+            if not bool(torch.isfinite(mean).all()):
+                raise ValueError('Gaussian moments must be finite')
+            states = [self._displace(state, mean) for state in states]
+        return states[0], states[1] if len(states) > 1 else None
+
+    def _remove_mixing(self, state: BargmannState, rows: torch.Tensor) -> BargmannState:
+        """Remove the ket-bra coupling, which vanishes for a pure state, while keeping its derivatives."""
+        n = self.nmode
+        a = state.mat_a
+        residue = torch.where(rows[:, None, None, None], a[..., :n, n:].detach(), 0)
+        if not bool(residue.any()):
             return state
-        if not bool(torch.isfinite(mean).all()):
-            raise ValueError('Gaussian moments must be finite')
+        a = a.clone()
+        a[..., :n, n:] -= residue
+        a[..., n:, :n] -= residue.mT
+        state = state._with_tensors(a, state.vec_b, state.coeff_c)
+        return state._normalize(torch.where(rows, state.norm(), 1))
+
+    @staticmethod
+    def _displace(state: BargmannState, mean: torch.Tensor) -> BargmannState:
+        """Displace a centered Gaussian kernel."""
         # Displacing a centered Gaussian gives b = beta - A beta* and multiplies its
         # coefficient by exp(-Re(beta^dagger b)/2). For a density kernel beta holds both halves.
         a = state.mat_a
@@ -393,20 +414,32 @@ class HeraldedGKP(QumodeCircuit):
         kernel = state._with_tensors(a, b, state.coeff_c).polyexp
         return state._new(kernel._scaled_exponential(exponent, torch.ones_like(exponent)))
 
-    def _evolve_kernel(self, data: torch.Tensor | None, initial: GaussianState) -> BargmannState:
+    def _evolve_kernels(
+        self, data: torch.Tensor | None, initial: GaussianState
+    ) -> tuple[BargmannState, BargmannState | None]:
         """Evolve the Bargmann kernel through the operations of the circuit.
 
         Converting the covariance matrix amplifies its rounding errors by the antisqueezed variance. With loss,
         they enter the event probability in first order. The entries of the kernel itself are bounded by one.
+
+        Returns:
+            The kernel of the given input, and that of the closest pure input if both agree within rounding errors.
         """
-        state = self._input_kernel(initial)
-        cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=state.den_mat)
-        cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
-        return cir(data=data)
+
+        def evolve(state: BargmannState) -> BargmannState:
+            cir = QumodeCircuit(self.nmode, state, cutoff=self.cutoff, backend='bargmann', den_mat=state.den_mat)
+            cir.operators, cir.encoders, cir.ndata = self.operators, self.encoders, self.ndata
+            return cir(data=data)
+
+        given, pure = self._input_kernels(initial)
+        if pure is not None:
+            with torch.no_grad():
+                pure = evolve(pure)
+        return evolve(given), pure
 
     def _invalidate_state(self) -> None:
         super()._invalidate_state()
-        self.__dict__['_kernel'] = None
+        self.__dict__['_kernel'] = self.__dict__['_pure_kernel'] = None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> 'HeraldedGKP':
         """Copy the circuit with its latest result as an independent snapshot."""
@@ -416,6 +449,7 @@ class HeraldedGKP(QumodeCircuit):
             memo.setdefault(id(getattr(self._kernel, '_loss_fields', None)), [])
         return super().__deepcopy__(memo)
 
+    @_loss_readout
     def herald(self) -> tuple[BargmannState, torch.Tensor]:
         """Condition the latest forward pass on detecting ``photons``.
 
@@ -434,7 +468,11 @@ class HeraldedGKP(QumodeCircuit):
             if self._state_units != (dqp.hbar, dqp.kappa):
                 raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
             state = self._kernel._condition_on_counts([[wire] for wire in wires], self.photons, 'pnrd')
-            probability = self._event_weight(state.norm())
+            probability = state.norm()
+            if self._pure_kernel is not None:
+                # Rounded moments of a pure state can violate the uncertainty relation.
+                probability = probability.clamp_min(0)
+            probability = self._event_weight(probability)
         # Report all affected rows before dividing by the event weight.
         if lost := self._unresolved_events(probability):
             raise ValueError(
@@ -455,17 +493,40 @@ class HeraldedGKP(QumodeCircuit):
             # itself does not overwhelm the small amplitude left by nearly destructive interference.
             limit, perturbed, scale = 1, self._perturbed_kernel, eps / 2
         else:
-            # Inverting the covariance matrix can amplify errors in the moments.
-            limit, perturbed, scale = self._largest_variance(), self._perturbed_moments, 64 * eps
+            # The moments accumulate the errors of all gates before their conversion amplifies them.
+            limit, perturbed, scale = self._largest_variance(), self._perturbed_moments, 8 * eps
         lost = probability == 0
-        rows = (~lost & (probability < eps**0.5 * limit)).nonzero().flatten()
-        generator = torch.Generator().manual_seed(0)
-        for _ in range(2 if len(rows) else 0):
-            state, group = perturbed(rows, scale, generator)
+
+        def compare(state: BargmannState, group: int, rows: torch.Tensor | slice) -> None:
             groups = [list(range(wire * group, (wire + 1) * group)) for wire in range(self.nmode - 1)]
             value = state._condition_on_counts(groups, self.photons, 'pnrd').norm()
             lost[rows] |= ~((value - probability[rows]).abs() <= 0.1 * probability[rows])
+
+        if self._pure_kernel is not None:
+            # The event must not depend on whether the rounded moments of the input describe a pure state.
+            compare(self._pure_kernel, 1, slice(None))
+        rows = (~lost & (probability < eps**0.5 * limit)).nonzero().flatten()
+        generator = torch.Generator().manual_seed(0)
+        for _ in range(2 if len(rows) else 0):
+            compare(*perturbed(rows, scale, generator), rows)
         return lost.nonzero().flatten().tolist()
+
+    @staticmethod
+    def _error_blocks(matrix: torch.Tensor, exact: torch.Tensor | float, nmode: int) -> torch.Tensor:
+        """Find the entries of a matrix over ``nmode`` modes, repeated in blocks, that can contain rounding errors.
+
+        Errors spread only between modes linked by a chain of nonzero entries. Independent modes have exact zeros
+        instead, and an independent mode with the values ``exact`` has not gone through any inexact operation.
+        """
+        shape = (matrix.shape[-1] // nmode, nmode)
+        coupled, changed = (
+            x.unflatten(-1, shape).any(-2).unflatten(-2, shape).any(-3) for x in (matrix != 0, matrix != exact)
+        )
+        linked = coupled | torch.eye(nmode, dtype=torch.bool, device=matrix.device)
+        for _ in range(nmode.bit_length()):
+            linked = (linked.float() @ linked.float()) > 0
+        linked = linked & changed.any(-1, keepdim=True)
+        return linked.repeat(*[1] * (matrix.ndim - 2), shape[0], shape[0])
 
     def _rounding_error(self, result: torch.Tensor) -> float:
         """Get the lowest relative precision of the latest forward pass.
@@ -499,6 +560,8 @@ class HeraldedGKP(QumodeCircuit):
             size = cross.abs().amax((-2, -1), keepdim=True) if mixed else cross
             cross = scale * size * self._symmetric_noise(n, state.mat_a, generator)
             noise = torch.cat([torch.cat([noise, cross], -1), torch.cat([cross.mT, noise.conj()], -1)], -2)
+        # The matrix vanishes for vacuum and coherent states.
+        noise = noise * self._error_blocks(state.mat_a, 0, n)
         return state._with_tensors(state.mat_a + noise, state.vec_b, state.coeff_c), 1
 
     def _moments(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -514,10 +577,18 @@ class HeraldedGKP(QumodeCircuit):
     def _perturbed_moments(
         self, rows: torch.Tensor, scale: float, generator: torch.Generator
     ) -> tuple[BargmannState, int]:
-        """Change the covariance matrix before its conversion."""
+        """Change the covariance matrix before its conversion.
+
+        The errors are proportional to the largest variance among coupled modes, so that antisqueezing
+        of an independent mode does not affect the others. An independent vacuum or coherent state is exact.
+        """
         cov, mean = self._moments()
-        noise = self._symmetric_noise(cov.shape[-1], cov, generator)
-        noise = scale * cov.abs().amax((-2, -1), keepdim=True) * noise
+        size = cov.shape[-1]
+        vacuum = torch.eye(size, dtype=cov.dtype, device=cov.device) * dqp.hbar / (4 * dqp.kappa**2)
+        blocks = self._error_blocks(cov, vacuum, size // 2)
+        largest = (blocks * cov.abs()).amax(-1, keepdim=True)
+        largest = (blocks * largest.mT).amax(-1, keepdim=True)
+        noise = scale * largest * blocks * self._symmetric_noise(size, cov, generator)
         cov, mean = ((x.expand(max(len(cov), len(mean)), -1, -1))[rows] for x in (cov + noise, mean))
         return BargmannState([cov, mean], den_mat=True), cov.shape[-1] // (2 * self.nmode)
 

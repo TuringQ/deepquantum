@@ -730,6 +730,19 @@ def test_purity_of_strongly_squeezed_moments(nmode, precision):
                 BargmannState(moments)
 
 
+@pytest.mark.parametrize('r', [1.5, 2.0, 2.7, 3.2])
+def test_single_precision_ket_rejects_a_small_loss(r):
+    # The loss lowers the purity by about 0.5%, more than an accepted ket may lose.
+    cir = dqp.QumodeCircuit(1, 'vac', backend='gaussian')
+    cir.s(0, r, 0.0)
+    cir.loss_t(0, 1 - 0.011 * math.exp(-2 * r))
+    moments = cir.float()()
+    assert 1 / torch.linalg.det(moments[0]).sqrt().item() < 0.996
+    with pytest.raises(ValueError, match='pure Gaussian'):
+        BargmannState(moments)
+    torch.testing.assert_close(BargmannState(moments, den_mat=True).norm(), torch.ones(1), rtol=0, atol=1e-3)
+
+
 @pytest.mark.parametrize('thermal_wire', [0, 1])
 def test_squeezing_does_not_mask_an_independent_thermal_mode(thermal_wire):
     nbar = 5e-5

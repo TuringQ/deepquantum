@@ -3,6 +3,7 @@
 import copy
 import math
 
+import numpy as np
 import pytest
 import torch
 from scipy.stats import unitary_group
@@ -200,12 +201,104 @@ def test_large_displacement_on_remaining_mode(dtype, alpha, lossy):
     cir(data=torch.zeros(2, cir.ndata, dtype=dtype))
     state, prob = cir.herald()
     expected = (-controls[:, 2].square()).exp()
-    torch.testing.assert_close(prob, expected)
-    torch.testing.assert_close(state.norm(), torch.ones_like(prob))
-    torch.testing.assert_close(state.to_dm().norm(), torch.ones_like(prob))
+    # The kernel stores exponents of the size of alpha**2, whose rounding errors depend on the platform.
+    tolerance = {'rtol': max(4 * torch.finfo(dtype).eps * alpha**2, 1e-7), 'atol': 0}
+    torch.testing.assert_close(prob, expected, **tolerance)
+    torch.testing.assert_close(state.norm(), torch.ones_like(prob), **tolerance)
+    torch.testing.assert_close(state.to_dm().norm(), torch.ones_like(prob), **tolerance)
     (grad,) = torch.autograd.grad(prob.sum(), controls)
     (reference,) = torch.autograd.grad(expected.sum(), controls)
-    torch.testing.assert_close(grad, reference)
+    torch.testing.assert_close(grad, reference, rtol=tolerance['rtol'], atol=tolerance['rtol'] * alpha)
+
+
+def add_output_loss(cir, wire, transmittance, hardware):
+    """Attach the same output loss as a gate or as a hardware model."""
+    if hardware:
+        model = dqp.HardwareModel()
+        model.output(wire).loss(t=transmittance)
+        cir.set_hardware_model(model)
+    else:
+        cir.loss_t(wire, transmittance)
+
+
+def vacuum_moments(nmode, dtype):
+    return torch.eye(2 * nmode, dtype=dtype) * dqp.hbar / (4 * dqp.kappa**2)
+
+
+@pytest.mark.parametrize('hardware', [False, True])
+@pytest.mark.parametrize(('dtype', 'r', 'alpha', 'n'), [(torch.float32, 2.5, 0.1, 1), (torch.float64, 2.5, 1e-8, 2)])
+def test_rare_coherent_counts_next_to_a_squeezed_mode(dtype, r, alpha, n, hardware):
+    # The modes are independent, so neither the squeezing nor the loss of the retained one affects the count.
+    cir = dq.HeraldedGKP(2, [n]).to(dtype)
+    add_output_loss(cir, 1, torch.tensor(0.98, dtype=dtype), hardware)
+    cov = vacuum_moments(2, dtype)
+    mean = cov.new_tensor([0, 2 * alpha, 0, 0]) * cov[0, 0].sqrt()
+    cir(data=cov.new_tensor([r, 0, 0, 0, 0, 0, 0, 0]), state=[cov, mean])
+    expected = cov.new_tensor([alpha ** (2 * n) * math.exp(-(alpha**2)) / math.factorial(n)])
+    prob = cir.herald()[1]
+    torch.testing.assert_close(prob, expected, rtol=1e-5, atol=0)
+    torch.testing.assert_close(prob, cir.post_select(0, n)[1], rtol=1e-5, atol=0)
+
+
+@one_unit
+def test_weak_coherent_counts_without_loss():
+    cir = dq.HeraldedGKP(2, [2]).double()
+    mean = vacuum_moments(2, torch.double).new_tensor([0, 2e-8, 0, 0])
+    cir(data=torch.zeros(8, dtype=torch.double), state=[vacuum_moments(2, torch.double), mean])
+    torch.testing.assert_close(cir.herald()[1], double([5e-33]), rtol=1e-9, atol=0)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('n', [0, 1])
+def test_thermal_population_of_a_squeezed_input(dtype, n):
+    # The circuit undoes the squeezing and sends the thermal state to the detector.
+    def herald(nbar, r=5.0):
+        v = 1 + 2 * nbar
+        cov = (
+            torch.diag(double([1, v * math.exp(-2 * r), 1, v * math.exp(2 * r)]))
+            * vacuum_moments(1, torch.double)[0, 0]
+        )
+        cir = dq.HeraldedGKP(2, [n]).to(dtype)
+        data = torch.tensor([0, 0, -r, 0, 0, 0, 0, 0], dtype=dtype)
+        cir(data=data, state=[cov.to(dtype), torch.zeros(4, 1, dtype=dtype)])
+        state, prob = cir.herald()
+        assert state.den_mat
+        torch.testing.assert_close(prob, cir.post_select(0, n)[1], rtol=5e-2 if n else 5e-4, atol=0)
+        return prob.double(), double([nbar**n / (1 + nbar) ** (n + 1)])
+
+    # Single precision keeps the squeezed variance to about eps * exp(2r) = 0.3%.
+    single = dtype == torch.float32
+    actual, expected = herald(3e-3)
+    torch.testing.assert_close(actual, expected, rtol=(5e-2 if n else 5e-4) if single else 1e-9, atol=0)
+    if single and n:
+        # A smaller population cannot be told from the rounding errors of a pure state.
+        with pytest.raises(ValueError, match='zero probability'):
+            herald(5e-4)
+    else:
+        actual, expected = herald(5e-4)
+        torch.testing.assert_close(actual, expected, rtol=3e-4 if single else 1e-8, atol=0)
+
+
+@one_unit
+@pytest.mark.parametrize('hardware', [False, True])
+def test_shared_moments_in_a_batch(hardware):
+    # Data can be batched together with only one of the two moments.
+    cov, mean = vacuum_moments(2, torch.double), torch.zeros(2, 4, 1, dtype=torch.double)
+    mean[1, 1] = 2
+    thermal = torch.stack([cov, cov])
+    thermal[1, 1, 1] = thermal[1, 3, 3] = 3
+    cases = [([cov, mean], [1, math.exp(-1)]), ([thermal, mean[1:]], [math.exp(-1), math.exp(-0.5) / 2])]
+    for moments, expected in cases:
+        full = [x.expand(2, *x.shape[-2:]) for x in moments]
+        for state in (moments, full):
+            cir = dq.HeraldedGKP(2, [0]).double()
+            add_output_loss(cir, 1, double(0.9), hardware)
+            cir.set_init_state(state)
+            for override in (None, state):
+                result = cir(data=torch.zeros(2, 8, dtype=torch.double), state=override)
+                assert [x.shape for x in result] == [(2, 4, 4), (2, 4, 1)]
+                torch.testing.assert_close(cir.herald()[1], double(expected), rtol=1e-12, atol=0)
+                torch.testing.assert_close(cir.post_select(0, 0)[1], double(expected), rtol=1e-12, atol=0)
 
 
 @one_unit
@@ -430,6 +523,52 @@ def test_offset_of_displaced_target(shift):
 
 
 @one_unit
+@pytest.mark.parametrize(('alpha', 'lossy'), [(9.0, False), (27.0, False), (36.0, False), (9.0, True), (26.0, True)])
+def test_displacement_changes_only_the_offset(alpha, lossy):
+    # The coefficients are as small as exp(-alpha**2 / 2) for a ket and exp(-alpha**2) for a density kernel.
+    def evaluate(alpha):
+        cir = dq.HeraldedGKP(2, [1]).double()
+        if lossy:
+            cir.loss_t(1, double(0.9))
+        cir.d(1, alpha, double(0))
+        cir(data=double([0.4, 0, 0.4, math.pi, math.pi / 2, 0, 0, 0]))
+        state, prob = cir.herald()
+        return prob, cir.evaluate(state)
+
+    alpha = double(alpha).requires_grad_()
+    prob, info = evaluate(alpha)
+    expected_prob, expected = evaluate(double(0))
+    torch.testing.assert_close(prob, expected_prob, rtol=1e-9, atol=0)
+    torch.testing.assert_close(info['squeezing_db'], expected['squeezing_db'], rtol=0, atol=1e-8)
+    shift = double([math.sqrt(2) * alpha.item() / SQRT_PI, 0])
+    difference = info['offset'] - expected['offset'] - shift
+    torch.testing.assert_close(difference, difference.round(), rtol=0, atol=1e-8)
+    (grad,) = torch.autograd.grad(info['squeezing_db'].sum(), alpha, retain_graph=True)
+    torch.testing.assert_close(grad, double(0), rtol=0, atol=1e-8)
+    (grad,) = torch.autograd.grad(info['offset'][0, 0], alpha)
+    torch.testing.assert_close(grad, double(math.sqrt(2) / SQRT_PI), rtol=1e-8, atol=0)
+
+
+@one_unit
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_zero_terms_do_not_change_the_metrics(den_mat):
+    # Batches of superpositions are padded with zeros. An unused term must not dominate the stabilizers.
+    r = double(3).requires_grad_()
+    cir = dq.QumodeCircuit(1, 'vac', backend='bargmann', den_mat=den_mat)
+    cir.s(0, r, double(0))
+    state = cir()
+    tensors = [torch.cat([x, torch.zeros_like(x)], dim=1) for x in (state.mat_a, state.vec_b, state.coeff_c)]
+    tensors[2].retain_grad()
+    padded = dq.BargmannState(dqp.BargmannPolyExp(*tensors), den_mat=den_mat)
+    circuit = dq.HeraldedGKP(2, [0])
+    actual, expected = circuit.evaluate(padded), circuit.evaluate(state)
+    for key, value in expected.items():
+        torch.testing.assert_close(actual[key], value, rtol=0, atol=1e-9)
+    slopes = [torch.autograd.grad(x['squeezing_db'][0, 1], r, retain_graph=True)[0] for x in (actual, expected)]
+    torch.testing.assert_close(*slopes, rtol=1e-9, atol=0)
+
+
+@one_unit
 @pytest.mark.parametrize('squeezing_db', [8, 10, 12, 14, 16])
 @pytest.mark.parametrize('photons', [2, 3])
 def test_target_matches_damped_lattice(photons, squeezing_db):
@@ -524,6 +663,26 @@ def test_loss_gradient_at_unit_transmission():
 
 
 @one_unit
+@pytest.mark.parametrize('hardware', [False, True])
+def test_loss_gradient_at_zero_transmission(hardware):
+    # The derivative is taken with respect to the transmittance of the retained mode.
+    def readouts(value):
+        t = double(value).requires_grad_()
+        cir = dq.HeraldedGKP(2, [0], epsilon=0.2)
+        add_output_loss(cir, 1, 1 * t, hardware)
+        cir(data=double([1, 0, 0, 0, 0, 0, 0, 0]))
+        for state, prob in (cir.herald(), cir.post_select(0, 0)):
+            info = cir.evaluate(state)
+            values = [prob, state.norm(), state.to_fock(2)[0, 0, 0].real, info['fidelity'], info['squeezing_db'][0, 0]]
+            grads = [torch.autograd.grad(y.sum(), t, retain_graph=True, allow_unused=True)[0] for y in values]
+            yield torch.stack([torch.zeros_like(t) if grad is None else grad for grad in grads])
+
+    for actual, expected in zip(readouts(0.0), readouts(1e-7), strict=True):
+        torch.testing.assert_close(actual[:3], double([0, 0, -(math.sinh(1) ** 2)]), rtol=1e-9, atol=1e-12)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@one_unit
 def test_optimizer_improves_random_parameters():
     cir = dq.HeraldedGKP(3, [2, 2], epsilon=0.2)
     data = random_data(3, 1).requires_grad_()
@@ -544,11 +703,21 @@ def test_optimizer_improves_random_parameters():
 
 
 @pytest.mark.parametrize(
-    ('nmode', 'photons'), [(1, []), (3, [1]), (3, [1, 2, 3]), (3, [1, -1]), (3, [1, 0.5]), (3, 2), (2, ['1'])]
+    ('nmode', 'photons'),
+    [
+        *((1, []), (3, [1]), (3, [1, 2, 3]), (3, [1, -1]), (3, [1, 0.5]), (3, 2), (2, ['1'])),
+        *((2, [True]), (2, [np.True_]), (2, torch.tensor([True])), (2, torch.tensor([1.0]))),
+        *((2, torch.tensor([[0]])), (2, np.array([[0]])), (2, torch.tensor(1))),
+    ],
 )
 def test_invalid_patterns(nmode, photons):
     with pytest.raises(ValueError, match='modes|photons'):
         dq.HeraldedGKP(nmode, photons)
+
+
+@pytest.mark.parametrize('photons', [[1, 2], torch.tensor([1, 2]), np.array([1, 2])])
+def test_integer_sequences_of_photons(photons):
+    assert dq.HeraldedGKP(3, photons).photons == (1, 2)
 
 
 @pytest.mark.parametrize('epsilon', [0.0, -0.1, math.nan, math.inf])

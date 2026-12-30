@@ -731,8 +731,9 @@ class BargmannState(nn.Module):
         r"""Get the squared norm :math:`\langle\psi|\psi\rangle` of a ket or the trace of a density operator.
 
         Computed by Gaussian integration, independently of any Fock cutoff.
-        A nonfinite result :math:`z` or :math:`|\operatorname{Im}z|>100\epsilon(1+|\operatorname{Re}z|)`
-        raises ``ValueError``, where :math:`\epsilon` is the dtype precision. Roundoff imaginary parts are discarded.
+        A nonfinite result :math:`z` or :math:`|\operatorname{Im}z|>\delta(1+|\operatorname{Re}z|)` raises
+        ``ValueError``. For the dtype precision :math:`\epsilon`, the tolerance :math:`\delta` is :math:`100\epsilon`
+        for a density operator and :math:`\sqrt\epsilon` for a ket, whose squared norm is real except for roundoff.
 
         Returns:
             The squared norm or trace, with shape ``(batch,)``.
@@ -755,16 +756,21 @@ class BargmannState(nn.Module):
                 value = polyexp._sum_chunks(
                     capacity, lambda part, scale: part._contract(pairs, scale).evaluate(), projector=True
                 )
-                return self._check_trace(value, input_dtype)
+                return self._check_trace(value, input_dtype, den_mat=False)
         polyexp, log_scale = self._density_terms()
-        return self._check_trace(polyexp._contract(pairs, log_scale).evaluate(), input_dtype)
+        return self._check_trace(polyexp._contract(pairs, log_scale).evaluate(), input_dtype, den_mat=self.den_mat)
 
     @staticmethod
-    def _check_trace(value: torch.Tensor, input_dtype: torch.dtype) -> torch.Tensor:
-        """Return the real part of a finite trace after checking its imaginary roundoff."""
+    def _check_trace(value: torch.Tensor, input_dtype: torch.dtype, den_mat: bool = True) -> torch.Tensor:
+        """Return the real part of a finite trace after checking its imaginary roundoff.
+
+        A density kernel can have a trace that is not real. For a ket, the imaginary part only shows the rounding
+        errors, which grow with the squeezing. Require at least half the significant digits.
+        """
         if not bool(torch.isfinite(value).all()):
             raise ValueError('State norm or trace must be finite')
-        tolerance = 100 * torch.finfo(input_dtype).eps * (1 + value.real.abs())
+        eps = torch.finfo(input_dtype).eps
+        tolerance = (100 * eps if den_mat else eps**0.5) * (1 + value.real.abs())
         if bool((value.imag.abs() > tolerance).any()):
             raise ValueError('State norm or trace has a significant imaginary component')
         return value.real
@@ -782,7 +788,7 @@ class BargmannState(nn.Module):
         wires = moment_wires(wires, self.nmode)
         polyexp, log_scale = self._density_terms()
         trace = polyexp._contract([(j, j + self.nmode) for j in range(self.nmode)], log_scale).evaluate()
-        weight = self._check_trace(trace, self.mat_a.real.dtype)
+        weight = self._check_trace(trace, self.mat_a.real.dtype, den_mat=self.den_mat)
         if require_positive and bool((weight <= 0).any()):
             raise ValueError('Normalized moments require a positive state weight')
         return _moment_generating(polyexp, wires, log_scale), weight

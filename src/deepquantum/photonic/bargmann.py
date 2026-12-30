@@ -722,8 +722,9 @@ def gaussian_to_bargmann(
         size = magnitude[:, :nmode, :] @ quadrature_to_ladder(gamma.detach()).abs() @ magnitude[:, :, :nmode] / scale
         eps = torch.finfo(cov.dtype).eps
         tolerance = 4 * eps * size
-        # The kernel is normalizable within a distance of about 1 / |gamma|. Larger errors would spoil the ket.
-        limit = 1e-2 / gamma.detach().abs().sum(-1, keepdim=True).amax(-2, keepdim=True)
+        # The kernel is normalizable within a distance of about 1 / |gamma|. A block at a small fraction of it costs
+        # the same fraction of the purity, which must stay negligible even if it consists of rounding errors.
+        limit = 1e-4 / gamma.detach().abs().sum(-1, keepdim=True).amax(-2, keepdim=True)
         tolerance = torch.minimum(tolerance, limit).clamp_min(100 * eps)
         if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
             raise ValueError(
@@ -1530,6 +1531,13 @@ def _characteristic_function(
     """
     # Only the coefficients of a single ket term are needed, not their products with the conjugate ones.
     factored = not den_mat and kernel.nlin == 1 and 0 < kernel.naux == len(kernel.aux_shape)
+    if den_mat or factored:
+        # Displacements give small coefficients with large exponents. Products of the former can underflow.
+        size = kernel.coeff_c.detach().abs().reshape(kernel.batch_size, kernel.nlin, -1).amax(-1)
+        size = size.clamp_min(torch.finfo(size.dtype).tiny).masked_fill(size == 0, 1)
+        scale = kernel._term_scales() + size.log()
+        kernel = kernel._scale_terms(1 / size)
+        kernel.log_scale = scale
     if den_mat:
         density, log_scale = kernel, kernel._term_scales()
     elif factored:
@@ -1552,21 +1560,32 @@ def _characteristic_function(
         first, second = torch.linalg.solve_triangular(root.mT, points, upper=True).unbind(-2)
         plus, minus = first + 1j * second, first - 1j * second
         elements, scale = _displacement_elements(1j * minus, 1j * plus, plus * minus, coeff.shape[-1])
-        elements = coeff.unsqueeze(2) * elements
-        largest = _largest_exponent(scale, elements, (-2, -1))
-        factors.append(prefactor.unsqueeze(-1) * (elements * torch.exp(scale - largest)).sum((-2, -1)))
+        largest, factor = _scaled_sum(scale, coeff.unsqueeze(2) * elements, (-2, -1))
+        factors.append(prefactor.unsqueeze(-1) * factor)
         exponent = terms.exponent.unsqueeze(-1) + 1j * (terms.mean @ points) - plus * minus / 2
-        exponents.append(exponent + largest[..., 0, 0])
+        exponents.append(exponent + largest)
     _check_rounding(rounding)
-    exponent, factor = torch.cat(exponents, dim=1), torch.cat(factors, dim=1)
-    largest = _largest_exponent(exponent.real, factor, (1,))
-    return largest.squeeze(1), (factor * torch.exp(exponent - largest)).sum(1)
+    return _scaled_sum(torch.cat(exponents, dim=1), torch.cat(factors, dim=1), (1,))
 
 
-def _largest_exponent(exponent: torch.Tensor, factor: torch.Tensor, dim: tuple[int, ...]) -> torch.Tensor:
-    """Get the logarithm of the largest product ``exp(exponent) * factor``, or zero if all products vanish."""
-    largest = (exponent.detach() + factor.detach().abs().log()).amax(dim, keepdim=True)
-    return torch.where(largest == -torch.inf, 0, largest)
+def _scaled_sum(
+    exponent: torch.Tensor, factor: torch.Tensor, dim: tuple[int, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum the products ``exp(exponent) * factor``.
+
+    Returns:
+        The logarithm of the largest product without derivatives, or zero if all products vanish, and the sum
+        divided by the largest product.
+    """
+    zero = factor.detach() == 0
+    largest = (exponent.detach().real + factor.detach().abs().log()).amax(dim, keepdim=True)
+    largest = torch.where(largest == -torch.inf, 0, largest)
+    shift = exponent - largest
+    # A term without weight can have a much larger exponent than the others. Bound it, so that the product stays
+    # zero. Its derivative with respect to the weight saturates at the square root of the largest number.
+    limit = math.log(torch.finfo(largest.dtype).max) / 2
+    shift = shift - torch.where(zero, (shift.detach().real - limit).clamp_min(0), 0)
+    return largest.squeeze(dim), (factor * torch.exp(shift)).sum(dim)
 
 
 def _displacement_elements(
