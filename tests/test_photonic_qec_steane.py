@@ -402,19 +402,23 @@ def test_steane_checks_original_covariance_units(rank):
         ec(joint)
 
 
-def test_steane_rejects_changed_units(monkeypatch):
+@pytest.mark.parametrize('protocol', [qec.SteaneGKP, qec.KnillGKP])
+def test_gkp_rejects_changed_units(monkeypatch, protocol):
     monkeypatch.setattr(dqp, 'hbar', 2.0)
-    ec = qec.SteaneGKP(0, 1, 2)
+    ec = protocol(0, 1, 2)
     cir = dq.QumodeCircuit(3, 'vac', backend='bosonic')
     cir.loss_t(0, inputs=0.8, encode=True)
     joint = cir(torch.tensor([0.8], requires_grad=True))
     state, _ = ec(joint)
+    ec(cir)
+    prepared = cir.state
     monkeypatch.setattr(dqp, 'hbar', 1.0)
     # Only covariances seen by this corrector are known. A fresh state in
     # the new units can reuse dimensionless weights from an earlier run.
-    for obj in (joint, dqp.BosonicState(joint), state):
+    for obj in (joint, dqp.BosonicState(joint), state, cir, prepared, dqp.BosonicState(prepared)):
         with pytest.raises(ValueError, match='units changed'):
             ec(obj)
+    assert cir.state is prepared
     fresh = dqp.BosonicState('vac', nmode=3)
     _, result = ec([fresh.cov, fresh.mean, joint[2]])
     assert result.spacing == math.sqrt(math.pi)

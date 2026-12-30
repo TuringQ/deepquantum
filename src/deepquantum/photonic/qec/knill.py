@@ -202,11 +202,11 @@ class KnillGKP(nn.Module):
 
     Large input displacements can require double precision. CUDA inputs also
     use double precision for circuit execution and measurement when TF32
-    matrix multiplication is enabled. Covariance checks use the supplied
-    covariance dtype and the precision of the conditional updates. For
-    strongly squeezed inputs, use double precision before preparing the
-    state. Casting an already rounded covariance to double cannot restore
-    lost precision and may lead to an uncertainty violation.
+    matrix multiplication is enabled. Knill retains the input precision
+    when it promotes an FP32 preparation internally. For mixed inputs,
+    keep the covariance in its original dtype or use double precision
+    from construction. Casting an already rounded covariance to double
+    before calling Knill can expose an uncertainty violation.
 
     Coarse truncation can yield unphysical conditional states. At the default
     physical spacing, the squared characteristic magnitudes along both axes
@@ -303,7 +303,7 @@ class KnillGKP(nn.Module):
         data, a1, a2, recovery = self._configuration()
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
-        state, input_cov, dtype = _joint_input(
+        state, input_cov, dtype, cov_dtype = _joint_input(
             state,
             max(data, a1, a2),
             self.max_bytes,
@@ -345,7 +345,7 @@ class KnillGKP(nn.Module):
             keep = [w for w in range(n) if w not in (data, a1)]
             cov, mean = gaussian_marginal([cov, mean], keep)
             out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-            moments = _check_conditional_moments(out, state.cov, keep)
+            moments = _check_conditional_moments(out, state.cov, keep, data, a1, cov_dtype)
             new_wire = keep.index(a2)
             # Use absolute input mass to account for cancellation as well as rare readings.
             high_risk = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum
@@ -371,7 +371,8 @@ class KnillGKP(nn.Module):
             # The native sampler can assert on a non-real probability after the first reading.
             raise KnillMeasurementError._from_readings(exc, readings) from exc
 
-        self._covariance_units[input_cov] = self._covariance_units[out.cov] = units
+        self._covariance_units[input_cov] = self._covariance_units[state.cov] = units
+        self._covariance_units[out.cov] = units
         return out, KnillRecord(
             raw_samples=raw,
             scaled_samples=y,

@@ -46,30 +46,14 @@ def _joint_input(
     *,
     sampling: bool = True,
     protect_tf32: bool = False,
-) -> tuple[BosonicState, torch.Tensor, torch.dtype]:
-    """Check declared sources before the circuit constructs their Cartesian product."""
+) -> tuple[BosonicState, torch.Tensor, torch.dtype, torch.dtype]:
+    """Return the prepared state, original covariance, working dtype and supplied covariance precision."""
     if isinstance(state, QumodeCircuit):
         if state.backend != 'bosonic' or state._with_delay or state._uses_submodes:
             raise NotImplementedError('Single-round GKP correction requires a spatial Bosonic circuit without delays')
         if last_wire >= state.nmode:
             raise ValueError('GKP wire outside the input circuit')
         input_cov = state.init_state.cov
-        sources = [s for s in state.sources.values() if isinstance(s, BosonicState)]
-        for source in sources:
-            if isinstance(source, (GKPStateBosonic, QunaughtStateBosonic)):
-                _check_grid_source(source, _MAX_AMP_CUTOFF)
-        device = input_cov.device
-        tf32 = protect_tf32 and _uses_tf32(device)
-        promote = tf32
-        if max_bytes is not None:
-            # Native gates promote their operands even if all registered sources are FP32.
-            controls = chain(state.operators.parameters(), state.operators.buffers())
-            promote |= any(x.dtype in (torch.double, torch.cdouble) for x in controls)
-        _check_product([state.init_state, *sources], max_bytes, sampling=sampling, promote=promote)
-        # Always run the declared preparation. Correction gates only ever run on separate circuits.
-        with torch.autocast(device.type, enabled=False):
-            prepared = _prepare_double(state) if tf32 else state()
-            state = BosonicState(prepared, cutoff=state.cutoff)
     elif isinstance(state, BosonicState):
         input_cov = state.cov
     elif isinstance(state, list) and len(state) == 3 and all(isinstance(x, torch.Tensor) for x in state):
@@ -93,7 +77,27 @@ def _joint_input(
     previous = units_seen.get(input_cov, units)
     if not all(math.isclose(a, b, rel_tol=1e-14) for a, b in zip(previous, units, strict=True)):
         raise ValueError('Photonic units changed. Restore hbar and kappa before reusing this state')
+    promoted_fp32 = False
+    if isinstance(state, QumodeCircuit):
+        sources = [s for s in state.sources.values() if isinstance(s, BosonicState)]
+        for source in sources:
+            if isinstance(source, (GKPStateBosonic, QunaughtStateBosonic)):
+                _check_grid_source(source, _MAX_AMP_CUTOFF)
+        device = input_cov.device
+        tf32 = protect_tf32 and _uses_tf32(device)
+        controls = chain(state.operators.parameters(), state.operators.buffers())
+        double_gate = (tf32 or max_bytes is not None) and any(
+            x.dtype in (torch.double, torch.cdouble) for x in controls
+        )
+        inputs = [state.init_state, *sources]
+        _check_product(inputs, max_bytes, sampling=sampling, promote=tf32 or double_gate)
+        # Preserve known FP32 precision only when QEC itself promotes the entire preparation.
+        promoted_fp32 = tf32 and not double_gate and all(s.cov.dtype == torch.float32 for s in inputs)
+        # Always run the declared preparation. Correction gates only ever run on separate circuits.
+        with torch.autocast(device.type, enabled=False):
+            prepared = _prepare_double(state) if tf32 else state()
+            state = BosonicState(prepared, cutoff=state.cutoff)
     if last_wire >= state.nmode:
         raise ValueError('GKP wire outside the input state')
     dtype = _check_product([state], max_bytes, sampling=sampling, promote=protect_tf32 and _uses_tf32(state.cov.device))
-    return state, input_cov, dtype
+    return state, input_cov, dtype, torch.float32 if promoted_fp32 else state.cov.dtype

@@ -103,7 +103,7 @@ class SteaneGKP(nn.Module):
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
         data, aq, ap = self.data_wire, self.q_ancilla_wire, self.p_ancilla_wire
-        state, input_cov, dtype = _joint_input(state, max(data, aq, ap), self.max_bytes, self._covariance_units)
+        state, input_cov, dtype, _ = _joint_input(state, max(data, aq, ap), self.max_bytes, self._covariance_units)
         n = state.nmode
         joint = _prepare_terms(state, dtype)
         cov = joint[0]
@@ -137,7 +137,8 @@ class SteaneGKP(nn.Module):
         if state.cov.shape[1] == 1:
             cov = cov[:, :1]
         output = BosonicState([cov[..., idx, :][..., idx], mean[..., idx, :], weight], cutoff=state.cutoff)
-        self._covariance_units[input_cov] = self._covariance_units[output.cov] = units
+        self._covariance_units[input_cov] = self._covariance_units[state.cov] = units
+        self._covariance_units[output.cov] = units
         q, p = records
         result = DecodeResult(
             torch.stack([q.samples, p.samples]),
