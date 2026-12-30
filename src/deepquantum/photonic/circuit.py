@@ -91,7 +91,7 @@ from .qmath import (
     sub_matrix,
     williamson,
 )
-from .source import SinglePhotonSource, Submodes, ThermalSource, _CatSource, _GridSource
+from .source import SinglePhotonSource, Submodes, ThermalSource, _CatSource, _GridSource, _TrainableGrid
 from .state import (
     BargmannState,
     BosonicState,
@@ -4435,11 +4435,13 @@ class QumodeCircuit(Operation):
             raise NotImplementedError('Cat states require the Bosonic or Bargmann backend.')
         self._set_local_state(wires, CatState(r=r, theta=theta, p=p, cutoff=self.cutoff))
 
-    def _set_local_state(self, wire: int, state: BosonicState | BargmannState | _GridSource) -> None:
+    def _set_local_state(self, wire: int, state: BosonicState | BargmannState) -> None:
         """Register an independent one-mode input, replacing only the source on its wire."""
         (wire,) = self._convert_indices(wire)
         device = self.init_state.mat_a.device if self.backend == 'bargmann' else self.init_state.cov.device
-        self.sources[str(wire)] = state.to(device)
+        state = state.to(device)
+        # Keep only the controls so every forward pass builds a fresh ket.
+        self.sources[str(wire)] = state.source if isinstance(state, _TrainableGrid) else state
         self._invalidate_state()
 
     def _prepare_grid(
@@ -4456,13 +4458,9 @@ class QumodeCircuit(Operation):
                 raise ValueError('Use env_cutoff for Bargmann grid states, not amp_cutoff')
             controls = (epsilon, *(angles or ()))
             if any(isinstance(x, nn.Parameter) or (isinstance(x, torch.Tensor) and x.requires_grad) for x in controls):
-                source = _GridSource(angles, epsilon, env_cutoff)
-                # Validate the same cutoffs and normalization before replacing the previous input.
-                with torch.no_grad():
-                    source(self.init_state)
-                self._set_local_state(wire, source)
-                return
-            constructor = QunaughtStateBargmann if angles is None else GKPStateBargmann
+                constructor = _TrainableGrid
+            else:
+                constructor = QunaughtStateBargmann if angles is None else GKPStateBargmann
             options = {} if env_cutoff is None else {'env_cutoff': env_cutoff}
         else:
             raise NotImplementedError('Grid states require the Bosonic or Bargmann backend.')

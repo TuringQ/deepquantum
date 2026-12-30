@@ -275,15 +275,15 @@ def test_trainable_grid_draws_missing_angles_only_once():
 @pytest.mark.parametrize('source', ['gkp', 'label', 'qunaught'])
 def test_grid_controls_are_live_across_forward_and_backward(source, photonic_device):
     device = photonic_device
-    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir = dqp.QumodeCircuit(2, 'vac', backend='bargmann')
     epsilon = torch.nn.Parameter(torch.tensor(0.32))
     theta = torch.tensor(0.63, requires_grad=True)
     if source == 'gkp':
-        cir.gkp(0, theta, 0.24, epsilon=epsilon, env_cutoff=0.02)
+        cir.gkp(1, theta, 0.24, epsilon=epsilon, env_cutoff=0.02)
     elif source == 'label':
-        cir.gkp(0, label='+i', epsilon=epsilon, env_cutoff=0.02)
+        cir.gkp(1, label='+i', epsilon=epsilon, env_cutoff=0.02)
     else:
-        cir.qunaught(0, epsilon, env_cutoff=0.02)
+        cir.qunaught(1, epsilon, env_cutoff=0.02)
     assert next(cir.parameters()) is epsilon
     cir.to(device)
     epsilon = next(cir.parameters())
@@ -292,7 +292,7 @@ def test_grid_controls_are_live_across_forward_and_backward(source, photonic_dev
         with torch.no_grad():
             epsilon.fill_(damping)
         cir()
-        _, density = cir.post_select_homodyne(0, 0.27, phi=0.37)
+        _, density = cir.post_select_homodyne(1, 0.27, phi=0.37)
         assert density.device.type == epsilon.device.type == device
         eps = epsilon.cpu().double()
         if source == 'qunaught':
