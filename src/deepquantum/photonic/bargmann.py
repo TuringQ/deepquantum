@@ -1205,8 +1205,9 @@ def _count_series(
     if len(counts) > 1:
         for column in orders[:width].to(a.device).T:
             valid = valid & (column[:, None] >= column)
-    differences = diff.masked_fill(~valid, -1)
-    p = _count_exponential(g, degrees, differences, rows)
+    # Fock pairs also discard invalid offsets, so only the masked table needs to survive the solve.
+    diff = diff.masked_fill(~valid, -1)
+    p = _count_exponential(g, degrees, diff, rows)
     if not n:
         return p.reshape(batch, *counts)
     # The same normalized Fock recurrence now multiplies series. Stack [A | b] so one matrix
@@ -1218,6 +1219,7 @@ def _count_series(
     if rows == 1:
         differences = None
     else:
+        differences = diff
         indices = torch.arange(rows, device=a.device)
         diff = indices[:, None] - indices
         valid = diff >= 0
