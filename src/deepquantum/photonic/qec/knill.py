@@ -298,7 +298,6 @@ class KnillGKP(nn.Module):
         samples: torch.Tensor | None = None,
     ) -> tuple[BosonicState, KnillRecord]:
         data, a1, a2, recovery = self._configuration()
-        gates = state.operators if isinstance(state, QumodeCircuit) else None
         units = (dqp.hbar, dqp.kappa)
         spacing = self.spacing
         state, input_cov, dtype = _joint_input(
@@ -343,8 +342,7 @@ class KnillGKP(nn.Module):
             keep = [w for w in range(n) if w not in (data, a1)]
             cov, mean = gaussian_marginal([cov, mean], keep)
             out = BosonicState([cov, mean, weight], cutoff=state.cutoff)
-            source_cov = state.cov if state.cov.dtype == torch.float32 else input_cov
-            moments = _check_conditional_moments(out, joint[0], keep, source_cov, gates)
+            moments = _check_conditional_moments(out, state.cov, keep)
             new_wire = keep.index(a2)
             # Use absolute input mass to account for cancellation as well as rare readings.
             high_risk = likelihood < math.sqrt(_MAX_AMP_CUTOFF) * abs_sum

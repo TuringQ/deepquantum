@@ -219,8 +219,8 @@ def _check_moments(
     return center.real, moment.real
 
 
-def _input_roundoff(source: torch.Tensor, prepared: torch.Tensor, gates: torch.nn.Sequential | None) -> list[float]:
-    """Estimate promotion error independently for each prepared mode."""
+def _input_roundoff(prepared: torch.Tensor) -> list[float]:
+    """Estimate local roundoff from the prepared covariance, independent of its preparation path."""
     dim = prepared.shape[-1]
     cov = prepared[0]
     if len(cov) > 1 and not torch.equal(cov, cov[:1].expand_as(cov)):
@@ -228,58 +228,52 @@ def _input_roundoff(source: torch.Tensor, prepared: torch.Tensor, gates: torch.n
     vacuum = dqp.hbar / (4 * dqp.kappa**2)
     u = torch.finfo(torch.float32).eps
 
-    def local(matrix: torch.Tensor):
-        matrix = matrix.double()
-        q, p = matrix.diagonal().chunk(2)
-        cross = matrix.diagonal(dim // 2)
-        exact = (matrix == matrix.float()).reshape(2, -1, dim).all((0, 2))
-        limit = u * torch.minimum((q + p).square(), 64 * (vacuum**2 + q * p + cross.square())) / vacuum**2
-        return q + p, (q * p - cross.square()) / vacuum**2, exact, limit
-
     raw = cov[0]
-    trace, _, exact, limit = local(raw)
-    # Phase shifts preserve the sum of two FP32 variances. Near the uncertainty
-    # limit both variances are at least vacuum**2 / trace, up to rounding.
-    lower = (0.5 * vacuum**2 / trace).float()
-    step = lower.nextafter(torch.full_like(lower, math.inf)) - lower
-    eps = torch.finfo(trace.dtype).eps
+    q, p = raw.diagonal().chunk(2)
+    cross = raw.diagonal(dim // 2)
+    trace = q + p
+    exact = (raw == raw.float()).reshape(2, -1, dim).all((0, 2))
+    limit = u * torch.minimum(trace.square(), 64 * (vacuum**2 + q * p + cross.square())) / vacuum**2
+
+    def fp32_step(x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        return (x.nextafter(torch.full_like(x, math.inf)) - x).double()
+
+    def aligned(x: torch.Tensor, step: torch.Tensor, tol: torch.Tensor) -> torch.Tensor:
+        return (step > 2 * tol) & ((x - (x / step).round() * step).abs() <= tol)
+
+    # Phase shifts preserve the trace. Near the uncertainty limit the smaller
+    # variance is at least vacuum**2 / trace, up to rounding.
+    eps = torch.finfo(raw.dtype).eps
     tol = 64 * eps * trace
-    compatible = (step > 2 * tol) & ((trace - (trace / step).round() * step).abs() <= tol)
-    # A rotation cannot explain a new asymmetry. For inferred FP32 rounding,
-    # use the unit roundoff (half an ulp) and keep the determinant bound capped.
-    skew = raw.diagonal(dim // 2) - raw.diagonal(-dim // 2)
-    bound = (0.5 * u * (trace / vacuum).square()).clamp_max(math.sqrt(0.5 * u))
-    rotated = torch.where(compatible & (trace > 2 * vacuum) & (skew.abs() <= tol), bound, 0.0)
-    errors = torch.where(exact, limit, rotated)
-    if gates and source.numel() == dim**2:
-        # A squeeze can change the trace but preserve an existing determinant
-        # deficit. Only multi-mode gates can carry that deficit to another wire.
-        trace, det, exact, limit = local(source.reshape(dim, dim))
-        deficit = 1 - det + 64 * eps * (trace / vacuum).square()
-        inherited = torch.where(exact & (det < 1) & (deficit <= limit), deficit, 0.0)
-        for gate in gates:
-            if len(gate.wires) > 1:
-                inherited[gate.wires] = inherited[gate.wires].amax()
-        errors = torch.maximum(errors, inherited)
+    rotated = aligned(trace, fp32_step(0.5 * vacuum**2 / trace), tol)
+    # A squeeze preserves the determinant. When the two products nearly cancel,
+    # check for FP32 product spacing at the local cross-term scale. Allow an
+    # FP64 perturbation of eps * ||cov||_F**2 when comparing determinants.
+    det = q * p - cross.square()
+    det_tol = eps * (q.square() + p.square() + 2 * cross.square())
+    squeezed = (cross.abs() >= vacuum) & aligned(det, fp32_step(cross.abs()).square(), det_tol)
+    deficit = (vacuum**2 - det + det_tol) / vacuum**2
+    inherited = torch.where(squeezed, torch.minimum(limit, deficit), 0.0)
+    bound = torch.where(rotated, 0.5 * u * (trace / vacuum).square(), inherited)
+    skew = cross - raw.diagonal(-dim // 2)
+    inferred = torch.where((trace > 2 * vacuum) & (skew.abs() <= tol), bound, 0.0)
+    errors = torch.where(exact, limit, inferred.clamp_max(math.sqrt(0.5 * u)))
     return errors.clamp(0, math.sqrt(u)).tolist()
 
 
 @torch.no_grad()
 def _check_conditional_moments(
-    state: BosonicState,
-    input_cov: torch.Tensor,
-    keep: list[int],
-    source: torch.Tensor,
-    gates: torch.nn.Sequential | None,
+    state: BosonicState, input_cov: torch.Tensor, keep: list[int]
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Scale each surviving mode's symmetry check by its input variances and posterior mass."""
-    variances = input_cov.diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, -1)).amax(2)
+    variances = input_cov.diagonal(dim1=-2, dim2=-1).unflatten(-1, (2, -1)).amax(2).to(state.cov.dtype)
     if variances.shape[1] > 1:
         mass = state.weight.abs()
         variances *= (mass / mass.sum())[..., None]
     scales = variances.sum((0, 1)).tolist()
-    promoted = state.cov.dtype == torch.double and source.dtype == torch.float32
-    errors = _input_roundoff(source, input_cov, gates) if state.cov.dtype == torch.double else [0.0] * len(scales)
+    promoted = state.cov.dtype == torch.double and input_cov.dtype == torch.float32
+    errors = _input_roundoff(input_cov) if input_cov.dtype == torch.double else [0.0] * len(scales)
     return [
         _check_moments(state, wire, scales[original], promoted=promoted, roundoff=errors[original])
         for wire, original in enumerate(keep)
