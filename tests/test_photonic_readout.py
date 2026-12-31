@@ -5,13 +5,7 @@ import torch
 
 import deepquantum.photonic as dqp
 
-
-@pytest.fixture(autouse=True)
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float64)
-    yield
-    torch.set_default_dtype(previous)
+pytestmark = pytest.mark.usefixtures('double_precision')
 
 
 @pytest.mark.parametrize(
@@ -281,9 +275,7 @@ def test_terminal_detector_matches_manual_optics_and_seed(backend, phi):
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
 @pytest.mark.parametrize('eta', [0.0, 0.7, 1.0])
-def test_noisy_conditional_state_matches_observed_record(backend, eta, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
+def test_noisy_conditional_state_matches_observed_record(backend, eta, nondefault_photonic_units):
     cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
     cir.s2([0, 1], r=torch.tensor(0.6))
     cir.d(0, r=torch.tensor(0.2))
@@ -330,8 +322,65 @@ def test_calibrated_readout_statistics(conditional):
     vacuum = dqp.hbar / (4 * dqp.kappa**2)
     expected_mean = 1.2 * 0.8**0.5 * displacement * dqp.hbar**0.5 / dqp.kappa - 0.1
     expected_var = 1.2**2 * vacuum * (0.8 * torch.exp(torch.tensor(-2 * squeezing)) + 0.2) + 0.3
+    cov, mean = cir.homodyne_moments()
+    torch.testing.assert_close(mean, torch.full((1, 1, 1), expected_mean))
+    torch.testing.assert_close(cov, expected_var.reshape(1, 1, 1))
     assert abs(samples.mean() - expected_mean) < 0.035
     torch.testing.assert_close(samples.var(), expected_var, atol=0.035, rtol=0.03)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'bargmann', 'fock'])
+def test_homodyne_moments_leave_field_unchanged(backend):
+    cir = dqp.QumodeCircuit(1, 'vac', backend=backend, cutoff=16, basis=False)
+    cir.d(0, 0.5, 0.0)
+    cir.set_hardware_model(dqp.HardwareModel().homodyne(0).readout(gain=2, bias=3))
+    cir.double()()
+    ones = torch.ones(1, 1, 1)
+    torch.testing.assert_close(cir.homodyne_moments(), (4 * ones, 5 * ones))
+    torch.testing.assert_close(cir.quadrature_moments(phi=0.0), (ones, ones))
+    torch.testing.assert_close(cir.quadrature_mean(0), ones, check_dtype=False)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'bargmann'])
+def test_record_covariance_in_registration_order(backend):
+    cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+    cir.s2([0, 1], 0.6)
+    cir.d(1, 0.3, 0.1)
+    cir.homodyne(1, 0.2)
+    cir.homodyne(0, 0.4)
+    model = dqp.HardwareModel().homodyne(0).efficiency(0.49)
+    model.on(cir.measurements[0]).phi.gaussian(mu=0.1, sigma=0)
+    model.homodyne(1).readout(gain=-1.25, bias=0.2, noise_var=0.07)
+    cir.set_hardware_model(model)
+    cir.double()()
+    cov, mean = cir.quadrature_moments([1, 0], [0.3, 0.4])
+    scale = torch.tensor([[-1.25], [0.7]])
+    expected = (
+        scale * cov * scale.T + torch.diag(torch.tensor([0.07, 0.51])),
+        scale * mean + torch.tensor([[0.2], [0.0]]),
+    )
+    torch.testing.assert_close(cir.homodyne_moments(), expected)
+    # An explicit query uses spatial rules without the registered operation's private phase offset.
+    actual = cir.homodyne_moments([0, 1], [0.4, 0.3])
+    torch.testing.assert_close(actual, (expected[0].flip((1, 2)), expected[1].flip(1)))
+
+
+@pytest.mark.parametrize('eta', [0.0, 0.6, 1.0])
+def test_detector_power_gradients(eta):
+    power, gain, noise = [torch.tensor(v, requires_grad=True) for v in (eta, -1.3, 0.07)]
+    cir = dqp.QumodeCircuit(1, 'vac', backend='bargmann')
+    cir.s(0, 0.3)
+    cir.d(0, 0.5, 0.0)
+    model = dqp.HardwareModel().homodyne().efficiency(power)
+    model.homodyne().readout(gain=gain, noise_var=noise)
+    cir.set_hardware_model(model)
+    cir.double()()
+    cov, mean = cir.homodyne_moments()
+    delta = torch.exp(torch.tensor(-0.6)) - 1
+    grads = torch.autograd.grad(cov.sum(), (power, gain, noise), retain_graph=True)
+    torch.testing.assert_close(grads, (gain**2 * delta, 2 * gain * (1 + eta * delta), torch.ones_like(noise)))
+    torch.testing.assert_close(torch.autograd.grad(mean.sum(), power)[0], gain / (2 * power.sqrt()))
+    assert not cir._loss_fields
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'fock'])
@@ -354,6 +403,10 @@ def test_lo_readout_uses_spatial_ports(backend):
     ref.loss_t(0, torch.tensor(0.8))
     ref.double()
     ref()
+    cov, mean = cir.quadrature_moments(1, phi=0.4, lo=lo)
+    torch.testing.assert_close(
+        cir.homodyne_moments(1, phi=0.4, lo=lo), (2.25 * (0.8 * cov + 0.2), 1.5 * 0.8**0.5 * mean - 0.2)
+    )
     torch.manual_seed(15)
     expected = 1.5 * ref.measure_homodyne(10, phi=0.4) - 0.2
     torch.manual_seed(15)
@@ -525,9 +578,7 @@ def test_batched_terminal_readout_phase_sampling_and_queries():
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
 @pytest.mark.parametrize('readout', ['none', 'float_zero', 'tensor_zero'])
-def test_exact_ideal_conditioning_and_zero_readout(backend, readout, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.3)
-    monkeypatch.setattr(dqp, 'kappa', 0.8)
+def test_exact_ideal_conditioning_and_zero_readout(backend, readout, nondefault_photonic_units):
     cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
     cir.s2([0, 1], r=0.6, theta=0.3)
     cir.d(0, r=0.2, theta=0.4)

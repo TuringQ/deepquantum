@@ -310,9 +310,8 @@ def test_opa_factorized_submode_kernel_and_gradients(backend):
 
 
 @pytest.mark.parametrize('hbar, kappa', [(2.0, 2**-0.5), (1.0, 0.5)])
-def test_opa_multiple_complex_gain_modes(monkeypatch, hbar, kappa):
-    monkeypatch.setattr(dqp, 'hbar', hbar)
-    monkeypatch.setattr(dqp, 'kappa', kappa)
+def test_opa_multiple_complex_gain_modes(set_photonic_units, hbar, kappa):
+    set_photonic_units(hbar, kappa)
     cir = dq.QumodeCircuit(1, 'vac', backend='gaussian')
     cir.thermal(0, nbar=0.1)
     cir.d(0, r=0.2, theta=0.1)

@@ -17,10 +17,8 @@ cdtype = torch.complex128
 
 
 @pytest.mark.parametrize('default', [torch.float32, torch.float64])
-def test_bargmann_construction_precision(default, request):
-    previous = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous))
-    torch.set_default_dtype(default)
+def test_bargmann_construction_precision(default, set_default_dtype):
+    set_default_dtype(default)
     for state in ('vac', [1], [(0.35j, [1])]):
         assert dq.BargmannState(state).to_fock(2).dtype == torch.tensor(0j).dtype
 
@@ -696,68 +694,6 @@ def test_mixed_gaussian_input_and_state_conversions():
     torch.testing.assert_close(vac.to_dm().to_fock(2)[0, 0, 0, 0, 0], torch.tensor(1, dtype=cdtype))
 
 
-@pytest.mark.parametrize('precision', [torch.float64, torch.float32], ids=['float64', 'float32'])
-@pytest.mark.parametrize('nmode', [2, 4])
-def test_purity_of_strongly_squeezed_moments(nmode, precision):
-    """Accept the rounding errors of pure moments, but not a small loss or errors that spoil the norm."""
-    generator = torch.Generator().manual_seed(nmode)
-    # The loss must exceed the rounding errors, which grow with the antisqueezed variance.
-    losses = [1e-9, 1e-6, 1e-2] if precision == torch.float64 else [1e-2]
-    for r in (0.5, 2.0, 3.2, 4.0):
-        angles = 2 * torch.pi * torch.rand(nmode, 3, generator=generator, dtype=precision)
-        outputs = []
-        for loss in (0.0, *losses):
-            cir = dqp.QumodeCircuit(nmode, 'vac', backend='gaussian')
-            for wire in range(nmode):
-                cir.s(wire, torch.tensor(r, dtype=precision), angles[wire, 0])
-            for _ in range(2):
-                for wire in range(nmode - 1):
-                    cir.bs([wire, wire + 1], angles[wire, 1:])
-            if loss:
-                cir.loss_t(0, torch.tensor(1 - loss, dtype=precision))
-            outputs.append(cir())
-        if precision == torch.float64 or r <= 2:
-            state = BargmannState(outputs.pop(0))
-            assert not state.den_mat
-            tolerance = 1e-8 if precision == torch.float64 else 1e-3
-            torch.testing.assert_close(state.norm(), torch.ones(1, dtype=precision), atol=tolerance, rtol=0)
-        elif r > 3.5:
-            # In single precision, the rounding errors are comparable with the distance to a divergent norm.
-            with pytest.raises(ValueError, match='double precision'):
-                BargmannState(outputs[0])
-        for moments in outputs[-len(losses) :]:
-            with pytest.raises(ValueError, match='pure Gaussian'):
-                BargmannState(moments)
-
-
-@pytest.mark.parametrize('r', [1.5, 2.0, 2.7, 3.2])
-def test_single_precision_ket_rejects_a_small_loss(r):
-    # The loss lowers the purity by about 0.5%, more than an accepted ket may lose.
-    cir = dqp.QumodeCircuit(1, 'vac', backend='gaussian')
-    cir.s(0, r, 0.0)
-    cir.loss_t(0, 1 - 0.011 * math.exp(-2 * r))
-    moments = cir.float()()
-    assert 1 / torch.linalg.det(moments[0]).sqrt().item() < 0.996
-    with pytest.raises(ValueError, match='pure Gaussian'):
-        BargmannState(moments)
-    torch.testing.assert_close(BargmannState(moments, den_mat=True).norm(), torch.ones(1), rtol=0, atol=1e-3)
-
-
-@pytest.mark.parametrize('thermal_wire', [0, 1])
-def test_squeezing_does_not_mask_an_independent_thermal_mode(thermal_wire):
-    nbar = 5e-5
-    thermal = 1 + 2 * nbar
-    diagonal = torch.tensor([math.exp(-5.2), thermal, math.exp(5.2), thermal], dtype=torch.float32)
-    if thermal_wire == 0:
-        diagonal = diagonal[[1, 0, 3, 2]]
-    cov = torch.diag(diagonal) * dqp.hbar / (4 * dqp.kappa**2)
-    moments = [cov[None], cov.new_zeros(1, 4, 1)]
-    rho = BargmannState(moments, den_mat=True).partial_trace(1 - thermal_wire)
-    assert rho.to_fock(2)[0, 1, 1].real.item() == pytest.approx(nbar / (1 + nbar) ** 2, abs=3e-7)
-    with pytest.raises(ValueError, match='pure Gaussian'):
-        BargmannState(moments)
-
-
 def test_gradcheck_through_gates_and_loss():
     def evaluate(r, theta, displacement):
         state = BargmannState([1, 0]).to(dtype)
@@ -799,20 +735,12 @@ def test_batched_encoding_matches_single_samples():
         torch.testing.assert_close(batched[i], cir(data=data[i]).to_fock()[0])
 
 
-@pytest.mark.parametrize(
-    'method,args',
-    [
-        ('get_prob', ([1],)),
-        ('get_amplitude', ([1],)),
-        ('measure_homodyne', ()),
-    ],
-)
-def test_unsupported_bargmann_readout_raises_explicitly(method, args):
+def test_unsupported_bargmann_amplitude_raises_explicitly():
     circuit = dq.QumodeCircuit(1, [1], cutoff=3, backend='bargmann')
     state = circuit()
     torch.testing.assert_close(state.to_fock(3)[0], torch.tensor([0, 1, 0], dtype=torch.complex64))
-    with pytest.raises(NotImplementedError, match=rf'{method}.*to_fock'):
-        getattr(circuit, method)(*args)
+    with pytest.raises(NotImplementedError, match='get_amplitude.*to_fock'):
+        circuit.get_amplitude([1])
 
 
 def test_unsupported_operations():
@@ -970,3 +898,46 @@ def test_thermal_source_requires_bargmann_density():
     circuit = dq.QumodeCircuit(1, 'vac', backend='bargmann')
     with pytest.raises(NotImplementedError, match='den_mat=True'):
         circuit.thermal(0, nbar=0.2)
+
+
+@pytest.mark.parametrize('gate_type', [dqp.QuadraticPhase, dqp.ControlledX, dqp.ControlledZ])
+def test_bargmann_shear_matrix(gate_type):
+    # The passive decompositions can bunch four input photons on one intermediate mode.
+    gate = gate_type(torch.tensor(-0.37, dtype=dtype), cutoff=5)
+    kernel = gate.get_bargmann()
+    actual = kernel.to_fock((3,) * kernel.nfree)[0]
+    expected = gate.update_matrix_state()[(slice(3),) * kernel.nfree]
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-11)
+
+
+@pytest.mark.parametrize('name', ['qp', 'cx', 'cz'])
+@pytest.mark.parametrize('profile', [None, [1, 0], [0.6, 0.8j]])
+@pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))
+def test_bargmann_shear_matches_gaussian_moments_and_gradients(name, profile, device):
+    controls = torch.tensor([[0.0], [0.41], [-0.29]], dtype=dtype, device=device, requires_grad=True)
+
+    def run(backend):
+        cir = dq.QumodeCircuit(2, 'vac', backend=backend)
+        cir.s2([0, 1], 0.19, 0.27)
+        cir.d(1, 0.35, -0.62)
+        getattr(cir, name)(1 if name == 'qp' else [1, 0], encode=True)
+        if profile is not None:
+            model = dqp.HardwareModel().s2().submodes(relative_r=[1, 0.4])
+            if profile[1] != 0:
+                model.on(cir.operators[-1]).submodes(profile)
+            cir.set_hardware_model(model)
+        result = cir.double().to(device)(controls)
+        if profile is not None:
+            result = result.to_joint()
+        return result.quadrature_moments() if backend == 'bargmann' else result
+
+    actual, expected = run('bargmann'), run('gaussian')
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed, reference, atol=1e-11, rtol=1e-11)
+        weights = torch.arange(observed.numel(), device=device).reshape_as(observed)
+        torch.testing.assert_close(
+            torch.autograd.grad((observed * weights).sum(), controls, retain_graph=True),
+            torch.autograd.grad((reference * weights).sum(), controls, retain_graph=True),
+            atol=1e-10,
+            rtol=1e-11,
+        )

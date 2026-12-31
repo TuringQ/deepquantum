@@ -659,6 +659,8 @@ print('采样结果为：', cir_n.measure(with_prob=True))
 # %% [markdown]
 # 也可以按门类型和模式选择参数，或用 ``on(gate)`` 选择具体的门实例。
 # 同一门、同一参数的同类噪声由后配置覆盖前配置。
+# 例如，`model.on(mzi).theta` 跟随指定的 MZI 实例，`model.mzi([0, 1], index=0).theta` 选择顶层线路中作用于这对端口的第一个 MZI。
+# `index` 从 0 开始，只计算类型和端口都匹配的门。
 # 下面单独配置第一个移相器和分束器，第二个移相器仍使用全局配置。
 
 # %%
@@ -932,11 +934,17 @@ model_readout.homodyne(0).readout(gain=1.2, bias=0.05, noise_var=0.02)
 cir_readout.set_hardware_model(model_readout)
 cir_readout.double()
 cir_readout()
+cov_record, mean_record = cir_readout.homodyne_moments(0, phi=0.0)
+print(mean_record.item(), cov_record.item())
 torch.manual_seed(7)
 samples_readout = cir_readout.measure_homodyne(shots=1024, phi=0.0)
 print(samples_readout.shape, samples_readout.mean(), samples_readout.var())
 
 # %% [markdown] tags=["hardware-readout-example"]
+# `quadrature_moments` 计算探测前的光场矩。
+# `homodyne_moments` 按实际标定的角度计算仪器读数的协方差和均值，计入探测损耗、增益、偏置和电子噪声。
+# 上例在相同的角度比较读数矩与抽样统计量。
+#
 # 直接调用 `measure_homodyne(shots=..., phi=...)` 返回指定正交分量的样本。
 # 先添加 `cir.homodyne(wires, phi=...)` 时，还会将每个 shot 的条件态保存到 `state_measured`。
 # 有电子噪声时，条件态对应实际读出记录。
@@ -946,7 +954,8 @@ print(samples_readout.shape, samples_readout.mean(), samples_readout.var())
 # `cov_m=None` 表示理想 x-homodyne。
 #
 # 含噪 Fock 条件测量需要 `basis=False, den_mat=True`。
-# 含正交基模时，可用 `measure_homodyne(..., lo=..., phi=...)` 做终端读出，暂不支持条件 Homodyne。
+# 含正交基模时，用 `lo` 指定本振在各基模上的复振幅。
+# Gaussian 和 Bargmann 线路支持带本振的条件 Homodyne，测量后移除该端口的全部基模，在 `state_measured` 的对应位置补回真空。
 # 未添加条件测量且 `phi=None` 时，Gaussian/Bosonic 路径返回联合 x/p Wigner 样本。
 #
 
@@ -1649,7 +1658,8 @@ print(result.partition, cov.shape)  # ((0,), (1,)), (1, 8, 8)
 # %% [markdown]
 # 每个时间步都要对所有空间输出做 Homodyne 测量时，可以使用 `dq.QumodeCircuitTDM`。
 # 它自动将测量后的状态用于下一步，并用 `nstep` 指定演化的时间步数。
-# 普通 Gaussian 线路用 `tdm_memory(full_state)` 从完整态提取按下一拍顺序排列的环内态。
+# Gaussian 和 Bargmann 线路用 `tdm_memory(full_state)` 从完整态提取按下一拍顺序排列的环内态。
+# 带正交基模时，传入完整的 `SubmodeResult`，返回态按环内位置、再按基模排列。
 # 显式传 `memory=` 时，每拍都重新制备空间输入，注册光源也逐拍注入。
 # 无注册光源且从默认初态启动时，非真空空间初态只在首拍注入。
 
@@ -1717,9 +1727,13 @@ print(cir.samples)
 #
 # 通过`BosonicState.cov`、`BosonicState.mean`、`BosonicState.weight`可以得到对应的协方差矩阵、位移矢量和权重。
 #
-# 同时这个类也提供了计算Wigner函数和边缘分布的功能，通过`BosonicState.wigner`和`BosonicState.marginal`函数调用，`BosonicState.wigner`函数中设置`wire`会指定线路，`xrange`和`prange`分别表示两个正交方向的取值范围，当`xrange`或`prange`为整型时，表示对称的离散，`npoints`表示离散的点数，当`npoints`为整型时，表示两个正交方向离散的点数相同，设置`plot=True`可以方便地实现可视化。
+# 用 `BosonicState.wigner(wire=0)` 计算指定模式的 Wigner 函数。
+# `xrange` 和 `prange` 分别指定 $x$ 和 $p$ 的取值范围，整数表示以零为中心的对称区间。
+# `npoints` 为整数时，两个方向使用相同的采样点数。
 #
-# `BosonicState.marginal`函数中设置`wire`会指定线路，`phi`表示计算边缘分布的正交分量为 $\hat{q}\cos(\phi) + \hat{p}\sin(\phi)$，`xrange`表示正交方向的取值范围，`npoints`表示离散的点数，设置`plot=True`可以方便地实现可视化。
+# `BosonicState.marginal(wire=0, phi=phi)` 计算 $\hat{x}\cos(\phi) + \hat{p}\sin(\phi)$ 的边缘分布。
+# 用 `xrange` 指定该正交分量的取值范围，用 `npoints` 指定采样点数。
+# 这两个方法默认绘图，设置 `plot=False` 时只返回数值。
 
 # %%
 bosonic_state_1 = dq.BosonicState(state='vac', nmode=2)
@@ -1888,6 +1902,27 @@ mean, variance = cir.photon_number_mean_var()
 print(mean, variance)
 
 # %% [markdown]
+# #### 从 Bosonic 展开计算单个光子计数事件
+#
+# Bosonic 后端的前向结果是协方差、均值和权重组成的列表。
+# 用 `to_bargmann()` 将这组高斯分量转换为 Bargmann 密度核，保留原有的分量与权重。
+#
+# 下面计算第一模测到 1 个光子、第二模测到 0 个光子的概率，并用截断密度矩阵的对角元核对。
+# 单个事件只需调用 `get_prob([1, 0])`，无需展开整个密度矩阵。
+
+# %%
+cir = dq.QumodeCircuit(nmode=2, init_state='vac', cutoff=3, backend='bosonic')
+cir.cat(wires=0, r=1, theta=0.0)
+cir.gkp(wires=1, label='0', epsilon=0.32, amp_cutoff=1e-5)
+cir.double()
+kernel = dq.BosonicState(cir(), cutoff=3).to_bargmann()
+counts = dq.QumodeCircuit(2, kernel, backend='bargmann')
+counts()
+prob = counts.get_prob([1, 0])
+print(prob)
+torch.testing.assert_close(prob, kernel.to_fock()[:, 1, 0, 1, 0].real)
+
+# %% [markdown]
 # ### Bosonic态的粒子数分辨探测
 
 # %% [markdown]
@@ -1966,6 +2001,7 @@ grid_momentum = grid_state.marginal(1, phi=np.pi / 2, npoints=201, plot=False)
 # `measure(with_state=True)` 和 `post_select` 返回相同类型的条件态。
 # Fock 后端（`basis=False`）返回密度矩阵 `FockState`，Gaussian 和 Bargmann 后端返回可以继续演化的 `BargmannState`。
 # 需要 Fock 张量时，调用条件态的 `to_fock(cutoff)`。
+# 只关心一个完整的 PNR 或阈值记录时，直接用 `cir.get_prob(pattern)`。
 #
 # 下面在原模式 0 探测到一个光子，保留原模式 1。
 # 返回态的模式从 0 重新编号，`remaining_wires` 记录它对应的原模式。
@@ -2064,7 +2100,7 @@ print(records.shape, probabilities.shape)  # (1, 8, 1), (1, 8)
 print(conditional.norm())  # 每次抽到的分支都已归一化
 
 # %% [markdown]
-# 当前支持相移、分束器、MZI、任意无源酉变换、单模／双模压缩、位移、光损耗、OPA 和 DisplacementChannel，也支持 `HardwareModel` 中相应的控制噪声与光路损耗。
+# 当前支持相移、分束器、MZI、任意无源酉变换、单模／双模压缩、位移、二次相位门 `qp`、受控门 `cx` 和 `cz`、光损耗、OPA 和 DisplacementChannel，也支持 `HardwareModel` 中相应的控制噪声与光路损耗。
 # 直接输入 Fock 态或进行光子计数后选择可以得到非高斯态，Kerr 和三次相位等非高斯门尚未实现。
 # 带正交基模的 Bargmann 线路返回 `SubmodeResult`，`to_joint()` 按空间端口、再按基模排列联合 `BargmannState`。
 #
@@ -2075,7 +2111,8 @@ print(conditional.norm())  # 每次抽到的分支都已归一化
 # 空间端口全部测完时，Bargmann 延时线路返回可直接用于下一拍的环内态，普通线路的剩余态为 `None`。
 # Gaussian 线路经光子计数得到的条件态也用 `BargmannState` 表示，可交给 Bargmann 后端继续演化。
 # `thermal()`、`single_photon()` 和原生环路逐步演化的用法见下文。
-# Fock 线路和带正交基模的 Bargmann 线路均可在后选择时用 `keep` 选保留端口，用 `submode` 选一个基模或用 `lo` 选其相干叠加。
+# Fock 态张量、Gaussian 和 Bargmann 线路都可在光子计数后选择时用 `keep` 指定保留端口及顺序。
+# 带正交基模时，用 `submode` 选一个保留基模或用 `lo` 选其相干叠加。
 
 # %% [markdown]
 # ### 指定 Homodyne 角度的联合矩
@@ -2106,6 +2143,65 @@ print(weighted.shape)  # (1, 3)
 print(weighted / p_click[:, None])  # 点击条件下的三个四阶矩
 
 # %% [markdown]
+# ### 从光子计数到 Homodyne 条件态
+#
+# 两个 MZI 串联在相同的端口上，只量化第一个的 `theta`。
+# 在端口 0 探测到一个光子后，用 `keep=[2, 1]` 让原端口 2 成为新的模式 0。
+# 下面在这个模式上固定仪器读数 $y=0.48$，把另一个模式送入延时环。
+
+# %%
+import deepquantum as dq
+import deepquantum.photonic as dqp
+import torch
+
+pair = dq.QumodeCircuit(3, [1, 1, 0], backend='bargmann')
+pair.mzi([0, 1], [0.36, 0.17])
+pair.mzi([0, 1], [0.41, 0.68])
+pair.d(2, 0.21, 0.5)
+pair.bs([1, 2], [0.46, 0.13])
+hardware = dqp.HardwareModel()
+hardware.on(pair.operators[0]).theta.quantize(step=0.1)
+pair.set_hardware_model(hardware)
+pair.double()
+pair()
+branch, prob, info = pair.post_select(0, 1, keep=[2, 1], return_info=True)
+print(info['remaining_wires'], prob.item())
+
+reader = dq.QumodeCircuit(2, branch)
+reader.homodyne(0, phi=-0.36)
+detector = dqp.HardwareModel().homodyne(0).efficiency(0.85)
+detector.homodyne(0).readout(gain=1.2, bias=0.05, noise_var=0.02)
+reader.set_hardware_model(detector)
+reader.double()
+reader()
+memory, density = reader.post_select_homodyne(samples=0.48)
+print(density.item(), (prob * density).item(), memory.norm().item())
+
+# %% [markdown]
+# `prob` 是离散事件的概率，`density` 是给定该事件后读数的条件概率密度。
+# 两者相乘得到联合密度 $P(n_0=1) f(y\mid n_0=1)$。
+# 若第一步使用 `normalize=False`，第二步返回的密度已包含 `prob`。
+#
+# 下一步用同一个环内态启动连续两拍，每拍注入新制备的相干态。
+# `samples` 按测量注册顺序排列，最后一维是时间，这里省略了大小为 1 的 batch 轴和端口轴。
+# `densities` 的两列依次给出两拍的条件密度。
+
+# %%
+prepare = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+prepare.d(0, 0.28, 0.2)
+prepare.double()
+fresh = prepare()
+feedback = dq.QumodeCircuitTDM(1, fresh, backend='bargmann')
+feedback.delay(0, inputs=[0.57, 0.34])
+feedback.homodyne(0, phi=0.37)
+feedback.double()
+records = torch.tensor([-0.1, 0.6], dtype=torch.double)
+last = feedback(memory=memory, samples=records)
+next_memory = feedback.tdm_memory(last)
+joint_density = prob * density * feedback.densities.prod(-1)
+print(feedback.densities, joint_density.item(), next_memory.norm().item())
+
+# %% [markdown]
 # ### 光源、信道与 Fock 读出
 #
 # `thermal(wires, nbar=...)` 在指定空间输入制备热态，需要 `den_mat=True`。
@@ -2113,6 +2209,14 @@ print(weighted / p_click[:, None])  # 点击条件下的三个四阶矩
 # `coefficients` 指定这个光子在各正交基模上的复振幅，`density_matrix` 可指定同一基底下的混合单光子。
 # 光源作用于输入端。
 # 若用 ket 表示线路状态，制备前所选模式须为真空。
+#
+# `cir.cat(0, r=0.7, theta=0.2, p=1)` 制备奇猫态，两个相干态在密度核中给出四项。
+# `cir.gkp(0, label='+i', epsilon=0.3, env_cutoff=0.001)` 用有限个位置峰制备归一化的有限能量 GKP 态。
+# Bargmann 的 `env_cutoff` 按每套梳状峰的相对振幅包络截断，Bosonic 的 `amp_cutoff` 作用于相空间高斯分量，两者不等价。
+#
+# 如果需要沿用一个已有的 Bosonic 展开，调用 `bosonic_state.to_bargmann()` 保留每个分量及其权重。
+# 反向的 `state.to_bosonic()` 要求各项都是协方差为实正定矩阵的 Gaussian，允许复均值与复权重。
+# 带辅助导数的光子计数条件核可以直接在 Bargmann 线路中使用。
 #
 # OPA 和 DisplacementChannel 使用同一 Gaussian 信道到 Bargmann 核的转换。
 # 光子门和信道都可用 `op.get_superoperator()` 取得作用于 Fock 密度矩阵的局部超算符。

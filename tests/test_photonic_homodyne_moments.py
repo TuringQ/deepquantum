@@ -11,9 +11,8 @@ import deepquantum.photonic as dqp
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
-def test_displaced_correlated_readout_and_gradients(backend, dtype, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1.0)
-    monkeypatch.setattr(dqp, 'kappa', 1.0)
+def test_displaced_correlated_readout_and_gradients(backend, dtype, set_photonic_units):
+    set_photonic_units(1.0, 1.0)
     preparation = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     preparation.s2([0, 1], encode=True)
     preparation.d(0, 0.25, -0.5)
@@ -177,9 +176,8 @@ def test_displaced_click_products_center_on_the_whole_branch():
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
-def test_high_order_with_finite_physical_moment(backend, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', 1 / 64)
-    monkeypatch.setattr(dqp, 'kappa', 1.0)
+def test_high_order_with_finite_physical_moment(backend, set_photonic_units):
+    set_photonic_units(1 / 64, 1.0)
     degree = 1000
     # In these units the 1000th vacuum moment is finite, though 1000! exceeds float64.
     variance = dqp.hbar / (4 * dqp.kappa**2)

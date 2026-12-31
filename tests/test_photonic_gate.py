@@ -5,14 +5,6 @@ import deepquantum as dq
 import deepquantum.photonic as dqp
 
 
-@pytest.fixture
-def double_precision():
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.double)
-    yield
-    torch.set_default_dtype(previous)
-
-
 def test_scalar_controls_preserve_default_double_precision(double_precision):
     cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     cir.s(0, 0.35)

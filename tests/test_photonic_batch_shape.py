@@ -66,6 +66,20 @@ def test_empty_gaussian_receiver_uses_input_dtype_and_device(device, dtype):
         torch.testing.assert_close(probability, receiver.get_prob(event.state, refer_state=state))
 
 
+@pytest.mark.parametrize('batched', ['mean', 'cov'])
+def test_gaussian_data_batch_with_one_shared_moment(batched):
+    cov = torch.stack([torch.eye(2), torch.diag(torch.tensor([0.5, 2.0]))])
+    mean = torch.tensor([[[0.0], [0.0]], [[2.0], [0.0]]])
+    cov, mean = (cov[:1], mean) if batched == 'mean' else (cov, mean[1:])
+    cir = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    cir.s(0, encode=True)
+    data = torch.tensor([[0.2, 0.0], [0.4, 0.3]])
+    actual = cir(data=data, state=[cov, mean])
+    expected = cir(data=data, state=[cov.expand(2, -1, -1), mean.expand(2, -1, -1)])
+    assert actual[0].shape == (2, 2, 2) and actual[1].shape == (2, 2, 1)
+    torch.testing.assert_close(list(actual), list(expected))
+
+
 def test_gaussian_get_prob_batch_shapes():
     cir = dq.QumodeCircuit(2, 'vac', cutoff=3, backend='gaussian', detector='click')
     cir.s(0, r=0.3)
@@ -147,10 +161,7 @@ def test_gaussian_pnrd_get_prob_mixed_totals_in_requested_order():
     ],
     ids=['double-pure-single', 'double-loss-batch', 'float-pure-batch', 'float-loss-single'],
 )
-def test_gaussian_threshold_probabilities_in_requested_order(dtype, lossy, angles, request):
-    previous_dtype = torch.get_default_dtype()
-    request.addfinalizer(lambda: torch.set_default_dtype(previous_dtype))
-    torch.set_default_dtype(torch.float64)
+def test_gaussian_threshold_probabilities_in_requested_order(dtype, lossy, angles, double_precision):
     cir = dq.QumodeCircuit(2, 'vac', cutoff=1, backend='gaussian', detector='threshold')
     cir.s(0, r=0.55)
     cir.d(1, r=0.23, theta=0.4)
@@ -215,6 +226,53 @@ def test_bosonic_shape():
         and tuple(state[1].shape) == (2, ncomb, 4, 1)
         and tuple(state[2].shape) == (1, ncomb)
     )
+
+
+@pytest.mark.parametrize('left_grid, right_grid', [(False, True), (True, False), (False, False), (True, True)])
+def test_bosonic_tensor_product_components(left_grid, right_grid):
+    cov = torch.stack([torch.eye(2), 2 * torch.eye(2)]).float()
+    mixture = dq.BosonicState([cov, cov.new_zeros(2, 1), cov.new_tensor([0.3, 0.7])])
+    grid = dq.GKPStateBosonic(0.0, 0.0, epsilon=0.32, amp_cutoff=1e-5).double()
+    left, right = (grid if flag else mixture for flag in (left_grid, right_grid))
+    joint = left.tensor_product(right)
+    count = left.weight.numel() * right.weight.numel()
+    assert joint.cov.shape[1] == (1 if left_grid and right_grid else count)
+    assert joint.mean.shape[1] == joint.weight.shape[1] == count
+    if left_grid or right_grid:
+        assert joint.cov.dtype == torch.double and joint.mean.dtype == joint.weight.dtype == torch.cdouble
+    torch.testing.assert_close(joint.weight, torch.kron(left.weight, right.weight))
+    pairs = torch.cartesian_prod(torch.arange(left.weight.numel()), torch.arange(right.weight.numel()))
+    for i, source in enumerate((left, right)):
+        v = source.cov.expand(-1, source.weight.numel(), -1, -1)[:, pairs[:, i]]
+        m = source.mean.expand(-1, source.weight.numel(), -1, -1)[:, pairs[:, i]]
+        torch.testing.assert_close(joint.cov[..., i::2, i::2].expand(-1, count, -1, -1), v.to(joint.cov))
+        torch.testing.assert_close(joint.mean[..., i::2, :], m.to(joint.mean))
+    conditional = dqp.Homodyne(0.0, nmode=2, wires=0)([joint.cov, joint.mean, joint.weight], samples=0.0)
+    torch.testing.assert_close(conditional[2].sum(), joint.weight.new_tensor(1.0))
+
+
+@pytest.mark.parametrize('mean_dtype,weight_dtype', [(torch.cdouble, torch.double), (torch.double, torch.cdouble)])
+def test_bosonic_product_shared_batch_weights(mean_dtype, weight_dtype):
+    cov = torch.eye(2, dtype=torch.float).expand(3, 1, 2, 2)
+    mean = torch.zeros(3, 2, 2, 1, dtype=mean_dtype)
+    weight = torch.tensor([[0.4, 0.6]], dtype=weight_dtype)
+    source = dq.BosonicState([cov, mean, weight])
+    joint = source.tensor_product(source)
+    assert joint.cov.shape == (3, 1, 4, 4) and joint.cov.dtype == torch.double
+    assert joint.mean.shape == (3, 4, 4, 1) and joint.mean.dtype == mean_dtype
+    torch.testing.assert_close(joint.weight, torch.kron(weight, weight))
+
+    batched = dq.BosonicState([cov, mean, weight.expand(3, -1)])
+    torch.testing.assert_close(source.tensor_product(batched).weight, joint.weight.expand(3, -1))
+
+
+def test_bosonic_local_source_mixed_precision():
+    cov = torch.eye(4, dtype=torch.float)
+    mean = torch.zeros(4, 1, dtype=torch.cdouble)
+    cir = dq.QumodeCircuit(2, [cov, mean, cov.new_ones(1)], backend='bosonic')
+    cir.qunaught(0, epsilon=cov.new_tensor(0.32), amp_cutoff=1e-5)
+    cov, mean, weight = cir()
+    assert cov.dtype == torch.double and mean.dtype == weight.dtype == torch.cdouble
 
 
 def test_bosonic_batch_shape():

@@ -25,9 +25,8 @@ def double(value, requires_grad=False):
 
 
 @pytest.fixture(autouse=True, params=[UNITS[0]], ids=['hbar1'])
-def photonic_units(request, monkeypatch):
-    monkeypatch.setattr(dqp, 'hbar', request.param[0])
-    monkeypatch.setattr(dqp, 'kappa', request.param[1])
+def photonic_units(request, set_photonic_units):
+    set_photonic_units(*request.param)
 
 
 gaussian_cases = pytest.mark.parametrize(
@@ -584,6 +583,19 @@ class TestGridStates:
 
 
 class TestPhaseSpace:
+    @pytest.mark.parametrize('den_mat', [False, True])
+    def test_fock_wigner_parity_gradient(self, den_mat, monkeypatch):
+        monkeypatch.setattr(plt, 'show', lambda: plt.close())
+        theta = double(0.3, True)
+        state = dq.FockState([(theta.cos(), [0]), (theta.sin(), [1])], cutoff=3, basis=False, den_mat=den_mat)
+        limits = [-2, 2]
+        for plot in (False, True):
+            parity = state.wigner(0, limits, limits, 5, plot=plot)[0, 2, 2]
+            assert limits == [-2, 2]
+            torch.testing.assert_close(parity, (2 * theta).cos() / (2 * PI * vacuum_std() ** 2))
+            grad = torch.autograd.grad(parity, theta, retain_graph=not plot)[0]
+            torch.testing.assert_close(grad, -(2 * theta).sin() / (PI * vacuum_std() ** 2))
+
     @gaussian_cases
     def test_vacuum_and_coherent_state(self, den_mat):
         s = vacuum_std()
@@ -599,6 +611,27 @@ class TestPhaseSpace:
                 grid, values = density(state, phi, 6 * s)
                 center = mean.real * math.cos(phi) + mean.imag * math.sin(phi)
                 torch.testing.assert_close(values, gaussian(grid, center, s**2), atol=1e-14 / s, rtol=0)
+
+    @pytest.mark.parametrize('photonic_units', [UNITS[1]], indirect=True, ids=['hbar2'])
+    @pytest.mark.parametrize('radius', [6.5, 6.75, 7.35])
+    def test_large_odd_cat_wigner_gradient(self, torch_device, radius):
+        r = torch.tensor(radius, dtype=torch.float32, requires_grad=True)
+        cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
+        cir.cat(0, r, 0.0, p=1)
+        native = cir.float()()
+        for state in (dqp.CatState(r, r.new_zeros(()), p=1), native.to_bosonic()):
+            if torch_device == 'mps' and radius > 6.5:
+                with pytest.raises(ValueError, match='precision'):
+                    state.to(torch_device, torch.float32)
+                continue
+            state.to(torch_device, torch.float32)
+            values = state.wigner(0, 1, 1, 5, plot=False, normalize=False).cpu()
+            assert values.isfinite().all()
+            torch.testing.assert_close(values[0, 2, 2], r.new_tensor(-1 / (2 * PI)))
+            # At x=0, p=1/2 the interference fringe is -exp(-1/8) cos(r)/(2 pi)
+            # up to the overlap of the two coherent peaks (below 3e-37).
+            grad = torch.autograd.grad(values[0, 2, 3], r)[0]
+            torch.testing.assert_close(grad, math.exp(-0.125) * r.sin() / (2 * PI), rtol=1e-5, atol=0)
 
     def test_vacuum_in_default_units(self, monkeypatch):
         monkeypatch.setattr(dqp, 'hbar', 2)
@@ -1163,22 +1196,37 @@ class TestPhaseSpace:
         with pytest.raises(ValueError):
             getattr(dqp.BargmannState('vac'), method)(**{'wire': 0, 'plot': False, **kwargs})
 
-    @pytest.mark.parametrize('state_cls', [dqp.QunaughtStateBargmann, dqp.QunaughtStateBosonic])
+    @pytest.mark.parametrize('state_cls', [dqp.QunaughtStateBargmann, dqp.QunaughtStateBosonic, dq.GaussianState])
     def test_plotting(self, monkeypatch, state_cls):
         shown = []
         monkeypatch.setattr(plt, 'show', lambda: shown.append(plt.gcf()))
         epsilon = double(0.1, True)
-        state = state_cls(epsilon=epsilon)
-        state.wigner(0, npoints=11, plot=False)
-        state.marginal(0, npoints=11, plot=False)
+        if state_cls is dq.GaussianState:
+            state = state_cls([torch.eye(2, dtype=torch.double), epsilon.expand(2, 1)])
+        else:
+            state = state_cls(epsilon=epsilon)
+        bounds = [-3, 4]
+        points = [11, 9]
+
+        def evaluate(plot):
+            wigner = state.wigner(0, bounds, bounds, points, plot=plot)
+            values = [wigner]
+            if state_cls is not dq.GaussianState:
+                values.append(state.marginal(0, xrange=bounds, npoints=11, plot=plot))
+            assert bounds == [-3, 4] and points == [11, 9]
+            return [(v, torch.autograd.grad(v.square().sum(), epsilon, retain_graph=True)[0]) for v in values]
+
+        expected = evaluate(False)
         assert not shown and not plt.get_fignums()
-        wigner = state.wigner(0, npoints=11, plot=True)
-        marginal = state.marginal(0, npoints=11, plot=True)
-        assert len(shown) == 2
-        plt.close('all')
-        assert wigner.requires_grad and marginal.requires_grad
-        (wigner.square().sum() + marginal.sum()).backward()
-        assert torch.isfinite(epsilon.grad)
+        try:
+            actual = evaluate(True)
+            assert len(shown) == len(actual)
+            if len(actual) == 2:
+                assert shown[1].axes[0].get_ylabel() == 'Probability density'
+            torch.testing.assert_close(actual, expected)
+            assert all(grad.isfinite() for _, grad in actual)
+        finally:
+            plt.close('all')
 
     @pytest.mark.parametrize('device', ['cpu', mps])
     @pytest.mark.parametrize('name', ['T', 'qunaught'])
@@ -1253,65 +1301,3 @@ class TestPhaseSpace:
         for state in (single, restored):
             actual = state.wigner(0, npoints=17, normalize=False, plot=False)
             torch.testing.assert_close(actual.cpu().double(), expected, rtol=2e-4, atol=2e-5)
-
-
-# Characteristic function
-
-
-def characteristic(state, points):
-    log_scale, factor = bargmann._characteristic_function(state.polyexp.to(dtype=torch.cdouble), state.den_mat, points)
-    assert not log_scale.requires_grad
-    return torch.exp(log_scale) * factor
-
-
-@pytest.mark.parametrize('source', ['ket', 'lossy', 'threshold', 'fock', 'grid'])
-def test_characteristic_function_matches_fock_matrices(source):
-    if source == 'fock':
-        state = dqp.BargmannState([(0.6, [0]), (0.3 + 0.2j, [3]), (-0.5j, [8])]).to(torch.double)
-    elif source == 'grid':
-        state = grid_state('T', damping(6))
-    else:
-        detector, photons = ('threshold', [1, 1]) if source == 'threshold' else ('pnrd', [2, 3])
-        state = conditional_circuit(source != 'ket').post_select([1, 2], photons, detector=detector)[0]
-    cutoff = 50
-    fock = state.to_dm().to_fock(cutoff)[0]
-    a = torch.diag(torch.arange(1, cutoff + 100, dtype=torch.double).sqrt(), 1) + 0j
-    q, p = (a + a.mH) / math.sqrt(2), (a - a.mH) / (1j * math.sqrt(2))
-    points = double([[0, 0], [1.3, 0], [0, -2.1], [0.7, 1.9], [3.5, 0.2]])
-    operators = [torch.matrix_exp(1j * (u * q + v * p))[:cutoff, :cutoff] for u, v in points]
-    expected = torch.stack([torch.trace(fock @ operator) for operator in operators])
-    # The density kernel does not use the factored coefficients of a single ket term.
-    for value in (state, state.to_dm()):
-        torch.testing.assert_close(characteristic(value, points)[0], expected, atol=1e-9, rtol=0)
-
-
-@pytest.mark.parametrize('n', [40, 100])
-def test_characteristic_function_at_high_photon_numbers(n):
-    points = double([[0.05, 0], [0, 2.0], [2.5, -2.5], [9.0, 4.0]])
-    square = points.square().sum(-1) / 2
-    laguerre = [torch.ones_like(square), 1 - square]
-    for k in range(1, n):
-        laguerre.append(((2 * k + 1 - square) * laguerre[k] - k * laguerre[k - 1]) / (k + 1))
-    expected = torch.exp(-square / 2) * laguerre[n]
-    ket = dqp.BargmannState([n]).to(torch.double)
-    for state in (ket, ket.to_dm()):
-        torch.testing.assert_close(characteristic(state, points)[0], expected + 0j, atol=1e-12, rtol=0)
-
-
-@pytest.mark.parametrize('lossy', [False, True])
-def test_characteristic_function_derivatives(lossy):
-    points = double([[1.3, 0.4], [0, -2.1]])
-
-    def evaluate(r, theta):
-        cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=lossy)
-        cir.s(0, r, theta)
-        cir.s(1, 0.4 * r, 0.3)
-        cir.d(1, double(0.5), theta)
-        cir.bs([0, 1], [theta, r])
-        if lossy:
-            cir.loss_t(1, double(0.8))
-        cir()
-        return torch.view_as_real(characteristic(cir.post_select([0], [3])[0], points))
-
-    inputs = tuple(double(x).requires_grad_() for x in (0.8, 0.6))
-    assert torch.autograd.gradcheck(evaluate, inputs, fast_mode=True)

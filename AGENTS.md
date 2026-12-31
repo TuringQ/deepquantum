@@ -52,7 +52,7 @@ Photonic circuits:
 - Build passive optics with `cir.ps`, `cir.bs` and `cir.mzi`. Use `cir.s` and `cir.s2` for squeezing, `cir.d` for displacement and `cir.loss_t` for loss specified by power transmittance. Use `cir.add(op)` to compose operations or circuits.
 - Call `cir()` to run the circuit and `cir.draw()` to display its optical elements. Mark data-dependent gates with `encode=True` and pass their parameters in gate order through `cir(data=data)`.
 - Use `cir.any(unitary)` to apply an interferometer matrix or `cir.clements(unitary)` to synthesize it with optical elements. Inspect the ideal passive transformation with `cir.get_unitary()`. Use `dq.UnitaryDecomposer` for Clements or Reck decomposition parameters.
-- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer, `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix and `dq.HeraldedGKP` prepares approximate GKP states by photon counting.
+- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer or loads a stored circuit with `preset=name`, and `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix.
 
 **Photonic backends and forward results**
 
@@ -63,14 +63,14 @@ Photonic circuits:
 
 - **Gaussian** (`backend='gaussian'`). A `dq.GaussianState` or `[cov, mean]` specifies the input moments in `xxpp` order. `cov, mean = cir()` returns the output moments. Use `cir.get_symplectic()` for the symplectic matrix of a Gaussian unitary, `cir.get_prob(pattern)` for one counting event or `cir(is_prob=True, detector=detector)` for a probability table. Ordinary Gaussian circuits support `'pnrd'`, `'threshold'` and `'click'` detectors.
 - **Bosonic** (`backend='bosonic'`). `cov, mean, weight = cir()` evolves a linear combination of Gaussians. Prepare local inputs with `cir.cat`, `cir.gkp` and `cir.qunaught`. A `dqp.BosonicState` provides `wigner` and `marginal` for phase-space readout.
-- **Bargmann** (`backend='bargmann'`). A circuit without submodes returns a `dq.BargmannState` from `state = cir()`. Work with its ket or density kernel directly, use `state.partial_trace(wires)` to trace out modes, and call `state.to_fock(cutoff)` for a finite Fock expansion. Prepare grid inputs with `cir.gkp` and `cir.qunaught`. Use `state.wigner` and `state.marginal` for phase-space readout.
+- **Bargmann** (`backend='bargmann'`). A circuit without submodes returns a `dq.BargmannState` from `state = cir()`. Work with its ket or density kernel directly, use `state.partial_trace(wires)` to trace out modes, and call `state.to_fock(cutoff)` for a finite Fock expansion. Prepare local inputs with `cir.cat`, `cir.gkp` and `cir.qunaught`. Use `bosonic_state.to_bargmann()` to preserve a finite Gaussian expansion. Use `state.wigner` and `state.marginal` for phase-space readout.
 
 **Measurement and conditional states**
 
 - After a forward pass, `cir.measure(shots=shots, wires=wires)` samples photon-count histograms on Fock, Gaussian and Bargmann circuits. Set `with_prob=True` to include event probabilities. Fock basis and Gaussian circuits can use `mcmc=True` to sample when enumerating all patterns is expensive. A terminal `detector` override applies to that readout.
-- On Fock state tensors, Gaussian and Bargmann circuits, `cir.measure(wires=wires, with_state=True)` pairs each sampled count record with its conditional state on the remaining modes. Use `cir.post_select(wires, photons)` for the conditional state and event weight of a chosen record.
+- On Fock state tensors, Gaussian and Bargmann circuits, `cir.measure(wires=wires, with_state=True)` pairs each sampled count record with its conditional state on the remaining modes. Use `cir.post_select(wires, photons)` for the conditional state and event weight of a chosen record. `dqp.gkp_from_gbs(preset=name)` returns an approximate GKP state heralded by photon counting and its success probability.
 - Use `cir.photon_number_mean_var()` for single-mode photon-number statistics, `cir.photon_number_moments()` for 2nd-order and higher-order multi-mode photon-number correlations, `cir.quadrature_mean(wires, phi=phi)` for mean quadratures at selected angles and `cir.quadrature_moments()` for quadrature covariance and mean.
-- On Fock state tensors, Gaussian and Bosonic circuits, `cir.measure_homodyne(wires=wire, phi=phi)` samples a quadrature. For a conditional measurement, register `cir.homodyne(wire, phi)`, run the circuit, then call `cir.measure_homodyne()` and read `cir.state_measured`.
+- Use `cir.homodyne_moments()` for calibrated record moments and `cir.measure_homodyne(wires=wire, phi=phi)` for samples. Register `cir.homodyne(wire, phi)` before forward to save the sampled conditional state in `cir.state_measured`. On Gaussian and Bargmann circuits, `cir.post_select_homodyne(wires, samples)` returns the retained kernel and record density.
 
 **Hardware and orthogonal submodes**
 
@@ -80,8 +80,8 @@ Photonic circuits:
 **Time-domain multiplexing**
 
 - Add delay loops with `cir.delay`. Use `cir.global_circuit(nstep)` to unroll the circuit. On Gaussian and Bargmann circuits, `cir.tdm_substate(time_steps, wires=wires)` returns the joint state of selected unconditional outputs. Pass `window=window` to iterate over consecutive output windows.
-- Use `cir(memory=memory)` for a Gaussian or Bargmann step with fresh spatial inputs and an incoming loop state. On Gaussian circuits without submodes, `cir.tdm_memory(state)` extracts the loop modes from a full step in next-step order.
-- For stepwise homodyne conditioning, build a `dq.QumodeCircuitTDM` and register homodyne measurements on its spatial outputs. Run `tdm(nstep=nstep)` and read the measurement record from `tdm.samples`.
+- Use `cir(memory=memory)` for a Gaussian or Bargmann step with fresh spatial inputs and an incoming loop state. Use `cir.tdm_memory(state)` to extract the loop modes from a full step in next-step order.
+- Register Homodyne measurements on the spatial outputs of `dq.QumodeCircuitTDM`. Run `tdm(nstep=nstep)` and read `tdm.samples`, or replay fixed Gaussian or Bargmann records with `tdm(samples=records)` and read `tdm.densities`.
 
 MBQC:
 

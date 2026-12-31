@@ -849,7 +849,7 @@ def plot_marginal(marginal: torch.Tensor, xvec: torch.Tensor, k: int = 0) -> Non
     plt.subplots(1, 1, figsize=(12, 10))
     plt.xlabel('Quadrature q')
     plt.ylabel('Probability density')
-    plt.plot(xvec, marginal[k])
+    plt.plot(xvec.cpu(), marginal[k].detach().cpu())
     plt.show()
 
 
@@ -862,10 +862,8 @@ def plot_wigner(wigner: torch.Tensor, xvec: torch.Tensor, pvec: torch.Tensor, k:
         pvec (torch.Tensor): 1D grid for quadrature p.
         k (int, optional): The index of the Wigner function within the batch to plot. Default: 0
     """
-    grid_x, grid_y = torch.meshgrid(xvec, pvec, indexing='ij')
-    x = grid_x.cpu()
-    y = grid_y.cpu()
-    z = wigner[k].cpu()
+    x, y = torch.meshgrid(xvec.cpu(), pvec.cpu(), indexing='ij')
+    z = wigner[k].detach().cpu()
     fig = plt.figure(figsize=(16, 8))
     ax1 = fig.add_subplot(1, 2, 1)
     ax1.set_xlabel('Quadrature x')

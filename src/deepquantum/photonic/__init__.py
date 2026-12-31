@@ -22,7 +22,7 @@ from . import (
     torontonian_,
     utils,
 )
-from .ansatz import Clements, GaussianBosonSampling, GraphGBS, HeraldedGKP
+from .ansatz import Clements, GaussianBosonSampling, GraphGBS, gkp_from_gbs
 from .bargmann import BargmannPolyExp, set_bargmann_memory_limit
 from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import DistributedQumodeCircuit, QumodeCircuit

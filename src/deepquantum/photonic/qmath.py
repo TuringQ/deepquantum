@@ -5,6 +5,7 @@ import math
 import warnings
 from collections import Counter
 from collections.abc import Generator
+from operator import index
 from typing import Any
 
 import torch
@@ -949,6 +950,34 @@ def align_shape(cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor) -> 
     return [cov, mean, weight]
 
 
+def _phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
+    """Build a quadrature grid from a symmetric half-width or a pair of limits without changing the input."""
+    if isinstance(npoints, bool) or not hasattr(npoints, '__index__') or index(npoints) < 1:
+        raise ValueError(f'npoints must contain positive integers, got {npoints!r}')
+    limits = list(span) if isinstance(span, (list, tuple)) else [-span, span]
+    if len(limits) != 2:
+        raise ValueError(f'{name} must be a number or a pair of limits')
+    start, stop = (float(x) for x in limits)
+    if not (math.isfinite(start) and math.isfinite(stop) and start < stop):
+        raise ValueError(f'{name} must describe a finite increasing interval')
+    return torch.linspace(start, stop, index(npoints), dtype=like.real.dtype, device=like.device)
+
+
+def _wigner_grid(
+    xrange: Any, prange: Any, npoints: Any, like: torch.Tensor, normalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build the two Wigner axes, with at least one cell when normalizing the grid."""
+    if not isinstance(npoints, (list, tuple)):
+        npoints = (npoints, npoints)
+    if len(npoints) != 2:
+        raise ValueError('npoints must be an integer or a pair of integers')
+    xvec = _phase_grid(xrange, npoints[0], 'xrange', like)
+    pvec = _phase_grid(prange, npoints[1], 'prange', like)
+    if normalize and min(len(xvec), len(pvec)) < 2:
+        raise ValueError('Grid normalization requires at least two points in each direction')
+    return xvec, pvec
+
+
 def fock_to_wigner(
     state: torch.Tensor,
     wire: int,
@@ -987,47 +1016,50 @@ def fock_to_wigner(
     reduced_dm = partial_trace(rho, nmode, trace_lst, cutoff)  # (batch, cutoff, cutoff)
     if reduced_dm.ndim == 2:
         reduced_dm = reduced_dm.unsqueeze(0)
-    xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
-    plist = [-prange, prange] if isinstance(prange, int) else prange
-    if isinstance(npoints, int):
-        xlist.append(npoints)
-        plist.append(npoints)
-    else:
-        xlist.append(npoints[0])
-        plist.append(npoints[1])
-    assert len(xlist) == len(plist) == 3
-    xvec = torch.linspace(*xlist, dtype=state.real.dtype, device=state.device)
-    pvec = torch.linspace(*plist, dtype=state.real.dtype, device=state.device)
+    xvec, pvec = _wigner_grid(xrange, prange, npoints, state, False)
     coef = 2 * dqp.kappa**2 / dqp.hbar
     xlist, plist = torch.meshgrid(xvec, pvec, indexing='ij')
     # alpha = (sqrt(2) * kappa / sqrt(hbar)) * (q + i p) / sqrt(2)
     alpha = coef**0.5 * (xlist + 1.0j * plist) / 2**0.5
-    w_list = xlist.new_zeros(cutoff, xlist.shape[-2], xlist.shape[-1]) * 1j
-    w_00 = coef * torch.exp(-2 * abs(alpha) ** 2) / torch.pi
-    w_list[0] = w_00
+    # Replace whole basis functions, leaving earlier rows intact for the density-matrix adjoint.
+    w_list = [(coef * torch.exp(-2 * abs(alpha) ** 2) / torch.pi).to(alpha.dtype)]
     w = reduced_dm[:, 0, 0].reshape(-1, 1, 1) * w_list[0]
     # First row: W_{0i}
     for i in range(1, cutoff):
         # For numerical stability, it is recommended to use cutoff < 80
-        w_list[i] = 2 * alpha * w_list[i - 1] / rho.new_tensor(i).sqrt()
+        w_list.append(2 * alpha * w_list[i - 1] / i**0.5)
         w += 2 * (reduced_dm[:, 0, i].reshape(-1, 1, 1) * w_list[i]).real
     # Remaining rows: W_{ij}, i ≥ 1
     for i in range(1, cutoff):
         # Diagonal element W_{ii}
         sqrt_i = i**0.5
-        temp = w_list[i].clone()
+        temp = w_list[i]
         w_list[i] = (2 * alpha.conj() * temp - sqrt_i * w_list[i - 1]) / sqrt_i
         w += reduced_dm[:, i, i].reshape(-1, 1, 1) * w_list[i]
         # Off-diagonal elements W_{ij}, j > i
         for j in range(i + 1, cutoff):
             sqrt_j = j**0.5
             temp2 = (2 * alpha * w_list[j - 1] - sqrt_i * temp) / sqrt_j
-            temp = w_list[j].clone()
-            w_list[j] = temp2
+            temp, w_list[j] = w_list[j], temp2
             w += 2 * (reduced_dm[:, i, j].reshape(-1, 1, 1) * w_list[j]).real
     if plot:
         plot_wigner(w.real, xvec, pvec, k)
     return w.real
+
+
+def _weighted_exp(weight: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
+    """Cancel a small coherence against its complex displacement before exponentiating."""
+    # Multiply in two steps to avoid overflowing the unweighted Gaussian.
+    # This also preserves derivatives at zero weight without taking its logarithm.
+    exponent = exponent.to(torch.promote_types(weight.real.dtype, exponent.dtype))
+    overflow = (weight == 0) & (exponent.real >= math.log(torch.finfo(exponent.real.dtype).max))
+    exponent = exponent.masked_fill(overflow, -torch.inf)
+    # MPS flushes subnormal weights to zero. The surviving coherences fit
+    # in one exponential, avoiding an extra rounding of the interference term.
+    if weight.device.type == 'mps':
+        return weight * exponent.exp()
+    factor = (0.5 * exponent).exp()
+    return weight * factor * factor
 
 
 def cv_to_wigner(
@@ -1053,17 +1085,7 @@ def cv_to_wigner(
         normalize: Whether to normalize the Wigner function. Default: ``True``
     """
     cov, mean = state[:2]
-    xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
-    plist = [-prange, prange] if isinstance(prange, int) else prange
-    if isinstance(npoints, int):
-        xlist.append(npoints)
-        plist.append(npoints)
-    else:
-        xlist.append(npoints[0])
-        plist.append(npoints[1])
-    assert len(xlist) == len(plist) == 3
-    xvec = torch.linspace(*xlist, dtype=cov.dtype, device=cov.device)
-    pvec = torch.linspace(*plist, dtype=cov.dtype, device=cov.device)
+    xvec, pvec = _wigner_grid(xrange, prange, npoints, cov, normalize)
     grid_x, grid_y = torch.meshgrid(xvec, pvec, indexing='ij')
     coords = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)]).mT
     coords2 = coords.unsqueeze(1).unsqueeze(2)  # (npoints, 1, 1, 2)
@@ -1089,13 +1111,12 @@ def cv_to_wigner(
     mean = mean[..., idx, :] + 0j  # for Gaussian state
     gauss_b = MultivariateNormal(mean.squeeze(-1).real, cov)  # mean shape: (batch, ncomb, 2)
     prob_g = gauss_b.log_prob(coords2).exp()  # (npoints, batch, ncomb)
-    exp_real = torch.exp(mean.imag.mT @ torch.linalg.solve(cov, mean.imag) / 2).squeeze(-2, -1)  # (batch, ncomb)
-    # (batch, npoints, ncomb)
-    exp_imag = torch.exp(
-        (coords3 - mean.real.unsqueeze(1)).mT @ torch.linalg.solve(cov, mean.imag).unsqueeze(1) * 1j
-    ).squeeze(-2, -1)
-    wigner_vals = exp_real.unsqueeze(-2) * prob_g.permute(1, 0, 2) * exp_imag * weight.unsqueeze(-2)
-    wigner_vals = wigner_vals.sum(dim=2).reshape(-1, len(xvec), len(pvec)).real
+    direction = torch.linalg.solve(cov, mean.imag)
+    shift = (mean.imag.mT @ direction).squeeze(-2, -1) / 2
+    amplitude = _weighted_exp(weight, shift)
+    phase = ((coords3 - mean.real.unsqueeze(1)).mT @ direction.unsqueeze(1)).squeeze(-2, -1)
+    wigner_vals = prob_g.permute(1, 0, 2) * _times_i(phase).exp() * amplitude.unsqueeze(-2)
+    wigner_vals = wigner_vals.sum(dim=2).reshape(-1, len(xvec), len(pvec)).real.to(cov.dtype)
     if normalize:
         # normalize the wigner function
         dx = xvec[1] - xvec[0]
@@ -1103,5 +1124,5 @@ def cv_to_wigner(
         total_integral = torch.sum(wigner_vals, dim=[1, 2]) * dx * dp
         wigner_vals = wigner_vals / total_integral.reshape(-1, 1, 1)
     if plot:
-        plot_wigner(wigner_vals.detach(), xvec, pvec, k)
+        plot_wigner(wigner_vals, xvec, pvec, k)
     return wigner_vals

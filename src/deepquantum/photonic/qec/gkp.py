@@ -72,18 +72,28 @@ def gkp_decode(
         raise ValueError('spacing and half-spacing must be positive and finite in the sample dtype')
     # The caller may overwrite a measurement buffer as soon as this call returns.
     values = values.clone()
-    # Compare in quadrature units. Dividing a half-grid reading by an
-    # irrational spacing can put it one ulp on the wrong side of a tie.
+    _, syndrome = _decode_grid(values, step)
+    return DecodeResult(values, syndrome, -gain * syndrome, spacing, gain)
+
+
+def _decode_grid(
+    values: torch.Tensor, step: torch.Tensor, *, require_peak: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold readings and optionally require a resolvable nearest peak for parity."""
+    # Compare in physical units to keep half-grid ties stable under division.
     left = (values / step).floor()
     midpoint = (left + 0.5) * step
     lower = left * step
     upper = (left + 1) * step
-    nearest = torch.where(values >= midpoint, upper, lower)
-    syndrome = torch.where(values == midpoint, -half, values - nearest)
+    peak = torch.where(values >= midpoint, left + 1, left)
+    half = step / 2
+    syndrome = torch.where(values == midpoint, -half, values - peak * step)
     # A distant midpoint can round onto a grid site. Use the remainder only
     # where the three locations are no longer distinct and finite.
     resolved = (lower < midpoint) & (midpoint < upper) & torch.isfinite(lower) & torch.isfinite(upper)
     if not resolved.all():
+        if require_peak:
+            raise ValueError('Grid peak parity cannot be resolved at this precision')
         remainder = torch.remainder(values, step)
         # Some CPU vector kernels overflow the quotient even for finite inputs.
         # Scalar remainder still handles those exceptional values correctly.
@@ -93,5 +103,4 @@ def gkp_decode(
         syndrome = torch.where(resolved, syndrome, folded)
     # Rounding the product at distant grid sites can move the residual just
     # beyond a boundary. Keep its sign and the half-open interval.
-    syndrome = syndrome.clamp(min=-half, max=half.nextafter(-half))
-    return DecodeResult(values, syndrome, -gain * syndrome, spacing, gain)
+    return peak, syndrome.clamp(min=-half, max=half.nextafter(-half))

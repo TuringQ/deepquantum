@@ -35,10 +35,12 @@ def _loss_to_theta(inputs: Any, convention: str) -> torch.Tensor | None:
         return torch.arccos(t**0.5) * 2
 
 
-def _vacuum_loss_coefficients(control: torch.Tensor, *, is_power: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _vacuum_loss_coefficients(
+    control: torch.Tensor, *, is_power: bool, detector: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the signed transmitted field and lost power in the supplied coordinate."""
     if is_power:
-        return _loss_field(control), 1 - control
+        return _loss_field(control, detector=detector), 1 - control
     transmitted, reflected = _coupling_fields(control)
     return transmitted, reflected.square()
 
@@ -101,6 +103,12 @@ class _CalibratedLossChannel(Channel):
         angle = self.loss_theta.remainder(2 * torch.pi)
         return _coupling_fields(angle)[0].square()
 
+    @staticmethod
+    @torch.no_grad()
+    def _restore_full_loss(angle: torch.Tensor, full_loss: torch.Tensor) -> None:
+        """Carry an exact pi endpoint across dtype changes without detaching the angle."""
+        angle.copy_(torch.where(full_loss.to(angle.device), torch.pi, angle))
+
     def _apply(self, fn: Any, recurse: bool = True) -> '_CalibratedLossChannel':
         """Preserve an angular complete-loss setting across dtype conversion."""
         if self._native_loss is not None:
@@ -109,8 +117,7 @@ class _CalibratedLossChannel(Channel):
         full_loss = self.loss_theta == torch.pi
         super()._apply(fn, recurse)
         if self.loss_theta.dtype != dtype:
-            with torch.no_grad():
-                self.loss_theta.copy_(torch.where(full_loss.to(self.loss_theta.device), torch.pi, self.loss_theta))
+            self._restore_full_loss(self.loss_theta, full_loss)
         return self
 
 
