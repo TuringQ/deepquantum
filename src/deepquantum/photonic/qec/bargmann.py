@@ -28,7 +28,6 @@ def _measure(
     cir: QumodeCircuit, wires: list[int], samples: torch.Tensor | None, phi: float = 0.0
 ) -> tuple[BargmannState, torch.Tensor]:
     """Condition sampled and replayed records identically, retaining the unmeasured ports in order."""
-    state = cir()
-    samples = cir.measure_homodyne(shots=1, wires=wires, phi=phi) if samples is None else samples.to(state.mat_a.real)
-    out, _ = cir.post_select_homodyne(wires, samples, phi=phi)
-    return out, samples
+    cir()
+    out, records, _ = cir._homodyne_step(1, wires, phi, None, samples, remove_measured=True)
+    return out, records.squeeze()

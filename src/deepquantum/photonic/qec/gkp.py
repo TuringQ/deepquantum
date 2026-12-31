@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
+from torch.utils._pytree import tree_iter
+
+from ..measurement import _quadrature_records
 
 
 @dataclass(frozen=True)
@@ -47,9 +50,13 @@ class GaussianShiftDecoder:
         width = width.clamp_min(torch.finfo(width.dtype).tiny).unsqueeze(-1)
         j = torch.arange(-40, 41, device=residual.device, dtype=residual.dtype)
         r = (residual / step).unsqueeze(-1)
-        # Subtract the central exponent before division to preserve near-ties.
-        weights = -0.5 * j * (j - 2 * r) / width / width
-        llr = torch.logsumexp(weights[..., ::2], -1) - torch.logsumexp(weights[..., 1::2], -1)
+        # Center each parity on its closest site before scaling. Even for very
+        # narrow noise neither logsumexp then sees an all-negative-infinity row.
+        weights = -0.5 * j * (j - 2 * r)
+        gap = 0.5 - r.abs()
+        even = torch.logsumexp(weights[..., ::2] / width / width, -1)
+        odd = torch.logsumexp((weights[..., 1::2] + gap) / width / width, -1)
+        llr = even - odd + (gap / width / width).squeeze(-1)
         llr = torch.where(wide | (residual.abs() == step / 2), 0.0, llr.clamp_min(0))
         llr = torch.where(sigma == 0, torch.inf, llr)
         odds = torch.exp(-llr)
@@ -104,9 +111,14 @@ def _check_calibration(spacing: float, gain: float) -> None:
 
 def _readings(samples: torch.Tensor | float | list[float] | tuple[float, ...], *, pair: bool = False) -> torch.Tensor:
     """Snapshot finite real quadratures, preserving precision at half-grid ties."""
-    values = torch.as_tensor(samples)
-    if not isinstance(samples, torch.Tensor) and values.is_floating_point():
-        values = torch.as_tensor(samples, dtype=torch.float64)
+    dtype = torch.float64 if isinstance(samples, float) else torch.get_default_dtype()
+    if isinstance(samples, (list, tuple)):
+        for value in tree_iter(samples):
+            if isinstance(value, bool) or isinstance(value, torch.Tensor) and value.dtype == torch.bool:
+                raise ValueError('samples must contain real quadrature readings')
+            if isinstance(value, float):
+                dtype = torch.float64
+    values = _quadrature_records(samples, dtype)
     if values.is_complex() or values.dtype == torch.bool or not torch.isfinite(values).all():
         raise ValueError('samples must contain finite real quadrature readings')
     if pair and values.shape != (2,):

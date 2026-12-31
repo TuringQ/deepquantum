@@ -131,6 +131,20 @@ def _weight_roundoff(abs_sum: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
+def _check_density(state: list[torch.Tensor], axis: int, sample: torch.Tensor) -> torch.Tensor:
+    """Check the signed density before normalization can hide a negative or unresolved sum."""
+    cov, mean, weight = state
+    variance = cov[..., axis, axis]
+    delta = sample - mean[..., axis, 0]
+    weight = weight * torch.exp(-0.5 * (delta.square() / variance + variance.log()))
+    total = weight.sum()
+    tol = _weight_roundoff(weight.abs().sum())
+    if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
+        raise ValueError('Invalid or unresolved conditional density. Reduce amp_cutoff or increase precision')
+    return total.real * variance.amin().sqrt()
+
+
+@torch.no_grad()
 def _check_grid_source(state: GKPStateBosonic | QunaughtStateBosonic, max_cutoff: float) -> None:
     """Check the declared truncation and loss of significance in signed grid normalization."""
     threshold = state.amp_cutoff

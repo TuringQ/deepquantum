@@ -116,13 +116,17 @@ def test_gkp_fixed_samples_preserve_gradients(protocol):
     raw = torch.tensor([0.2, -0.4], requires_grad=True)
     assert torch.autograd.gradcheck(observe, (raw,))
     assert torch.autograd.grad(observe(raw), x)[0].abs() > 0
+    split = ec.decode(tuple(raw.unbind()))
+    torch.testing.assert_close(
+        torch.autograd.grad(split.llr.sum(), raw)[0], torch.autograd.grad(ec.decode(raw).llr.sum(), raw)[0]
+    )
 
 
 @pytest.mark.parametrize('protocol', [qec.SteaneGKP, qec.KnillGKP])
 def test_invalid_samples_rejected_before_preparation(protocol):
     prep = dq.QumodeCircuit(3, 'vac', backend='bargmann')
     ec = protocol(0, 1, 2)
-    for samples in ([1.0], [math.inf, 0.0], [0.1j, 0.0], [True, False], [[0.1, 0.2]]):
+    for samples in ([1.0], [math.inf, 0.0], [0.1j, 0.0], [True, False], [True, 0.5], [[0.1, 0.2]]):
         with pytest.raises(ValueError, match='samples'):
             ec(prep, samples=samples)
         with pytest.raises(ValueError, match='samples'):

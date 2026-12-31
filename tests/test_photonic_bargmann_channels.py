@@ -164,6 +164,9 @@ def test_bargmann_local_input_rejects_joint_replacement(den_mat):
     cir.set_init_state(dq.BargmannState([0, 0], den_mat=den_mat))
     cir.set_init_state(dq.BargmannState([1]), wires=0)
     assert cir().photon_number_mean_var()[0][0, 0].item() == pytest.approx(1)
+    # A whole-state update must supersede the local input, including for density kernels.
+    cir.set_init_state(state)
+    torch.testing.assert_close(cir().to_fock(2), state.to_fock(2))
 
 
 def test_bargmann_ket_source_checks_vacuum_relative_to_input_weight():

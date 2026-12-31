@@ -538,10 +538,13 @@ class BargmannState(nn.Module):
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes, self._log_scale)
 
-    def _with_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannState':
+    def _with_tensors(
+        self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, log_scale: torch.Tensor | None = None
+    ) -> 'BargmannState':
         """Replace the coefficient buffers while preserving the auxiliary variables of each count."""
-        scale = None if self._log_scale is None else self._log_scale.expand(mat_a.shape[:2])
-        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, scale))
+        if log_scale is None and self._log_scale is not None:
+            log_scale = self._log_scale.expand(mat_a.shape[:2])
+        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, log_scale))
 
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""

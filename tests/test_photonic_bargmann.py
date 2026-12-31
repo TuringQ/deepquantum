@@ -910,6 +910,24 @@ def test_bargmann_shear_matrix(gate_type):
     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-11)
 
 
+@pytest.mark.parametrize('name', ['cx', 'cz'])
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_batched_controlled_gate_preserves_amplitudes(name, den_mat):
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
+    cir.d(0, 1.0, 0.0)
+    getattr(cir, name)([0, 1], encode=True)
+    cir.double()
+    controls = torch.tensor([[0.5], [1.0]], dtype=dtype, requires_grad=True)
+    batch = cir(controls)
+    torch.testing.assert_close(batch.norm(), torch.ones(2, dtype=dtype))
+    actual = batch.to_fock(3)
+    expected = torch.cat([cir(row).to_fock(3) for row in controls])
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.real.sum(), controls)[0], torch.autograd.grad(expected.real.sum(), controls)[0]
+    )
+
+
 @pytest.mark.parametrize('name', ['qp', 'cx', 'cz'])
 @pytest.mark.parametrize('profile', [None, [1, 0], [0.6, 0.8j]])
 @pytest.mark.parametrize('device', ['cpu'] + (['cuda'] if torch.cuda.is_available() else []))

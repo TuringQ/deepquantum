@@ -52,6 +52,13 @@ def test_gaussian_shift_ties_and_limiting_widths():
         qec.gkp_decode([0.1, 0.0], 1, decoder=extremes)
 
 
+def test_gaussian_shift_underflow_keeps_zero_probability_gradient():
+    x = torch.tensor(0.1, dtype=torch.float32, requires_grad=True)
+    result = qec.gkp_decode(x, 1.0, decoder=qec.GaussianShiftDecoder(1e-20))
+    assert result.p_error == 0
+    assert torch.autograd.grad(result.p_error, x)[0] == 0
+
+
 @pytest.mark.parametrize('sigma', [True, -0.3, math.nan, math.inf, (0.2,), (0.2, -0.1), (0.1, 0.2, 0.3)])
 def test_invalid_gaussian_shift_widths(sigma):
     with pytest.raises(ValueError, match='sigma'):

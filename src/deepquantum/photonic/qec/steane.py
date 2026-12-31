@@ -10,12 +10,12 @@ from torch.utils.weak import WeakTensorKeyDictionary
 import deepquantum.photonic as dqp
 
 from ..circuit import QumodeCircuit
-from ..measurement import Homodyne
+from ..measurement import Generaldyne
 from ..qmath import align_shape
 from ..state import BargmannState, BosonicState
 from ..utils import _validate_budget
 from .bargmann import _bargmann_input, _measure
-from .bosonic import _JointInput, _check_wires, _joint_input, _prepare_terms
+from .bosonic import _JointInput, _check_density, _check_wires, _joint_input, _prepare_terms
 from .gkp import DecodeResult, _Decoder, _Samples, _check_calibration, _check_decoder, _readings, gkp_decode
 
 
@@ -91,7 +91,10 @@ class SteaneGKP(nn.Module):
 
     def decode(self, samples: _Samples) -> DecodeResult:
         """Decode an optical (x, p) pair without evolving a state or applying feedback."""
-        return gkp_decode(_readings(samples, pair=True), self.spacing, self.gain, decoder=self.decoder)
+        record = gkp_decode(samples, self.spacing, self.gain, decoder=self.decoder)
+        if record.samples.shape != (2,):
+            raise ValueError('Expected two samples in (x, p) order')
+        return record
 
     def forward(
         self, state: _JointInput | BargmannState, *, samples: _Samples | None = None
@@ -151,12 +154,14 @@ class SteaneGKP(nn.Module):
         ):
             cir = QumodeCircuit(n, 'vac', backend='bosonic')
             cir.cx(wires, inputs=cov.new_tensor(strength))
-            homodyne = Homodyne(nmode=n, wires=ancilla, phi=cov.new_tensor(angle))
+            if angle:
+                cir.ps(ancilla, inputs=cov.new_tensor(-angle))
+            measured = align_shape(*cir(state=joint))
+            homodyne = Generaldyne(nmode=n, wires=ancilla)
             sample = None if samples is None else samples[len(readings)]
-            cov, mean, weight = homodyne(align_shape(*cir(state=joint)), samples=sample)
+            cov, mean, weight = homodyne(measured, samples=sample)
+            _check_density(measured, ancilla, homodyne.samples)
             readings.append(homodyne.samples.squeeze())
-            if not torch.isfinite(weight).all():
-                raise ValueError('Invalid or unresolved conditional Steane density')
             if len(readings) == 1:
                 displacement = gkp_decode(readings[0], spacing, self.gain).displacement
             else:

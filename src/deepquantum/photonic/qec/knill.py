@@ -20,6 +20,7 @@ from .bosonic import (
     _JointInput,
     _MAX_AMP_CUTOFF,
     _check_conditional_moments,
+    _check_density,
     _check_marginals,
     _check_wires,
     _joint_input,
@@ -108,20 +109,6 @@ def _default_spacing() -> float:
 
 
 @torch.no_grad()
-def _check_bell_density(state: list[torch.Tensor], axis: int, sample: torch.Tensor) -> torch.Tensor:
-    """Check the signed density and return it relative to the highest Gaussian peak."""
-    cov, mean, weight = state
-    variance = cov[..., axis, axis]
-    delta = sample - mean[..., axis, 0]
-    weight = weight * torch.exp(-0.5 * (delta.square() / variance + variance.log()))
-    total = weight.sum()
-    tol = _weight_roundoff(weight.abs().sum())
-    if not (torch.isfinite(total) & (total.real > tol) & (total.imag.abs() <= tol)):
-        raise ValueError('Invalid or unresolved conditional Bell density. Reduce amp_cutoff or increase precision')
-    return total.real * variance.amin().sqrt()
-
-
-@torch.no_grad()
 def _check_logical_output(
     state: BosonicState, wire: int, spacing: float, moments: tuple[torch.Tensor, torch.Tensor], high_risk: bool
 ) -> None:
@@ -189,7 +176,7 @@ def _condition_bell(
         readings.append(sample)
         homodyne = Generaldyne(nmode=n, wires=wire)
         conditioned = homodyne(cir.state, samples=sample)
-        likelihood *= _check_bell_density(cir.state, wire, homodyne.samples)
+        likelihood *= _check_density(cir.state, wire, homodyne.samples)
         cir.state = conditioned
     return cir.state, likelihood
 

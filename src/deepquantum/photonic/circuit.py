@@ -314,7 +314,8 @@ class QumodeCircuit(Operation):
                 A density operator requires a circuit with ``den_mat=True``, which also accepts kets.
             wires: A single Bargmann input wire. It must be vacuum in the base state to avoid
                 discarding correlations. Replaces only the source on this wire, keeping other
-                sources and all gates. Omit to set the full base state, retaining registered sources.
+                sources and all gates. Omit to replace the whole input, superseding earlier
+                local assignments while retaining sources registered by optical operations.
         """
         if wires is not None:
             if self.backend != 'bargmann':
@@ -328,7 +329,9 @@ class QumodeCircuit(Operation):
                 raise ValueError('Expected a single input wire')
             self.init_state._remove_vacuum(selected)
             # A device or precision change on the circuit must not move the caller's state.
-            self._set_local_state(selected[0], init_state._new(init_state.polyexp))
+            local = init_state._new(init_state.polyexp)
+            local._local_input = True
+            self._set_local_state(selected[0], local)
             return
         self._invalidate_state()
         if self.backend == 'bargmann' and not isinstance(init_state, BargmannState):
@@ -336,6 +339,10 @@ class QumodeCircuit(Operation):
             init_state = BargmannState(init_state, nmode=self.nmode, cutoff=self.cutoff, den_mat=self.den_mat)
         if isinstance(init_state, BargmannState):
             assert self.nmode == init_state.nmode
+            # A stale input would trace out part of a new joint density operator.
+            for wire, source in list(getattr(self, 'sources', {}).items()):
+                if getattr(source, '_local_input', False):
+                    del self.sources[wire]
             self.backend = 'bargmann'
             self.mps = False
             self.den_mat = init_state.den_mat
@@ -1720,10 +1727,12 @@ class QumodeCircuit(Operation):
 
             def evolve_kernel(
                 controls: torch.Tensor, tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            ) -> tuple[torch.Tensor, ...]:
                 sample = state._with_tensors(*tensors)
                 output = evolve(controls, sample)
-                return output.mat_a[0], output.vec_b[0], output.coeff_c[0]
+                values = output.mat_a[0], output.vec_b[0], output.coeff_c[0]
+                # A controlled gate can introduce scales even for an unscaled input.
+                return values if output._log_scale is None else (*values, output._log_scale[0])
 
             # Each mapped kernel keeps its singleton batch axis, distinct from the superposition terms.
             inputs = (state.mat_a, state.vec_b, state.coeff_c)
@@ -4050,9 +4059,16 @@ class QumodeCircuit(Operation):
 
     @partial(_loss_readout, detector=True)
     def _homodyne_step(
-        self, shots: int, wires: int | list[int] | None, phi: Any, lo: Any, samples: Any
+        self,
+        shots: int,
+        wires: int | list[int] | None,
+        phi: Any,
+        lo: Any,
+        samples: Any,
+        *,
+        remove_measured: bool = False,
     ) -> tuple[BargmannState | list[torch.Tensor] | None, torch.Tensor, torch.Tensor | None]:
-        """Return the full conditional state, records and joint density in shot-major order."""
+        """Return state, records and density, optionally dropping measured Bargmann ports."""
         if type(shots) is not int or shots < 1:
             raise ValueError('shots must be a positive integer.')
         if self.measurements:
@@ -4063,11 +4079,13 @@ class QumodeCircuit(Operation):
         if self.backend == 'gaussian':
             return settings.measure_gaussian(state, wires, coefficients, samples, shots=shots)
         state, records = settings.measure_bargmann(
-            state, wires, coefficients, samples, shots=shots, conditional=bool(self.measurements)
+            state, wires, coefficients, samples, shots=shots, conditional=remove_measured or bool(self.measurements)
         )
         if state is None:
             return None, records, None
         state, density = self._homodyne_output(state)
+        if remove_measured:
+            return state, records, density
         # Embed the retained conditional modes back at their concurrent positions.
         d = coefficients.shape[-1]
         keep = _basis_wires([w for w in range(self._nmode_tdm) if w not in wires], d)
