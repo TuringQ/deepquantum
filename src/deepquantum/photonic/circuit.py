@@ -21,7 +21,6 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 
 import deepquantum.photonic as dqp
 
-from .._drawing import resolve_output
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
@@ -4312,16 +4311,18 @@ class QumodeCircuit(Operation):
             A Matplotlib figure, an SVG drawing or a string. Only explicit operations and registered
             homodyne measurements are drawn. Hardware plugins are not inserted into the diagram.
         """
-        output = resolve_output(output, filename, ax)
-        if unroll or nstep is not None:
-            drawing = DrawCircuit._unrolled(self, 1 if nstep is None else nstep)
-        else:
-            drawing = DrawCircuit(self.name, self.nmode, self.operators, self.measurements)
-        drawing.draw(output=output, show_params=show_params, fold=fold, scale=scale, ax=ax)
-        if filename is not None:
-            drawing.save(filename)
-        self.draw_circuit = drawing
-        return drawing.draw_
+        self.draw_circuit = DrawCircuit._from_circuit(
+            self,
+            filename=filename,
+            unroll=unroll,
+            nstep=nstep,
+            output=output,
+            show_params=show_params,
+            fold=fold,
+            scale=scale,
+            ax=ax,
+        )
+        return self.draw_circuit.draw_
 
     def thermal(
         self, wires: int | list[int], nbar: Any = None, *, purity: Any = None, requires_grad: bool = False

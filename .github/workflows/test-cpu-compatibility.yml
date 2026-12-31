@@ -5,7 +5,6 @@ on:
     paths:
       - 'src/deepquantum/custatevec/**'
       - 'src/deepquantum/qchem/**'
-      - 'src/deepquantum/_drawing/**'
       - 'src/deepquantum/photonic/circuit.py'
       - 'src/deepquantum/photonic/draw.py'
       - 'src/deepquantum/*.py'
@@ -37,7 +36,7 @@ jobs:
         run: |
           ruff check .
           ruff format --check \
-            src/deepquantum/_drawing tests/test_draw.py \
+            src/deepquantum/draw.py src/deepquantum/photonic/draw.py tests/test_draw.py \
             src/deepquantum/custatevec src/deepquantum/qchem \
             tests/test_circuit_gpu.py tests/test_gpu_loader.py tests/test_gpu_compiler.py \
             tests/test_qchem_mapper.py

@@ -1,8 +1,10 @@
-"""Draw photonic quantum circuit"""
+"""Draw photonic circuits, optical networks and photonic states."""
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from copy import copy
+from dataclasses import dataclass
 from os import PathLike
 from typing import Any, TYPE_CHECKING
 
@@ -15,19 +17,146 @@ from matplotlib import cm, patches
 from matplotlib.axes import Axes
 from torch import nn
 
-from .._drawing import render, save
-from .._drawing.layout import Layout, Symbol, parameter_mode, parameters
+from ..draw import (
+    _Box,
+    _COLORS,
+    _Canvas,
+    _Layout,
+    _Symbol,
+    _parameter_mode,
+    _parameters,
+    _render,
+    _resolve_output,
+    _save,
+    _width,
+)
 
 if TYPE_CHECKING:
     from .circuit import QumodeCircuit
     from .operation import Operation
 
 
+@dataclass(frozen=True)
+class _Coupler(_Symbol):
+    """A beam splitter or MZI with curved waveguides on adjacent modes."""
+
+    family: str = 'passive'
+    kind: str = 'coupler'
+    numbered: bool = True
+    phase: int = 0  # Input (-1) or output (+1) on port zero of an MZI.
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        box = super().box(rows, dense)
+        a, b = self.wires
+        if abs(rows[a] - rows[b]) != 1:
+            return box
+        bend = (16 if self.params else 11) if dense else 25
+        margin = 21 if not self.phase and rows[a] > rows[b] else 6
+        return _Box(box.width, box.height, box.width + 2 * (bend + margin), bend)
+
+    def _phase(self, c: _Canvas, x: float, y: float, offset: float) -> None:
+        if self.phase:
+            side = 'in' if self.phase < 0 else 'out'
+            with c.group(f'φ · {side}', phase=side, wire=self.wires[0]):
+                c.rect(x + self.phase * offset, y, 8, 5, 2.5, _COLORS['passive'].ink)
+
+    def _ports(self, c: _Canvas, x: float, targets: list[float], dense: bool) -> None:
+        super()._ports(c, x, targets, dense)
+        self._phase(c, x, targets[0], 17)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        if not box.bend:
+            super().draw(c, box, x, ys, gap, dense)
+            return
+        middle = sum(ys) / 2
+        reach = box.width / 2 + box.bend
+        for y in ys:
+            goal = middle + math.copysign(min(7.5, box.height / 4), y - middle)
+            for sign in (-1, 1):
+                start, end = x + sign * reach, x + sign * box.width / 2
+                curve = (start - sign * box.bend * 0.53, y, end + sign * box.bend / 2, goal, end, goal)
+                c.path((start, y), curve, color=_COLORS['passive'].edge, width=1.75 if dense else 1.95)
+        self._phase(c, x, ys[0], reach + 1)
+        # An MZI already marks port zero. A reversed BS needs an explicit cue on the input rails.
+        if not self.phase and ys[0] > ys[1]:
+            self._ports(c, x - reach - 9, ys, dense)
+        self._tag(c, box, x, middle, dense)
+
+
+def _radiation(c: _Canvas, x: float, y: float, scale: float) -> None:
+    def point(u: float, v: float) -> tuple[float, float]:
+        return x + (u + v) * scale / math.sqrt(2), y + (v - u) * scale / math.sqrt(2)
+
+    color = _COLORS['loss'].edge
+    wave = [0, 0, -1.5, 1.9, -2.9, 3.2, -3.2, 2.9, -1.9, 1.5, 0]
+    c.path(*(point(2 * i, v) for i, v in enumerate(wave)), point(25.5, 0), color=color, width=1.8 * scale)
+    c.path(point(23.6, -3.4), point(31.2, 0), point(23.6, 3.4), point(24.5, 0), fill=color)
+
+
+@dataclass(frozen=True)
+class _Loss(_Symbol):
+    """Photon loss on an optical mode."""
+
+    family: str = 'loss'
+    kind: str = 'loss'
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        width = super().box(rows, dense).width
+        return _Box(width, 42 if self.params else 29, max(48, width + 6) if self.params else 49)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        _radiation(c, x - (9 if dense else 10.5), ys[0], 0.87 if dense else 1)
+        if self.params:
+            c.text(x, ys[0] + 14, self.params[0], _COLORS['loss'].ink, 11.6 if dense else 12.4)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DelayLoop(_Symbol):
+    """Physical delay loop, including optional operations inside the loop."""
+
+    family: str = 'passive'
+    kind: str = 'loop'
+    ntau: int
+    inner: tuple[_Symbol, ...]
+
+    @property
+    def caption(self) -> str:
+        return ' '.join((f'{self.label} N={self.ntau}', *self.params, *(g.caption for g in self.inner)))
+
+    def _labels(self) -> tuple[str, str]:
+        caption = self.label + (' · ' + '  '.join(self.params) if self.params else '')
+        extra = ' · '.join(
+            ' '.join(g.params) if g.kind == 'loss' and len(self.inner) == 1 else g.caption for g in self.inner
+        )
+        return caption, extra
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        caption, extra = self._labels()
+        size = 11.6 if dense else 12.4
+        width = max(_width(caption, size), 54 + _width(extra, size))
+        return _Box(width, 68, width + 18)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        y = ys[0]
+        color = _COLORS['passive']
+        caption, extra = self._labels()
+        size = 11.6 if dense else 12.4
+        cx, cy = x - (_width(extra, size) + 8) / 2 if extra else x, y - 19
+        c.dot(cx, cy, 19, color.fill, color.edge, 1.75)
+        c.path((cx + 3.6, cy - 22.4), (cx - 4.4, cy - 19), (cx + 3.6, cy - 15.6), fill=color.ink)
+        c.text(cx, cy, f'N={self.ntau}', color.ink, min(12.5, 43 / len(f'N={self.ntau}')), True)
+        if any(op.kind == 'loss' for op in self.inner):
+            _radiation(c, cx + 13.4, cy - 13.4, 0.78)
+        if extra:
+            c.text(cx + 26, cy, extra, _COLORS['loss'].ink, size, align='left')
+        c.text(x, y + 15, caption, color.ink, size)
+
+
 def _show_phase(mode: str, angle: torch.Tensor) -> bool:
     return mode == 'all' or mode == 'brief' and (angle.requires_grad or angle.item() != 0)
 
 
-def _optical_symbol(op: 'Operation', mode: str) -> Symbol:
+def _optical_symbol(op: 'Operation', mode: str) -> _Symbol:
     # Gate and channel modules themselves import the state plotting functions below.
     from . import gate as g
     from .channel import DisplacementChannel, OPA, PhotonLoss
@@ -35,63 +164,61 @@ def _optical_symbol(op: 'Operation', mode: str) -> Symbol:
 
     wires = tuple(op.wires)
     if isinstance(op, g.Barrier):
-        return Symbol('Barrier', wires, kind='barrier')
+        return _Symbol('Barrier', wires, kind='barrier')
     if isinstance(op, Delay):
         bs = isinstance(op, g.DelayBS)
         extras = tuple(_optical_symbol(child, mode) for child in op.gates[2 if bs else 1 :])
-        return Symbol(
+        return _DelayLoop(
             'BS' if bs else 'MZI',
             wires,
-            parameters(mode, θ=op.theta, φ=op.phi),
-            'passive',
-            'loop',
+            _parameters(mode, θ=op.theta, φ=op.phi),
             ntau=op.ntau,
             inner=extras,
         )
     if isinstance(op, PhotonLoss):
-        return Symbol('Loss', wires, parameters(mode, T=op.t), 'loss', 'loss')
+        return _Loss('Loss', wires, _parameters(mode, T=op.t))
     if isinstance(op, DisplacementChannel):
-        return Symbol('Dch', wires, parameters(mode, amp=op.amplitude, φ=op.phase, T=op.t), 'loss')
+        return _Symbol('Dch', wires, _parameters(mode, amp=op.amplitude, φ=op.phase, T=op.t), 'loss')
     if isinstance(op, (g.Squeezing, g.Squeezing2, g.Displacement, OPA)):
-        values = parameters(mode, r=op.r)
+        values = _parameters(mode, r=op.r)
         if _show_phase(mode, op.theta):
-            values += parameters(mode, θ=op.theta)
+            values += _parameters(mode, θ=op.theta)
         if isinstance(op, OPA):
-            return Symbol('OPA', wires, values + parameters(mode, dB=op.db), 'loss')
+            return _Symbol('OPA', wires, values + _parameters(mode, dB=op.db), 'loss')
         label = 'D' if isinstance(op, g.Displacement) else 'S2' if isinstance(op, g.Squeezing2) else 'S'
-        return Symbol(label, wires, values, numbered=True)
+        return _Symbol(label, wires, values, numbered=True)
     if isinstance(op, g.PhaseShift):
-        return Symbol('PS', wires, parameters(mode, θ=-op.theta if op.inv_mode else op.theta), 'passive')
+        return _Symbol('PS', wires, _parameters(mode, θ=-op.theta if op.inv_mode else op.theta), 'passive')
     if isinstance(op, g.BeamSplitter):
         label, phase = 'BS', 0
-        values = parameters(mode, θ=op.theta)
+        values = _parameters(mode, θ=op.theta)
         if isinstance(op, g.MZI):
             label, phase = ('MZI-PT', -1) if op.phi_first else ('MZI-TP', 1)
-            values += parameters(mode, φ=op.phi)
+            values += _parameters(mode, φ=op.phi)
         elif isinstance(op, g.BeamSplitterSingle):
             label += '-' + op.convention.upper()
         elif isinstance(op, g.BeamSplitterTheta):
             label += 'θ'
             if mode == 'all':
-                values += parameters(mode, φ=op.phi)
+                values += _parameters(mode, φ=op.phi)
         elif isinstance(op, g.BeamSplitterPhi):
             label += 'φ'
-            values = (values if mode == 'all' else ()) + parameters(mode, φ=op.phi)
+            values = (values if mode == 'all' else ()) + _parameters(mode, φ=op.phi)
         elif _show_phase(mode, op.phi):
-            values += parameters(mode, φ=op.phi)
-        return Symbol(label, wires, values, 'passive', 'coupler', numbered=True, phase=phase)
+            values += _parameters(mode, φ=op.phi)
+        return _Coupler(label, wires, values, phase=phase)
     if isinstance(op, g.UAnyGate):
         label = f'U{len(wires)}' if op.name in (None, 'uany', 'UAnyGate') else op.name
-        return Symbol(label, wires, family='passive', numbered=True)
+        return _Symbol(label, wires, family='passive', numbered=True)
     if isinstance(op, (g.QuadraticPhase, g.ControlledX, g.ControlledZ)):
         label = 'QP' if isinstance(op, g.QuadraticPhase) else 'CX' if isinstance(op, g.ControlledX) else 'CZ'
-        return Symbol(label, wires, parameters(mode, s=op.s), numbered=True)
+        return _Symbol(label, wires, _parameters(mode, s=op.s), numbered=True)
     if isinstance(op, g.CubicPhase):
-        return Symbol('CP', wires, parameters(mode, γ=op.gamma), 'nonlinear')
+        return _Symbol('CP', wires, _parameters(mode, γ=op.gamma), 'nonlinear')
     if isinstance(op, (g.Kerr, g.CrossKerr)):
         label = 'K' if isinstance(op, g.Kerr) else 'CK'
-        return Symbol(label, wires, parameters(mode, κ=op.kappa), 'nonlinear', numbered=True)
-    return Symbol(op.name or type(op).__name__, wires, numbered=True)
+        return _Symbol(label, wires, _parameters(mode, κ=op.kappa), 'nonlinear', numbered=True)
+    return _Symbol(op.name or type(op).__name__, wires, numbered=True)
 
 
 class DrawCircuit:
@@ -117,6 +244,31 @@ class DrawCircuit:
         self.mea = measurements
         self.loops: tuple[tuple[int, ...], ...] = ()
         self._step_ends: dict[int, tuple[int, ...]] = {}
+
+    @classmethod
+    def _from_circuit(
+        cls,
+        circuit: 'QumodeCircuit',
+        *,
+        filename: str | PathLike[str] | None,
+        unroll: bool,
+        nstep: int | None,
+        output: str | None,
+        show_params: bool | str,
+        fold: int | None,
+        scale: float,
+        ax: Axes | None,
+    ) -> 'DrawCircuit':
+        """Prepare and render the spatial circuit or its time bins."""
+        output = _resolve_output(output, filename, ax)
+        if unroll or nstep is not None:
+            drawing = cls._unrolled(circuit, 1 if nstep is None else nstep)
+        else:
+            drawing = cls(circuit.name, circuit.nmode, circuit.operators, circuit.measurements)
+        drawing.draw(output=output, show_params=show_params, fold=fold, scale=scale, ax=ax)
+        if filename is not None:
+            drawing.save(filename)
+        return drawing
 
     @classmethod
     def _unrolled(cls, circuit: 'QumodeCircuit', nstep: int) -> 'DrawCircuit':
@@ -155,7 +307,7 @@ class DrawCircuit:
         ax: Axes | None = None,
     ) -> None:
         """Populate the drawing in the original mode order."""
-        mode = parameter_mode(show_params)
+        mode = _parameter_mode(show_params)
         ops = self.ops if ops is None else ops
         measurements = self.mea if measurements is None else measurements
         order = list(range(self.nmode))
@@ -163,16 +315,18 @@ class DrawCircuit:
         for i, op in enumerate(ops, 1):
             gates.append(_optical_symbol(op, mode))
             if i in self._step_ends:
-                gates.append(Symbol('Step', self._step_ends[i], kind='step'))
-        meters = [Symbol('HD', (w,), parameters(mode, φ=m.phi), 'read', 'meter') for m in measurements for w in m.wires]
-        layout = Layout(order, 'u' if self.loops else 'm', gates, meters, depth=depth, loops=self.loops)
+                gates.append(_Symbol('Step', self._step_ends[i], kind='step'))
+        meters = [
+            _Symbol('HD', (w,), _parameters(mode, φ=m.phi), 'read', 'meter') for m in measurements for w in m.wires
+        ]
+        layout = _Layout(order, 'u' if self.loops else 'm', gates, meters, depth=depth, loops=self.loops)
         self.depth = layout.depth
         self.order_dic = {j: [w for gate in col for w in gate.wires] for j, col in enumerate(layout.columns)}
-        self.draw_ = render(layout, output, fold, scale, ax, self.name)
+        self.draw_ = _render(layout, output, fold, scale, ax, self.name)
 
     def save(self, filename: str | PathLike[str]) -> None:
         """Save the most recent drawing."""
-        save(self.draw_, filename)
+        _save(self.draw_, filename)
 
 
 class DrawClements:

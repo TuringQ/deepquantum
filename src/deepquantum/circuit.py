@@ -24,6 +24,7 @@ from .channel import (
 )
 from .cutting import partition_problem, transform_cut2move
 from .distributed import measure_dist
+from .draw import _draw_qubit
 from .gate import (
     Barrier,
     CNOT,
@@ -862,15 +863,18 @@ class QubitCircuit(Operation):
         Returns:
             A Matplotlib figure, an SVG drawing or a string. Drawing does not run or measure the circuit.
         """
-        from ._drawing import render, resolve_output, save
-        from ._drawing.qubit import qubit_layout
-
-        output = resolve_output(output, filename, ax)
-        layout = qubit_layout(self, show_params, reverse_bits, idle_wires, plot_barriers)
-        drawing = render(layout, output, fold, scale, ax, (self.name or 'circuit') + '.svg')
-        if filename is not None:
-            save(drawing, filename)
-        return drawing
+        return _draw_qubit(
+            self,
+            output=output,
+            filename=filename,
+            show_params=show_params,
+            fold=fold,
+            scale=scale,
+            ax=ax,
+            reverse_bits=reverse_bits,
+            idle_wires=idle_wires,
+            plot_barriers=plot_barriers,
+        )
 
     def add(
         self,
