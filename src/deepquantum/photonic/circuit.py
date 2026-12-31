@@ -51,7 +51,7 @@ from .gate import (
     Squeezing2,
     UAnyGate,
 )
-from .gradient import _loss_readout, _physical_probability, _record_loss_fields
+from .gradient import _attach, _loss_readout, _physical_probability, _record_loss_fields, _resume
 from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
@@ -405,7 +405,7 @@ class QumodeCircuit(Operation):
         for module in self.modules():
             # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
             if fields := getattr(module, '_loss_fields', None):
-                memo.setdefault(id(fields), [])
+                memo.setdefault(id(fields), None)
             if isinstance(module, DistributedFockState):
                 # Reset reads the original amplitude list in addition to the registered buffers.
                 for amplitude, _ in module.state:
@@ -546,6 +546,10 @@ class QumodeCircuit(Operation):
             if has_sources and self._with_delay and self.backend not in ('gaussian', 'bargmann'):
                 raise NotImplementedError('Unroll source preparations with global_circuit() before execution.')
             state = self._prepare_sources(defer_photons=use_submodes)
+        if self.backend != 'fock':
+            state = _resume(state, self.init_state)
+            if memory is not None:
+                memory = _resume(memory)
         if use_submodes:
             from .submode import _build_submode_circuit
 
@@ -1081,9 +1085,9 @@ class QumodeCircuit(Operation):
                 return state._transform_modes(torch.eye(nmode, dtype=state.dtype, device=state.device)[loops])
             return state._marginal(loops)
         moments = self._tdm_gaussian_moments(
-            state, nmode, f'Pass the full Gaussian state of all {nmode} concurrent modes.'
+            _resume(state), nmode, f'Pass the full Gaussian state of all {nmode} concurrent modes.'
         )
-        return gaussian_marginal(moments, loops)
+        return _attach(gaussian_marginal(moments, loops), getattr(state, '_loss_fields', None))
 
     @staticmethod
     def _tdm_gaussian_moments(

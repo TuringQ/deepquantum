@@ -16,23 +16,32 @@ from typing import Any
 import torch
 from torch.autograd.function import FunctionCtx
 
-_Fields = list[tuple[torch.Tensor, torch.Tensor]]
-
 
 @dataclass
 class _Recording:
-    """Keep each shared detector field on one node for the duration of a joint readout."""
+    """Track zero-field derivatives and the detector controls shared by a trajectory."""
 
-    fields: _Fields
+    curvatures: dict[torch.Tensor, torch.Tensor] = field(default_factory=dict)
     detectors: dict[torch.Tensor, torch.Tensor] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.curvatures)
+
+    def update(self, other: '_Recording | None') -> None:
+        if other:
+            self.curvatures.update(other.curvatures)
+            self.detectors.update(other.detectors)
 
 
 _recording: ContextVar[_Recording | None] = ContextVar('loss_fields', default=None)
 
 
-def _merge_fields(*groups: _Fields) -> _Fields:
+def _merge_fields(*groups: _Recording | None) -> _Recording:
     """Count each field only once when combining correlated outputs of an earlier circuit."""
-    return list({id(pair[0]): pair for group in groups for pair in group}.values())
+    recording = _Recording()
+    for group in groups:
+        recording.update(group)
+    return recording
 
 
 def _coupling_fields(theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -121,7 +130,7 @@ class _Field(torch.autograd.Function):
         ctx.save_for_forward(field)
         recording = _recording.get()
         if recording is not None and power.requires_grad and bool((power == 0).any()):
-            recording.fields.append((field, curvature))
+            recording.curvatures[field] = curvature
 
     @staticmethod
     def vmap(info: Any, in_dims: tuple, power: torch.Tensor) -> tuple:
@@ -160,7 +169,7 @@ def _loss_field(power: torch.Tensor, *, detector: torch.Tensor | None = None) ->
         # The curvature includes products of the same field at different times and ports.
         if detector not in recording.detectors:
             recording.detectors[detector] = _Field.apply(power)[0]
-        return recording.detectors[detector]
+        return recording.detectors[detector].to(power)
     return _Field.apply(power)[0]
 
 
@@ -198,14 +207,30 @@ class _Readout(torch.autograd.Function):
         return cotangent, None, *seconds
 
 
-def _attach(value: Any, fields: _Fields) -> Any:
+class _RecordedMoments(list):
+    """Expose differentiable Gaussian moments and keep the unwrapped graph for continuation."""
+
+    def __init__(self, moments: list[torch.Tensor], fields: _Recording) -> None:
+        super().__init__(_attach(x, fields) for x in moments)
+        self.raw = moments
+        self._loss_fields = fields
+
+
+def _resume(state: Any, default: Any = None) -> Any:
+    """Continue from the raw state so only the final readout supplies the field curvature."""
+    recording = _recording.get()
+    if recording is not None and torch.is_grad_enabled():
+        recording.update(getattr(default if state is None else state, '_loss_fields', None))
+    return state.raw if isinstance(state, _RecordedMoments) else state
+
+
+def _attach(value: Any, fields: _Recording | None) -> Any:
     if not fields or not torch.is_grad_enabled():
         return value
     from .submode import SubmodeResult
 
     if isinstance(value, torch.Tensor) and value.requires_grad:
-        roots, curvatures = zip(*fields, strict=True)
-        return _Readout.apply(value, roots, *curvatures)
+        return _Readout.apply(value, tuple(fields.curvatures), *fields.curvatures.values())
     if isinstance(value, torch.nn.Module):
         from .state import BargmannState
 
@@ -215,6 +240,8 @@ def _attach(value: Any, fields: _Fields) -> Any:
     if isinstance(value, tuple):
         return tuple(_attach(item, fields) for item in value)
     if isinstance(value, list):
+        if len(value) == 2 and all(isinstance(x, torch.Tensor) for x in value):
+            return _RecordedMoments(value, fields)
         return [_attach(item, fields) for item in value]
     if isinstance(value, dict):
         # Probability tables are also stored as circuit.state.
@@ -226,13 +253,16 @@ def _attach(value: Any, fields: _Fields) -> Any:
 
 
 @contextmanager
-def _record_fields(fields: _Fields) -> Iterator[None]:
+def _record_fields(fields: _Recording) -> Iterator[None]:
     """Collect loss fields for one call and restore the enclosing recording on exit."""
-    token = _recording.set(_Recording(fields))
+    token = _recording.set(fields)
     try:
         yield
     finally:
         _recording.reset(token)
+        # Only zero fields need a shared node beyond this call.
+        if fields.detectors:
+            fields.detectors = {key: root for key, root in fields.detectors.items() if root in fields.curvatures}
 
 
 def _record_loss_fields(forward: Callable) -> Callable:
@@ -241,17 +271,14 @@ def _record_loss_fields(forward: Callable) -> Callable:
         from .state import BargmannState
 
         parent = _recording.get()
-        fields = []
+        fields = _Recording()
         with _record_fields(fields):
             value = forward(circuit, *args, **kwargs)
-        inherited = getattr(value, '_loss_fields', ())
-        if inherited or len(fields) > 1:
-            fields = _merge_fields(inherited, fields)
         if isinstance(value, BargmannState):
             value._loss_fields = fields
         circuit._loss_fields = fields
         if parent is not None:
-            parent.fields.extend(fields)
+            parent.update(fields)
             return value
         return _attach(value, fields)
 
@@ -266,7 +293,7 @@ def _loss_readout(readout: Callable, *, detector: bool = False) -> Callable:
             return readout(owner, *args, **kwargs)
         # A detector can introduce its own zero field after the optical forward pass.
         # Collect it on this call only, without changing the saved circuit.
-        fields = list(fields or ())
+        fields = _merge_fields(fields)
         with _record_fields(fields):
             value = readout(owner, *args, **kwargs)
         return _attach(value, fields)
