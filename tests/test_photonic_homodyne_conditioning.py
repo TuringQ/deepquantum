@@ -470,7 +470,11 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     density = cir.densities.prod()
     first = cir.tdm_memory(cir(samples=records[:1], lo=lo))
     p1 = cir.densities.prod()
-    resumed = cir.tdm_memory(cir(samples=records[1:], memory=first, lo=lo))
+    if backend == 'gaussian':
+        # A copied covariance still contributes its curvature exactly once.
+        first[0] = first[0].clone()
+    memory = tuple(first) if backend == 'gaussian' and submodes else first
+    resumed = cir.tdm_memory(cir(samples=records[1:], memory=memory, lo=lo))
     split = p1 * cir.densities.prod()
     _assert_memory_close(resumed, whole, cutoff=3)
 

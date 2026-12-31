@@ -180,6 +180,7 @@ class _Readout(torch.autograd.Function):
     def setup_context(ctx: FunctionCtx, inputs: tuple, output: torch.Tensor) -> None:
         value, fields, *_ = inputs
         ctx.save_for_backward(value, *fields)
+        ctx._loss_fields = fields
         groups = {}
         for i, (_, control) in enumerate(fields.values()):
             groups.setdefault(control, []).append(i)
@@ -215,23 +216,70 @@ class _Readout(torch.autograd.Function):
         return cotangent, None, *seconds
 
 
-class _RecordedMoments(list):
-    """Expose differentiable Gaussian moments and keep the unwrapped graph for continuation."""
+class _ResumeMoment(torch.autograd.Function):
+    """Cancel the inner readout curvature when feedback depends on an exposed moment."""
 
-    def __init__(self, moments: list[torch.Tensor], fields: _Fields) -> None:
-        super().__init__(_attach(x, fields) for x in moments)
-        self._originals = dict(zip(self, moments, strict=True))
-        self._loss_fields = fields
+    @staticmethod
+    def forward(value: torch.Tensor, *curvatures: torch.Tensor) -> torch.Tensor:
+        return value.view_as(value)
+
+    @staticmethod
+    def setup_context(ctx: FunctionCtx, inputs: tuple, output: torch.Tensor) -> None:
+        ctx.save_for_backward(*inputs)
+
+    @staticmethod
+    def jvp(ctx: FunctionCtx, tangent: torch.Tensor, *unused: Any) -> torch.Tensor:
+        return tangent.view_as(tangent)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> tuple:
+        value, *curvatures = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            return grad, *(None for _ in curvatures)
+        previous = torch.autograd.grad(value, curvatures, grad, retain_graph=True, allow_unused=True)
+        return grad, *(None if x is None else -x for x in previous)
 
 
-def _resume(state: Any, default: Any = None) -> Any:
+def _resume_moments(moments: list | tuple, *, feedback: bool = False) -> tuple[list, _Fields]:
+    """Recover endpoint fields from Gaussian tensors, including replaced or repacked entries."""
+    fields = {}
+    raw = []
+    for value in moments:
+        node = getattr(value, 'grad_fn', None) if torch.is_grad_enabled() else None
+        if hasattr(node, '_loss_fields'):
+            fields.update(node._loss_fields)
+            raw.append(node.saved_tensors[0])
+            continue
+        # A user operation such as clone() or added noise can sit between the
+        # readout and this input. Stop at the first readouts on each path.
+        pending = [node] if feedback and node is not None else []
+        seen = set()
+        previous = {}
+        while pending:
+            fn = pending.pop()
+            if fn in seen:
+                continue
+            seen.add(fn)
+            if hasattr(fn, '_loss_fields'):
+                previous.update(fn._loss_fields)
+            else:
+                pending.extend(child for child, _ in fn.next_functions if child is not None)
+        if previous:
+            fields.update(previous)
+            value = _ResumeMoment.apply(value, *(curve for curve, _ in previous.values()))
+        raw.append(value)
+    return raw, fields
+
+
+def _resume(state: Any, default: Any = None, *, moments: bool = False) -> Any:
     """Continue from the raw state so only the final readout supplies the field curvature."""
     recording = _recording.get()
     if recording is not None and torch.is_grad_enabled():
-        recording.fields.update(getattr(default if state is None else state, '_loss_fields', {}))
-    if isinstance(state, _RecordedMoments):
-        # The caller can replace individual moments to implement feedback.
-        return [state._originals.get(x, x) for x in state]
+        if moments and isinstance(state, (list, tuple)):
+            state, fields = _resume_moments(state, feedback=True)
+        else:
+            fields = getattr(default if state is None else state, '_loss_fields', {})
+        recording.fields.update(fields)
     return state
 
 
@@ -251,8 +299,6 @@ def _attach(value: Any, fields: _Fields | None) -> Any:
     if isinstance(value, tuple):
         return tuple(_attach(item, fields) for item in value)
     if isinstance(value, list):
-        if len(value) == 2 and all(isinstance(x, torch.Tensor) for x in value):
-            return _RecordedMoments(value, fields)
         return [_attach(item, fields) for item in value]
     if isinstance(value, dict):
         # Probability tables are also stored as circuit.state.

@@ -51,7 +51,7 @@ from .gate import (
     Squeezing2,
     UAnyGate,
 )
-from .gradient import _attach, _loss_readout, _physical_probability, _record_loss_fields, _resume
+from .gradient import _attach, _loss_readout, _physical_probability, _record_loss_fields, _resume, _resume_moments
 from .hafnian_ import hafnian
 from .hardware import HardwareModel, Loss, _HardwareRun
 from .kensingtonian_ import kensingtonian
@@ -549,7 +549,7 @@ class QumodeCircuit(Operation):
         if self.backend != 'fock':
             state = _resume(state, self.init_state)
             if memory is not None:
-                memory = _resume(memory)
+                memory = _resume(memory, moments=True)
         if use_submodes:
             from .submode import _build_submode_circuit
 
@@ -1085,9 +1085,10 @@ class QumodeCircuit(Operation):
                 return state._transform_modes(torch.eye(nmode, dtype=state.dtype, device=state.device)[loops])
             return state._marginal(loops)
         moments = self._tdm_gaussian_moments(
-            _resume(state), nmode, f'Pass the full Gaussian state of all {nmode} concurrent modes.'
+            state, nmode, f'Pass the full Gaussian state of all {nmode} concurrent modes.'
         )
-        return _attach(gaussian_marginal(moments, loops), getattr(state, '_loss_fields', None))
+        moments, fields = _resume_moments(moments)
+        return _attach(gaussian_marginal(moments, loops), fields)
 
     @staticmethod
     def _tdm_gaussian_moments(
