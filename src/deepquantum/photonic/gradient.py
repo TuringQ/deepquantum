@@ -262,7 +262,7 @@ def _resume_moments(moments: list | tuple, *, feedback: bool = False) -> tuple[l
             seen.add(fn)
             if hasattr(fn, '_loss_fields'):
                 previous.update(fn._loss_fields)
-            else:
+            elif not fn.metadata.get('dq_tdm_memory'):
                 pending.extend(child for child, _ in fn.next_functions if child is not None)
         if previous:
             fields.update(previous)

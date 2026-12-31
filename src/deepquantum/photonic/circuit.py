@@ -1088,7 +1088,13 @@ class QumodeCircuit(Operation):
             state, nmode, f'Pass the full Gaussian state of all {nmode} concurrent modes.'
         )
         moments, fields = _resume_moments(moments)
-        return _attach(gaussian_marginal(moments, loops), fields)
+        memory = gaussian_marginal(moments, loops)
+        if not fields:
+            # A continuation only needs to inspect feedback added since this step.
+            for tensor in memory:
+                if tensor.grad_fn is not None:
+                    tensor.grad_fn.metadata['dq_tdm_memory'] = True
+        return _attach(memory, fields)
 
     @staticmethod
     def _tdm_gaussian_moments(
