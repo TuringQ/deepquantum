@@ -470,10 +470,10 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     density = cir.densities.prod()
     first = cir.tdm_memory(cir(samples=records[:1], lo=lo))
     p1 = cir.densities.prod()
+    memory = first
     if backend == 'gaussian':
-        # A copied covariance still contributes its curvature exactly once.
-        first[0] = first[0].clone()
-    memory = tuple(first) if backend == 'gaussian' and submodes else first
+        # Both copied and repacked moments contribute their curvature exactly once.
+        memory = tuple(first) if submodes else [x.clone() for x in first]
     resumed = cir.tdm_memory(cir(samples=records[1:], memory=memory, lo=lo))
     split = p1 * cir.densities.prod()
     _assert_memory_close(resumed, whole, cutoff=3)
@@ -483,6 +483,12 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
         return torch.autograd.grad(cov[0, 0, 0], power, retain_graph=True)[0]
 
     torch.testing.assert_close(variance_grad(resumed), variance_grad(whole))
+    if backend == 'gaussian' and not submodes:
+        # The derivative of the squared mean also depends on the readout's own cotangent.
+        def mean_square_grad(state):
+            return torch.autograd.grad(state[1][0, 0, 0].square(), power, create_graph=True)[0]
+
+        torch.testing.assert_close(mean_square_grad(resumed), mean_square_grad(whole))
     torch.testing.assert_close(split, density)
     full = cir.global_circuit(2)
     full()
@@ -493,12 +499,13 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     slope = (records @ change @ records - change.trace()) / 2
     _, joint = full.post_select_homodyne(samples=records, lo=lo)
     torch.testing.assert_close(density, joint.squeeze())
+    torch.testing.assert_close(torch.autograd.grad(split.log(), power, create_graph=True)[0], slope)
     for value in (density, split, joint):
         torch.testing.assert_close(torch.autograd.grad(value.log(), power)[0], slope)
     if backend == 'gaussian':
         first[1] = first[1] + 0.45
         feedback = cir.tdm_memory(cir(samples=records[1:], memory=first, lo=lo))
-        expected = cir.tdm_memory(cir(samples=records[1:], memory=list(first), lo=lo))
+        expected = cir.tdm_memory(cir(samples=records[1:], memory=[x.detach() for x in first], lo=lo))
         torch.testing.assert_close(feedback, expected)
 
 

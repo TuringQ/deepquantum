@@ -29,6 +29,7 @@ class _Recording:
 
 
 _recording: ContextVar[_Recording | None] = ContextVar('loss_fields', default=None)
+_in_curvature: ContextVar[bool] = ContextVar('in_field_curvature', default=False)
 
 
 def _merge_fields(*states: Any) -> _Fields:
@@ -169,6 +170,17 @@ def _loss_field(power: torch.Tensor, *, detector: torch.Tensor | None = None) ->
     return _Field.apply(power)[0]
 
 
+@contextmanager
+def _field_curvature() -> Iterator[None]:
+    """Differentiate through nested readouts as identities while computing the outer curvature."""
+    token = _in_curvature.set(True)
+    try:
+        with torch.enable_grad():
+            yield
+    finally:
+        _in_curvature.reset(token)
+
+
 class _Readout(torch.autograd.Function):
     """Supply the signed-field curvature of the contracted observable in its own backward pass."""
 
@@ -194,14 +206,19 @@ class _Readout(torch.autograd.Function):
     def backward(ctx: FunctionCtx, cotangent: torch.Tensor) -> tuple:
         value, *fields = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()
-        if create_graph and len(ctx.groups) == len(fields):
+        # With create_graph=True the cotangent of a nonlinear loss can itself
+        # depend on this readout. Only the outer pass supplies curvature.
+        if _in_curvature.get():
             return cotangent, None, *(None for _ in fields)
-        with torch.enable_grad():
+        with _field_curvature():
             firsts = torch.autograd.grad(
                 value, fields, cotangent, create_graph=True, retain_graph=True, allow_unused=True
             )
             seconds = [None] * len(fields)
             for group in ctx.groups:
+                # A batched power input needs the elementwise diagonal in _Field.
+                if create_graph and fields[group[0]].numel() > 1:
+                    continue
                 # Separate calls can create several roots for one detector. Along the shared
                 # field direction the second derivative is the sum of the entire Hessian block.
                 terms = [firsts[i].sum() for i in group if firsts[i] is not None and firsts[i].requires_grad]
@@ -234,9 +251,11 @@ class _ResumeMoment(torch.autograd.Function):
     @staticmethod
     def backward(ctx: FunctionCtx, grad: torch.Tensor) -> tuple:
         value, *curvatures = ctx.saved_tensors
-        if torch.is_grad_enabled():
+        if _in_curvature.get():
             return grad, *(None for _ in curvatures)
-        previous = torch.autograd.grad(value, curvatures, grad, retain_graph=True, allow_unused=True)
+        previous = torch.autograd.grad(
+            value, curvatures, grad, create_graph=torch.is_grad_enabled(), retain_graph=True, allow_unused=True
+        )
         return grad, *(None if x is None else -x for x in previous)
 
 
@@ -246,9 +265,9 @@ def _resume_moments(moments: list | tuple, *, feedback: bool = False) -> tuple[l
     raw = []
     for value in moments:
         node = getattr(value, 'grad_fn', None) if torch.is_grad_enabled() else None
-        if hasattr(node, '_loss_fields'):
+        if hasattr(node, '_loss_fields') and hasattr(value, '_loss_input'):
             fields.update(node._loss_fields)
-            raw.append(node.saved_tensors[0])
+            raw.append(value._loss_input)
             continue
         # A user operation such as clone() or added noise can sit between the
         # readout and this input. Stop at the first readouts on each path.
@@ -289,7 +308,11 @@ def _attach(value: Any, fields: _Fields | None) -> Any:
     from .submode import SubmodeResult
 
     if isinstance(value, torch.Tensor) and value.requires_grad:
-        return _Readout.apply(value, fields, *(curve for curve, _ in fields.values()))
+        result = _Readout.apply(value, fields, *(curve for curve, _ in fields.values()))
+        # A Gaussian memory can be read again after backward has freed the
+        # node's saved tensors. Keep the input only while its public view lives.
+        result._loss_input = value
+        return result
     if isinstance(value, torch.nn.Module):
         from .state import BargmannState, BosonicState
 
