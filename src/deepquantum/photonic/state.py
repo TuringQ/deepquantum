@@ -644,6 +644,7 @@ class BargmannState(nn.Module):
             return self.polyexp._projector()
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes), self._log_scale
 
+    @_loss_readout
     def to_bosonic(self) -> 'BosonicState':
         """Convert a finite Gaussian sum to Bosonic components, preserving its trace.
 
@@ -699,7 +700,7 @@ class BargmannState(nn.Module):
             polyexp = polyexp.reorder(order)
         result = self._new(polyexp, den_mat=first.den_mat)
         if fields := getattr(other, '_loss_fields', None):
-            result._loss_fields = _merge_fields(getattr(self, '_loss_fields', ()), fields)
+            result._loss_fields = _merge_fields(getattr(self, '_loss_fields', None), fields)
         return result
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
@@ -1346,6 +1347,7 @@ class BosonicState(nn.Module):
         """Get the tensor product of two Bosonic states."""
         return combine_bosonic_states([self, state])
 
+    @_loss_readout
     def to_bargmann(self) -> BargmannState:
         """Convert the stored Gaussian expansion to a Bargmann density kernel without a Fock cutoff.
 
@@ -1369,6 +1371,7 @@ class BosonicState(nn.Module):
         kernel = BargmannPolyExp._from_tensors(a.expand(batch, nlin, -1, -1), b.expand(batch, nlin, -1), coeff)
         return BargmannState(kernel, den_mat=True, cutoff=self.cutoff)
 
+    @_loss_readout
     def wigner(
         self,
         wire: int,
@@ -1392,6 +1395,7 @@ class BosonicState(nn.Module):
         """
         return cv_to_wigner([self.cov, self.mean, self.weight], wire, xrange, prange, npoints, plot, k, normalize)
 
+    @_loss_readout
     def marginal(
         self, wire: int, phi: float = 0.0, xrange: int | list = 10, npoints: int = 100, plot: bool = True, k: int = 0
     ) -> torch.Tensor:

@@ -376,10 +376,15 @@ def test_zero_efficiency_gradient_survives_tensor_product_and_feedback(backend):
     cir.double()()
     memory, _ = cir.post_select_homodyne(0, 0.35)
     joint = dqp.BargmannState('vac').tensor_product(memory)
-    var = joint.quadrature_moments([1], 0.0)[0]
+    converted = memory.to_bosonic()
+    reader = dqp.QumodeCircuit(1, converted)
+    reader()
     # V_1|y = cosh(2r) - eta * sinh(2r)^2 / [1 + eta * (cosh(2r) - 1)].
     slope = power.new_tensor(-(math.sinh(2 * r) ** 2))
-    torch.testing.assert_close(torch.autograd.grad(var.sum(), power, retain_graph=True)[0], slope)
+    for state, wire in ((joint, 1), (reader, 0), (converted.to_bargmann(), 0)):
+        var = state.quadrature_moments([wire], 0.0)[0].squeeze()
+        torch.testing.assert_close(var, power.new_tensor(math.cosh(2 * r)))
+        torch.testing.assert_close(torch.autograd.grad(var, power, retain_graph=True)[0], slope)
 
     loop = dqp.QumodeCircuitTDM(1, 'vac', backend='bargmann')
     loop.delay(0, inputs=[0.52, 0.0])

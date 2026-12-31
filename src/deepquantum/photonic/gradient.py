@@ -232,10 +232,10 @@ def _attach(value: Any, fields: _Recording | None) -> Any:
     if isinstance(value, torch.Tensor) and value.requires_grad:
         return _Readout.apply(value, tuple(fields.curvatures), *fields.curvatures.values())
     if isinstance(value, torch.nn.Module):
-        from .state import BargmannState
+        from .state import BargmannState, BosonicState
 
-        # A conditional state needs the same field curvature when its next observable is evaluated.
-        if isinstance(value, BargmannState):
+        # Keep the field nodes until the next observable, including across representation changes.
+        if isinstance(value, (BargmannState, BosonicState)):
             value._loss_fields = fields
     if isinstance(value, tuple):
         return tuple(_attach(item, fields) for item in value)

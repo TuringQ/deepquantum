@@ -61,10 +61,12 @@ def test_batched_gaussians_and_weighted_roundtrip():
     bosonic = state.to_bosonic()
     assert bosonic.cov.shape == (2, 1, 4, 4)
     torch.testing.assert_close(bosonic.to_bargmann().to_fock(4), state.to_dm().to_fock(4))
-    weighted = dqp.BosonicState([bosonic.cov, bosonic.mean, torch.tensor([[0.2], [0.6]])])
-    native = weighted.to_bargmann()
-    torch.testing.assert_close(native.norm(), torch.tensor([0.2, 0.6]))
-    torch.testing.assert_close(native.to_bosonic().weight.real, weighted.weight)
+    weights = torch.tensor([[0.2], [0.6]], requires_grad=True)
+    native = dqp.BosonicState([bosonic.cov, bosonic.mean, weights]).to_bargmann()
+    torch.testing.assert_close(native.norm(), weights[:, 0])
+    restored = native.to_bosonic().weight.real
+    torch.testing.assert_close(restored, weights)
+    torch.testing.assert_close(torch.autograd.grad(restored.sum(), weights)[0], torch.ones_like(weights))
 
 
 def test_bosonic_covariance_precision_and_validation():
