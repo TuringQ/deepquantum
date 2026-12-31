@@ -1486,11 +1486,11 @@ class CatState(BosonicState):
                 and (values < 2 * torch.finfo(intensity.dtype).tiny).any()
             ):
                 overlap = (-2 * intensity.double()).exp()
-        with _validation_values(overlap) as (values, _):
-            if (values == 0).any():
-                raise ValueError('A cat coherence underflowed. Use higher precision.')
         # Each diagonal term and its interference partner contribute 1/2 to the real trace.
         interference = 0.5 * overlap * phase / norm + 0j
+        with _validation_values(interference) as (values, _):
+            if (values == 0).any():
+                raise ValueError('A cat coherence underflowed. Use higher precision.')
         diagonal = 0.5 - interference.real + 0j
         weights = torch.stack([diagonal, diagonal, interference, interference.conj()])
         state = [covs, means, weights]
