@@ -1,0 +1,109 @@
+# 线路绘图
+
+在 Notebook 中，把 `cir.draw()` 放在单元格末尾即可查看线路。
+`QubitCircuit` 默认返回 Matplotlib 的 `Figure`，`QumodeCircuit` 默认返回 `svgwrite.Drawing`。
+两者都可以通过 `output` 选择 `'svg'`、`'mpl'` 或 `'text'`。
+
+绘图直接读取线路上的操作和当前参数，不执行前向计算，也不会发起测量。
+如果需要显示编码后的数值，先调用 `cir.encode(data)` 或运行带有输入数据的线路。
+
+## 量子比特线路
+
+```python
+from math import pi
+
+import deepquantum as dq
+
+q = dq.QubitCircuit(4)
+q.h(0)
+q.ry(1, pi / 4)
+q.cnot(0, 2)
+q.rzz([1, 2], -pi / 3)
+q.crx(2, 3, pi / 2)
+q()
+q.measure(shots=8, wires=[0, 3])
+q.draw()
+```
+
+实心圆表示控制位，带加号的圆表示受控 X 门的目标位。
+控制线跨过其他比特时，中间横线的小缺口表示该比特不参与操作。
+对使用 `condition=True` 的门，测量表盘和虚线表示基于测量结果的控制。
+末端的 Z 表盘只出现在 `measure` 记录的比特上。
+
+`draw` 不再通过 QASM 调用 Qiskit。
+`q.qasm()` 仍可单独使用。
+原先传给 Qiskit 的专用样式参数和 LaTeX 输出不再提供，`output='text'` 直接返回字符串。
+
+## 光量子线路
+
+```python
+from math import pi
+
+import deepquantum as dq
+
+p = dq.QumodeCircuit(4, 'vac', backend='gaussian')
+p.s(0, 0.5)
+p.d(1, 0.4)
+p.bs([0, 1], [pi / 4, 0])
+p.ps(0, pi / 2)
+p.mzi([3, 1], [pi / 3, pi / 6], phi_first=True)
+p.loss_t(1, 0.9)
+p.homodyne_x(0)
+p.homodyne_p(1)
+p.draw(filename='optical.svg')
+```
+
+相邻模式的 BS 和 MZI 用弯曲波导接入浅色耦合区。
+跨模式门和多端口门按传入的 `wires` 顺序标注局部端口号。
+上例中 MZI 的端口 0 在模式 3，端口 1 在模式 1。
+端口 0 上的短标记位于输入侧时为 MZI-PT，位于输出侧时为 MZI-TP。
+
+橙色辐射箭头表示光子损耗，T 表示功率透过率。
+末端表盘标注已注册的零差测量相位。
+图中只显示显式加入线路的操作，不展开硬件模型中的插件。
+
+## 延时环和多步展开
+
+```python
+from math import pi
+
+import deepquantum as dq
+import deepquantum.photonic as dqp
+
+p = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+p.s(0, 0.4)
+p.bs([0, 1], [pi / 4, 0])
+loss = dqp.PhotonLoss(0.8, convention='t')
+p.delay(0, ntau=2, inputs=[pi / 6, pi / 3], loop_gates=[loss])
+p.homodyne_x(0)
+p.draw(filename='loop.svg')
+p.draw(unroll=True, filename='one-step.svg')
+print(p.tdm_output_wires(4))
+p.draw(nstep=4, filename='four-steps.svg')
+```
+
+物理光路中的 N 表示环的延时步数，环上的辐射箭头表示环内损耗。
+`unroll=True` 展开一步，指定 `nstep` 会直接展开相应步数。
+BS 环展开后包含一个固定 φ 的分束器和一个相移门，MZI 环则展开为 MZI-TP。
+
+展开图中的 u 下标沿用 `global_circuit` 的模式编号，显示时会把环内模式排在一起。
+上例每一步的空间输出依次为 `[2, 3]`、`[4, 5]`、`[6, 7]` 和 `[8, 9]`。
+前两步分别使用环内模式 0 和 1，第三步再次使用模式 0。
+箭头上的 2τ 表示两次耦合相隔两个时间步。
+
+## 长线路与导出
+
+在不改变各条线上操作顺序的前提下，绘图会把跨度互不重叠的门放在同一列。
+`fold` 控制每行显示的绘图列数，默认根据列宽自动折行，`fold=-1` 保持单行。
+多步展开默认优先在时间步之间折行。
+
+```python
+q.draw(output='svg', filename='qubits.svg', fold=12, show_params=False)
+q.draw(output='mpl', filename='qubits.pdf', scale=1.5)
+print(q.draw(output='text'))
+```
+
+`show_params='brief'` 默认省略 BS 的固定角度以及部分固定为零的次要相位。
+`show_params=True` 或 `'all'` 显示所有标量参数，`False` 或 `'off'` 隐藏参数。
+`scale` 调整新建图的尺寸。
+使用 `output='mpl'` 时可通过 `ax` 传入已有坐标轴，或通过文件扩展名选择 PNG、PDF 等格式。

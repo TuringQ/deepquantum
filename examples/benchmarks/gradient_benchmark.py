@@ -15,10 +15,16 @@ import tensorcircuit as tc
 import torch
 from pyvqnet.qnn import grad
 from pyvqnet.qnn.measure import expval
-from qiskit.circuit import ParameterVector, QuantumCircuit
-from qiskit.opflow import StateFn, X
-from qiskit.opflow.gradients import Gradient, Hessian
 from torch.autograd.functional import hessian
+
+try:
+    from qiskit.circuit import ParameterVector, QuantumCircuit
+    from qiskit.opflow import StateFn, X
+    from qiskit.opflow.gradients import Gradient, Hessian
+except ModuleNotFoundError as exc:
+    if exc.name not in ('qiskit', 'qiskit.opflow'):
+        raise
+    QuantumCircuit = None
 
 
 def benchmark(f, *args, trials=10):
@@ -193,10 +199,11 @@ results = {}
 
 for n in [4, 6, 8, 10, 12]:
     for layer in [2, 4, 6]:
-        _, ts = grad_qiskit(n, layer)
-        results[str(n) + '-' + str(layer) + '-' + 'grad' + '-qiskit'] = ts
-        _, ts = hessian_qiskit(n, layer)
-        results[str(n) + '-' + str(layer) + '-' + 'hs' + '-qiskit'] = ts
+        if QuantumCircuit is not None:
+            _, ts = grad_qiskit(n, layer)
+            results[str(n) + '-' + str(layer) + '-' + 'grad' + '-qiskit'] = ts
+            _, ts = hessian_qiskit(n, layer)
+            results[str(n) + '-' + str(layer) + '-' + 'hs' + '-qiskit'] = ts
         with tc.runtime_backend('tensorflow'):
             _, ts = grad_tc(n, layer)
             results[str(n) + '-' + str(layer) + '-' + 'grad' + '-tc-tf'] = ts

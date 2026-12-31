@@ -5,11 +5,11 @@ from collections import defaultdict
 from collections.abc import Hashable, Sequence
 from copy import copy, deepcopy
 from itertools import product
+from os import PathLike
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import torch
-from qiskit import QuantumCircuit
 from torch import nn, vmap
 
 from .adjoint import AdjointExpectation
@@ -76,9 +76,9 @@ from .state import DistributedQubitState, MatrixProductState, QubitState
 from .utils import _copy_circuit, _matmul, dtype_map
 
 if TYPE_CHECKING:
-    from PIL.Image import Image
+    from matplotlib.axes import Axes
     from matplotlib.figure import Figure
-    from qiskit.visualization.circuit.text import TextDrawing
+    from svgwrite import Drawing
 
     from .mbqc import Pattern
 
@@ -644,7 +644,7 @@ class QubitCircuit(Operation):
         return ''.join(qasm_lst)
 
     def _qasm(self) -> str:
-        """Get QASM of the quantum circuit for visualization."""
+        """Get QASM including opaque declarations for custom operations."""
         qasm_lst = ['OPENQASM 2.0;\n' + 'include "qelib1.inc";\n']
         if self.wires_measure == self.wires_condition == []:
             qasm_lst.append(f'qreg q[{self.nqubit}];\n')
@@ -830,10 +830,44 @@ class QubitCircuit(Operation):
             coefficients.append(coeff)
         return subexperiments, coefficients
 
-    def draw(self, output: str = 'mpl', **kwargs: Any) -> 'TextDrawing | str | Figure | Image | None':
-        """Visualize the quantum circuit."""
-        qc = QuantumCircuit.from_qasm_str(self._qasm())
-        return qc.draw(output=output, **kwargs)
+    def draw(
+        self,
+        output: str = 'mpl',
+        *,
+        filename: str | PathLike[str] | None = None,
+        show_params: bool | str = 'brief',
+        fold: int | None = None,
+        scale: float = 1.0,
+        ax: 'Axes | None' = None,
+        reverse_bits: bool = False,
+        idle_wires: bool = True,
+        plot_barriers: bool = True,
+    ) -> 'Figure | Drawing | str':
+        """Draw gates and recorded measurements directly from the current circuit.
+
+        Args:
+            output: ``'mpl'`` (default), ``'svg'`` or ``'text'``.
+            filename: Also save the result to this path. With ``'mpl'`` the extension selects the file format.
+            show_params: ``'brief'`` for compact labels, ``'all'`` or True for all scalar gate parameters,
+                ``'off'`` or False to hide parameters.
+            fold: Maximum drawing columns per row. By default, wrap to fit a notebook. Use -1 for one row.
+            scale: Size multiplier for a new figure or SVG.
+            ax: Existing Matplotlib axes for ``output='mpl'``.
+            reverse_bits: Show the highest wire index first.
+            idle_wires: Include wires with no operations or measurements.
+            plot_barriers: Show barriers between gates.
+
+        Returns:
+            A Matplotlib figure, an SVG drawing or a string. Drawing does not run or measure the circuit.
+        """
+        from ._drawing import render, save
+        from ._drawing.qubit import qubit_layout
+
+        layout = qubit_layout(self, show_params, reverse_bits, idle_wires, plot_barriers)
+        drawing = render(layout, output, fold, scale, ax, (self.name or 'circuit') + '.svg')
+        if filename is not None:
+            save(drawing, filename)
+        return drawing
 
     def add(
         self,

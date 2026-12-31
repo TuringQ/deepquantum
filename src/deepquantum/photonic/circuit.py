@@ -10,6 +10,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from functools import cache, partial
 from operator import index as operator_index
+from os import PathLike
 from typing import Any, TYPE_CHECKING, overload
 
 import numpy as np
@@ -109,6 +110,9 @@ from .torontonian_ import torontonian
 from .utils import _basis_wires, _chunk_capacity
 
 if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
+
     from .submode import _SubmodeBlocks, _SubmodeCircuit
 
 
@@ -4272,30 +4276,46 @@ class QumodeCircuit(Operation):
         """Get the max number of gates on the wires."""
         return max(self.depth)
 
-    def draw(self, filename: str | None = None, unroll: bool = False) -> Drawing:
-        """Visualize the photonic quantum circuit.
+    def draw(
+        self,
+        filename: str | PathLike[str] | None = None,
+        unroll: bool = False,
+        *,
+        nstep: int | None = None,
+        output: str = 'svg',
+        show_params: bool | str = 'brief',
+        fold: int | None = None,
+        scale: float = 1.0,
+        ax: 'Axes | None' = None,
+    ) -> 'Drawing | Figure | str':
+        """Draw the spatial circuit or its equivalent time bins without running the simulation.
 
         Args:
-            filename: The path for saving the figure.
-            unroll: Whether to draw the unrolled circuit.
+            filename: Also save the result to this path. With ``'mpl'`` the extension selects the file format.
+            unroll: Expand the delay loops for one step. By default draw the physical loops.
+            nstep: Expand this many steps using the wire indices of :meth:`tdm_output_wires`.
+                Specifying a step count implies unrolling. Multiple steps require a delay loop.
+            output: ``'svg'`` (default), ``'mpl'`` or ``'text'``.
+            show_params: ``'brief'`` omits fixed splitter angles and fixed zero secondary phases.
+                Use ``'all'`` or True for all scalar parameters, ``'off'`` or False to hide them.
+            fold: Maximum drawing columns per row. By default, wrap to fit a notebook, preferring
+                time-step boundaries. Use -1 for one row.
+            scale: Size multiplier for a new figure or SVG.
+            ax: Existing Matplotlib axes for ``output='mpl'``.
+
+        Returns:
+            An SVG drawing, a Matplotlib figure or a string. Only explicit operations and registered
+            homodyne measurements are drawn. Hardware plugins are not inserted into the diagram.
         """
-        if unroll:
-            self._prepare_unroll_dict()
-            nmode = self._nmode_tdm
-            operators = self._unroll_operators()
-            measurements = self._unroll_measurements()
+        if unroll or nstep is not None:
+            drawing = DrawCircuit._unrolled(self, 1 if nstep is None else nstep)
         else:
-            nmode = self.nmode
-            operators = self.operators
-            measurements = self.measurements
-        self.draw_circuit = DrawCircuit(self.name, nmode, operators, measurements)
-        self.draw_circuit.draw()
+            drawing = DrawCircuit(self.name, self.nmode, self.operators, self.measurements)
+        drawing.draw(output=output, show_params=show_params, fold=fold, scale=scale, ax=ax)
         if filename is not None:
-            self.draw_circuit.save(filename)
-        else:
-            if self.nmode > 50:
-                print('Too many modes in the circuit, please set filename to save the figure.')
-        return self.draw_circuit.draw_
+            drawing.save(filename)
+        self.draw_circuit = drawing
+        return drawing.draw_
 
     def thermal(
         self, wires: int | list[int], nbar: Any = None, *, purity: Any = None, requires_grad: bool = False

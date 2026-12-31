@@ -111,6 +111,9 @@ pip install -r requirements-dev.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 To begin, please start with the tutorials (CN) on [basics](./tutorials/basics.ipynb) and [photonic basics](./tutorials/photonic_basics.ipynb).
 
+Use `cir.draw()` on qubit and photonic circuits, or `cir.draw(output='svg', filename='circuit.svg')` to save a vector diagram.
+See the [circuit drawing guide (CN)](docs/source/quick_start/circuit_drawing_cn.md) for mixed gates, long circuits and time-bin views.
+
 Below are some minimal examples to help you get started.
 
 - Quantum circuit

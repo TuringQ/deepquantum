@@ -1,5 +1,6 @@
 ```{include} ../../README.md
 :relative-images:
+:relative-docs: docs/source/
 ```
 
 <!-- ```{toctree}
@@ -19,6 +20,7 @@ quick_start/basic_examples.md
 
 quick_start/introduction_cn.md
 quick_start/basic_usage_cn.md
+quick_start/circuit_drawing_cn.md
 quick_start/basic_examples_cn.md
 quick_start/gpu_simulation.md
 quick_start/gkp_steane_cn.md

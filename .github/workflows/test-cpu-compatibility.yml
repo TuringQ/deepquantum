@@ -5,7 +5,11 @@ on:
     paths:
       - 'src/deepquantum/custatevec/**'
       - 'src/deepquantum/qchem/**'
+      - 'src/deepquantum/_drawing/**'
+      - 'src/deepquantum/photonic/circuit.py'
+      - 'src/deepquantum/photonic/draw.py'
       - 'src/deepquantum/*.py'
+      - 'tests/test_draw.py'
       - 'tests/test_circuit_gpu.py'
       - 'tests/test_gpu_loader.py'
       - 'tests/test_gpu_compiler.py'
@@ -33,6 +37,7 @@ jobs:
         run: |
           ruff check .
           ruff format --check \
+            src/deepquantum/_drawing tests/test_draw.py \
             src/deepquantum/custatevec src/deepquantum/qchem \
             tests/test_circuit_gpu.py tests/test_gpu_loader.py tests/test_gpu_compiler.py \
             tests/test_qchem_mapper.py
@@ -45,7 +50,9 @@ jobs:
           OMP_NUM_THREADS: '2'
         run: |
           python -c "import sys, torch, deepquantum; assert not torch.cuda.is_available(); assert 'torch.utils.cpp_extension' not in sys.modules"
+          python -c "from importlib.util import find_spec; assert find_spec('qiskit') is None and find_spec('pylatexenc') is None"
           python -m pytest -q \
+            "${{ github.workspace }}/tests/test_draw.py" \
             "${{ github.workspace }}/tests/test_gpu_loader.py" \
             "${{ github.workspace }}/tests/test_gpu_compiler.py" \
             "${{ github.workspace }}/tests/test_qchem_mapper.py" \
