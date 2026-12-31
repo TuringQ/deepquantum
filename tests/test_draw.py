@@ -141,6 +141,41 @@ def test_control_and_target_order_without_qasm(monkeypatch):
     assert [p.get('data-wire') for p in groups[-1].findall('.//*[@data-port]')] == ['3', '0']
 
 
+@pytest.mark.parametrize('name', ['rxx', 'ryy', 'rzz', 'rxy', 'iswap'])
+def test_symmetric_qubit_ports_and_control(name):
+    q = dq.QubitCircuit(4)
+    gate = getattr(q, name)
+    if name == 'iswap':
+        gate([3, 0], controls=1)
+    else:
+        gate([3, 0], pi / 3, controls=1)
+    (group,) = _nodes(q.draw('svg'), 'data-op')
+    ports = group.findall('.//*[@data-port]')
+    assert [p.get('data-wire') for p in ports] == ['3', '0']
+    for port in ports:
+        box = port.find('{*}rect')
+        assert box is not None and box.get('width') == box.get('height')
+        assert port.find('{*}text') is None
+    (control,) = group.findall('.//{*}circle')
+    assert control.get('fill') not in (None, 'none', '#ffffff')
+    text = q.draw('text', show_params=False)
+    assert text.count(f'[{group.get("data-op")}]') == 2 and text.count('●') == 1
+
+
+def test_conditional_and_ordered_qubit_ports():
+    q = dq.QubitCircuit(4)
+    q.rzz([0, 3], -pi / 3, controls=[1, 2], condition=True)
+    q.rbs([3, 0], pi / 4)
+    rzz, rbs = _nodes(q.draw('svg', reverse_bits=True), 'data-op')
+    assert rzz.find('.//*[@stroke-dasharray]') is not None
+    assert [p.get('data-wire') for p in rzz.findall('.//*[@data-port]')] == ['0', '3']
+    ports = rbs.findall('.//*[@data-port]')
+    assert [(p.get('data-wire'), p.find('{*}text').text) for p in ports] == [('3', '0'), ('0', '1')]
+    text = q.draw('text', show_params=False)
+    assert text.count('[M]') == 2 and text.count('[Rzz]') == 2
+    assert '[0:RBS]' in text and '[1:RBS]' in text
+
+
 def test_hidden_barriers_keep_dependencies_and_ignore_idle_wires():
     q = dq.QubitCircuit(4)
     q.h(0)

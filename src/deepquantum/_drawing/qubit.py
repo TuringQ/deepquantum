@@ -103,7 +103,7 @@ def _symbols(op: Operation, mode: str, parent: Gate | None = None) -> Iterator[S
         kind=kind,
         ncontrol=len(controls),
         condition=conditional,
-        numbered=isinstance(op, (g.ArbitraryGate, g.Move, g.Rxy, g.ReconfigurableBeamSplitter)),
+        numbered=isinstance(op, (g.ArbitraryGate, g.Move, g.ReconfigurableBeamSplitter)),
     )
 
 

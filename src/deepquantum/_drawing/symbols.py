@@ -128,10 +128,15 @@ def _phase(c: Canvas, gate: Symbol, x: float, y: float, offset: float) -> None:
 
 def _port(c: Canvas, gate: Symbol, i: int, x: float, y: float, dense: bool) -> None:
     color = _COLORS[gate.family]
-    d = 16 if dense else 18
-    with c.group(f'Port {i}', port=i, wire=gate.wires[gate.ncontrol + i]):
-        c.rect(x, y, d, d, 4, _PAPER, color.edge, 1.45)
-        c.text(x, y, str(i), color.ink, 11 if dense else 12, True)
+    wire = gate.wires[gate.ncontrol + i]
+    title = f'Port {i}' if gate.numbered else f'Wire {wire}'
+    size = 18 if gate.numbered else 13
+    if dense:
+        size -= 2
+    with c.group(title, port=i, wire=wire):
+        c.rect(x, y, size, size, 4 if gate.numbered else 3, _PAPER, color.edge, 1.45)
+        if gate.numbered:
+            c.text(x, y, str(i), color.ink, 11 if dense else 12, True)
 
 
 def _coupler(c: Canvas, gate: Symbol, box: _Box, x: float, ys: list[float], dense: bool) -> None:
@@ -224,10 +229,8 @@ def _connected(c: Canvas, gate: Symbol, box: _Box, x: float, ys: list[float], ga
                 c.line(x - 6.6, y + sign * 6.6, x + 6.6, y - sign * 6.6, ink, 2)
         elif len(targets) == 1:
             _tag(c, gate, box, x, y, dense)
-        elif gate.numbered:
-            _port(c, gate, i, x, y, dense)
         else:
-            c.dot(x, y, 4, _PAPER, ink, 1.7)
+            _port(c, gate, i, x, y, dense)
     if len(targets) > 1 and gate.kind != 'swap':
         # Put the label in a gap, never on top of a port, bystander or intermediate control.
         lower = min(targets)
@@ -377,9 +380,12 @@ def _spacing(grids: list[_Grid], dense: bool) -> tuple[int, int, int]:
     for grid in grids:
         for gate, box in grid.boxes.items():
             multi = len(gate.wires) - gate.ncontrol > 1 and not box.bend
-            clearance = 23 if multi and gate.numbered else 15 if multi else 9
+            clearance = 9
             if multi and gate.condition:
                 clearance = 30
+            elif multi and gate.kind != 'swap':
+                # The gate face sits halfway between rows, clear of both port boxes.
+                clearance = 23 if gate.numbered else 17
             gap = max(gap, box.height + clearance)
             padding = max(padding, box.height // 2 + 9)
             has_loop |= gate.kind == 'loop'

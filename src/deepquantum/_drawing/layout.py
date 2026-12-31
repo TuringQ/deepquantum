@@ -214,7 +214,7 @@ class Layout:
                     elif gate.kind == 'swap':
                         mark = '×'
                     else:
-                        index = f'{port - gate.ncontrol}:' if len(rows) - gate.ncontrol > 1 else ''
+                        index = f'{port - gate.ncontrol}:' if gate.numbered and len(rows) - gate.ncontrol > 1 else ''
                         mark = f'[{index}{gate.caption}]'
                     cells[row] = mark
             width = max(map(len, cells)) + 2
