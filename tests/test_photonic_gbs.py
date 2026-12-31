@@ -79,7 +79,7 @@ def test_preset_keeps_device_parameters():
     assert values[[0, 1, 10, 11, *range(30, 35)]].tolist() == expected
 
 
-@pytest.mark.parametrize('keep', [0, 1, 2, None])
+@pytest.mark.parametrize('keep', [0, 1, 2, None, torch.tensor(1)])
 def test_kept_mode_and_photon_order_match_fock_simulation(keep):
     r, unitary = random_circuit()
     state, prob = dqp.gkp_from_gbs(squeezing=r, unitary=unitary, photons=[2, 1], keep=keep)
@@ -111,6 +111,42 @@ def test_double_precision_input_with_float_default(set_default_dtype):
     expected = dqp.gkp_from_gbs(**options)[1]
     set_default_dtype(torch.float32)
     torch.testing.assert_close(dqp.gkp_from_gbs(**options)[1], expected, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('requires_grad', [False, True])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_manual_circuit_reloads_fractional_controls(set_default_dtype, dtype, requires_grad):
+    set_default_dtype(torch.float32)
+    # Integer zeros must accept fractional magnitudes, and double magnitudes need double phases.
+    r = [0] * 4 if dtype == torch.float32 else torch.zeros(4, dtype=dtype)
+    cir = dq.GaussianBosonSampling(4, r, torch.eye(4, dtype=torch.cdouble), requires_grad=requires_grad)
+    cir.load_preset('4m_333')
+    assert all(t.dtype == dtype and t.requires_grad == requires_grad for t in controls(cir))
+    cir()
+    _, prob = cir.post_select([0, 1, 2], [3, 3, 3])
+    assert prob.item() == pytest.approx(PRESETS['4m_333'][1], rel=1e-5)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason='MPS unavailable')
+@pytest.mark.parametrize('on_mps', ['both', 'squeezing', 'unitary'])
+def test_manual_gkp_on_mps(on_mps):
+    # Keep the default dtype and any CPU input in double precision.
+    r, u = random_circuit()
+    expected = dqp.gkp_from_gbs(squeezing=r, unitary=u, photons=[2, 1])[1]
+    if on_mps != 'unitary':
+        r = r.float().to('mps')
+    if on_mps != 'squeezing':
+        u = u.to(torch.cfloat).to('mps')
+    r.requires_grad_()
+    u.requires_grad_()
+    state, prob = dqp.gkp_from_gbs(squeezing=r, unitary=u, photons=[2, 1])
+    assert state.device == prob.device and prob.device.type == 'mps'
+    assert state.mat_a.dtype == torch.cfloat and prob.dtype == torch.float32
+    torch.testing.assert_close(prob.cpu().double(), expected, rtol=1e-4, atol=0)
+    grads = torch.autograd.grad(prob.sum(), (r, u))
+    for grad, value in zip(grads, (r, u), strict=True):
+        assert grad.device == value.device and grad.dtype == value.dtype
+        assert torch.isfinite(grad).all() and grad.abs().max() > 0
 
 
 @pytest.mark.parametrize('requires_grad', [False, True])
@@ -242,6 +278,11 @@ def test_invalid_circuit_specification(options, message):
         ({'preset': '5m_2222', 'keep': 0}, 'Specify photons'),
         ({'preset': '5m_2222', 'keep': 5}, 'keep must be a mode index from 0 to 4'),
         ({'preset': '5m_2222', 'keep': -1}, 'keep must be a mode index from 0 to 4'),
+        ({'preset': '5m_2222', 'keep': True}, 'keep must be a mode index'),
+        ({'preset': '5m_2222', 'keep': 1.0}, 'keep must be a mode index'),
+        ({'preset': '5m_2222', 'keep': torch.tensor(True)}, 'keep must be a mode index'),
+        ({'preset': '5m_2222', 'keep': torch.tensor([1])}, 'keep must be a mode index'),
+        ({'preset': '5m_2222', 'keep': torch.tensor([1, 2])}, 'keep must be a mode index'),
     ],
 )
 def test_invalid_heralding(options, message):

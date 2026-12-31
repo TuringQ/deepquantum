@@ -13,7 +13,7 @@ from scipy.optimize import root
 from torch import nn
 
 from ..qmath import is_unitary
-from ..utils import _default_complex_dtype
+from ..utils import dtype_map
 from .circuit import QumodeCircuit
 from .operation import Gate
 from .qmath import sort_dict_fock_basis, takagi
@@ -109,7 +109,8 @@ class GaussianBosonSampling(QumodeCircuit):
     Args:
         nmode: The number of modes. Default: ``None`` (the length of ``squeezing`` or that of the preset)
         squeezing: The squeezing magnitude of each mode. A double-precision tensor gives a double-precision
-            circuit. Other inputs follow the default dtype.
+            circuit. Other inputs follow the default floating-point dtype. The circuit uses the device of
+            a non-CPU squeezing tensor, otherwise that of the unitary tensor. MPS uses single precision.
         unitary: The unitary matrix of the interferometer.
         cutoff: The Fock space truncation. Default: ``None`` (which means 3)
         backend: The simulation backend. In single precision, rounding errors of the covariance matrix can exceed
@@ -161,8 +162,19 @@ class GaussianBosonSampling(QumodeCircuit):
                 squeezing = torch.tensor(squeezing).reshape(-1)
             if nmode is None:
                 nmode = len(squeezing)
+            # Use floating controls even for integer zeros, so training and preset reloads retain fractions.
+            device = squeezing.device
+            if device.type == 'cpu' and isinstance(unitary, torch.Tensor):
+                device = unitary.device
+            dtype = torch.double if squeezing.dtype == torch.double else torch.get_default_dtype()
+            # Cast on the source device before transfer. Otherwise backward can request FP64 on Metal.
+            if device.type == 'mps':
+                dtype = torch.float32
+                if isinstance(unitary, torch.Tensor) and unitary.dtype == torch.cdouble:
+                    unitary = unitary.to(torch.cfloat)
+            squeezing = squeezing.to(dtype).to(device)
             if not isinstance(unitary, torch.Tensor):
-                unitary = torch.tensor(unitary, dtype=_default_complex_dtype()).reshape(-1, nmode)
+                unitary = torch.tensor(unitary, dtype=dtype_map.get(dtype, torch.cfloat)).reshape(-1, nmode)
             assert unitary.dtype in (torch.cfloat, torch.cdouble)
             assert unitary.shape[-1] == unitary.shape[-2] == nmode
             assert is_unitary(unitary)
@@ -188,11 +200,11 @@ class GaussianBosonSampling(QumodeCircuit):
             for wire, phase in enumerate(values['phase']):
                 self.ps(wire, phase)
         else:
-            if squeezing.dtype == torch.double:
-                # The interferometer angles follow the precision of the initial state.
-                self.to(torch.double)
+            # Clements follows the initial state. The initially zero phases must also be able
+            # to hold the full precision of any angles supplied by load_preset.
+            self.to(squeezing)
             for i in range(self.nmode):
-                self.s(i, squeezing[i])
+                self.s(i, squeezing[i], squeezing.new_zeros(()))
             self.clements(unitary)
         if requires_grad:
             for gate, names in self._gbs_gates():
@@ -240,7 +252,7 @@ def gkp_from_gbs(
     squeezing: Any = None,
     unitary: Any = None,
     photons: Any = None,
-    keep: int | None = None,
+    keep: int | torch.Tensor | None = None,
     cutoff: int = 50,
 ) -> tuple[BargmannState, torch.Tensor]:
     """Prepare an approximate GKP state by photon counting on an ideal Gaussian Boson Sampling circuit.
@@ -249,6 +261,7 @@ def gkp_from_gbs(
     All modes but one are detected. To change the optics, add loss or optimize the parameters, build the circuit
     with ``GaussianBosonSampling(..., backend='bargmann')`` and call ``post_select()`` instead.
     A preset follows the default dtype. Use ``torch.set_default_dtype(torch.float64)`` for double precision.
+    For manual circuits the state and probability follow the circuit device, including MPS.
 
     See https://arxiv.org/abs/1902.02323
 
@@ -258,7 +271,7 @@ def gkp_from_gbs(
         unitary: The unitary matrix of the interferometer. Default: ``None``
         photons: The photon number detected on each mode except ``keep``, in ascending wire order.
             Default: ``None`` (the photon numbers of the preset, which require the last mode to be kept)
-        keep: The mode that carries the output state. Default: ``None`` (the last mode)
+        keep: The integer index of the output mode, optionally a scalar tensor. Default: ``None`` (the last mode)
         cutoff: The default Fock space truncation of ``state.to_fock()``. It does not truncate the simulation.
             The populations beyond the default are about 1e-6 or less for all presets. Default: 50
 
@@ -274,7 +287,9 @@ def gkp_from_gbs(
     last = cir.nmode - 1
     if keep is None:
         keep = last
-    if keep not in range(cir.nmode):
+    if isinstance(keep, torch.Tensor) and keep.ndim == 0:
+        keep = keep.item()
+    if isinstance(keep, bool) or not isinstance(keep, (int, np.integer)) or not 0 <= keep <= last:
         raise ValueError(f'keep must be a mode index from 0 to {last}, but got {keep}')
     if photons is None:
         if preset is None:
