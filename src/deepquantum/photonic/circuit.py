@@ -405,7 +405,7 @@ class QumodeCircuit(Operation):
         for module in self.modules():
             # Endpoint derivatives belong to the old graph and may also be shared with a Bargmann state.
             if fields := getattr(module, '_loss_fields', None):
-                memo.setdefault(id(fields), None)
+                memo.setdefault(id(fields), {})
             if isinstance(module, DistributedFockState):
                 # Reset reads the original amplitude list in addition to the registered buffers.
                 for amplitude, _ in module.state:

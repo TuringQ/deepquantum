@@ -699,8 +699,8 @@ class BargmannState(nn.Module):
         if order is not None:
             polyexp = polyexp.reorder(order)
         result = self._new(polyexp, den_mat=first.den_mat)
-        if fields := getattr(other, '_loss_fields', None):
-            result._loss_fields = _merge_fields(getattr(self, '_loss_fields', None), fields)
+        if getattr(other, '_loss_fields', None):
+            result._loss_fields = _merge_fields(self, other)
         return result
 
     def reorder(self, wires: list[int]) -> 'BargmannState':
@@ -2020,4 +2020,6 @@ def combine_bosonic_states(states: list[BosonicState], cutoff: int | None = None
     weight = vmap(multi_kron)(weights)
     combined = BosonicState([cov, mean, weight], nmode, cutoff)
     combined._normalized_source = all(state._normalized_source for state in states)
+    if fields := _merge_fields(*states):
+        combined._loss_fields = fields
     return combined
