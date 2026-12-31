@@ -1277,7 +1277,7 @@ def _project_threshold(
         projected = _project_pnr(polyexp, nmode, True, positions, (0,) * len(group))
         size = traced.mat_a.numel() + traced.vec_b.numel() + traced.coeff_c.numel()
         if 2 * size * traced.mat_a.element_size() > _memory_limit(traced.device):
-            raise ValueError('Threshold conditioning exceeds the Bargmann working-set limit')
+            raise MemoryError('Threshold conditioning exceeds the Bargmann working-set limit')
         polyexp = BargmannPolyExp._from_tensors(
             torch.cat([traced.mat_a, projected.mat_a], dim=1),
             torch.cat([traced.vec_b, projected.vec_b], dim=1),
