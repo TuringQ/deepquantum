@@ -376,10 +376,21 @@ def test_zero_efficiency_gradient_survives_tensor_product_and_feedback(backend):
     cir.double()()
     memory, _ = cir.post_select_homodyne(0, 0.35)
     joint = dqp.BargmannState('vac').tensor_product(memory)
-    var = joint.quadrature_moments([1], 0.0)[0]
+    converted = memory.to_bosonic()
+    reader = dqp.QumodeCircuit(1, converted)
+    reader()
     # V_1|y = cosh(2r) - eta * sinh(2r)^2 / [1 + eta * (cosh(2r) - 1)].
     slope = power.new_tensor(-(math.sinh(2 * r) ** 2))
-    torch.testing.assert_close(torch.autograd.grad(var.sum(), power, retain_graph=True)[0], slope)
+    for state, wire in ((joint, 1), (reader, 0), (converted.to_bargmann(), 0)):
+        var = state.quadrature_moments([wire], 0.0)[0].squeeze()
+        torch.testing.assert_close(var, power.new_tensor(math.cosh(2 * r)))
+        torch.testing.assert_close(torch.autograd.grad(var, power, retain_graph=True)[0], slope)
+
+    # Independent conditional means are linear in the same field. Their product is linear in power.
+    second, _ = cir.post_select_homodyne(0, 0.3)
+    for pair in (memory.tensor_product(second), converted.tensor_product(second.to_bosonic()).to_bargmann()):
+        cross = pair.quadrature_moments(phi=[0.0, 0.0], centered=False)[0][0, 0, 1]
+        torch.testing.assert_close(torch.autograd.grad(cross, power, retain_graph=True)[0], -slope * 0.35 * 0.3)
 
     loop = dqp.QumodeCircuitTDM(1, 'vac', backend='bargmann')
     loop.delay(0, inputs=[0.52, 0.0])
@@ -397,6 +408,50 @@ def test_zero_efficiency_gradient_survives_tensor_product_and_feedback(backend):
 
 
 @pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
+@pytest.mark.parametrize('herald', [False, True])
+def test_shared_efficiency_across_conditional_states(backend, herald):
+    eta = torch.tensor(0.0, requires_grad=True)
+    records = torch.tensor([0.35, 0.3])
+    if herald:
+        source = dqp.QumodeCircuit(3, 'vac', backend=backend)
+        source.s2([0, 1], 0.52, 0.0)
+        source.bs([1, 2], [0.46, 0.0])
+        source()
+        pair, _ = source.post_select(0, 1, keep=[2, 1])
+        cir = dqp.QumodeCircuit(2, pair)
+        slope = (math.sin(0.46) * records[0] + math.cos(0.46) * records[1]) ** 2 - 1
+    else:
+        cir = dqp.QumodeCircuit(2, 'vac', backend=backend)
+        cir.s2([0, 1], 0.4, 0.0)
+        partials = (math.cosh(0.8) - 1) * (records.square() - 1) / 2
+        slope = partials.sum() + math.sinh(0.8) * records.prod()
+    cir.set_hardware_model(dqp.HardwareModel().homodyne().efficiency(eta))
+
+    def last_density(retained, second):
+        reader = dqp.QumodeCircuit(1, retained)
+        reader.set_hardware_model(dqp.HardwareModel().homodyne().efficiency(second))
+        reader()
+        return reader.post_select_homodyne(0, records[1])[1]
+
+    for normalize in (True, False):
+        cir()
+        _, joint = cir.post_select_homodyne([0, 1], records)
+        retained, first = cir.post_select_homodyne(0, records[0], normalize=normalize)
+        last = last_density(retained, eta)
+        density = first * last if normalize else last
+        torch.testing.assert_close(density, joint)
+        torch.testing.assert_close(torch.autograd.grad(density.log(), eta)[0], slope)
+    if not herald:
+        other = torch.zeros_like(eta, requires_grad=True)
+        retained, _ = cir.post_select_homodyne(0, records[0], normalize=False)
+        gradients = torch.autograd.grad(last_density(retained, other).log(), (eta, other))
+        torch.testing.assert_close(torch.stack(gradients), partials)
+        with torch.no_grad():
+            eta.fill_(0.25)
+        torch.testing.assert_close(last_density(retained, eta), last_density(retained, eta.detach().clone()))
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann'])
 @pytest.mark.parametrize('submodes', [False, True])
 def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     power = torch.tensor(0.0, requires_grad=True)
@@ -411,8 +466,30 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     cir.double()
     records = torch.tensor([0.35, 0.3])
     lo = [0.8, 0.6j] if submodes else None
-    cir(samples=records, lo=lo)
+    whole = cir.tdm_memory(cir(samples=records, lo=lo))
     density = cir.densities.prod()
+    first = cir.tdm_memory(cir(samples=records[:1], lo=lo))
+    p1 = cir.densities.prod()
+    memory = first
+    if backend == 'gaussian':
+        # Both copied and repacked moments contribute their curvature exactly once.
+        memory = tuple(first) if submodes else [x.clone() for x in first]
+    resumed = cir.tdm_memory(cir(samples=records[1:], memory=memory, lo=lo))
+    split = p1 * cir.densities.prod()
+    _assert_memory_close(resumed, whole, cutoff=3)
+
+    def variance_grad(memory):
+        cov = memory.quadrature_moments()[0] if backend == 'bargmann' else memory[0]
+        return torch.autograd.grad(cov[0, 0, 0], power, retain_graph=True)[0]
+
+    torch.testing.assert_close(variance_grad(resumed), variance_grad(whole))
+    if backend == 'gaussian' and not submodes:
+        # The derivative of the squared mean also depends on the readout's own cotangent.
+        def mean_square_grad(state):
+            return torch.autograd.grad(state[1][0, 0, 0].square(), power, create_graph=True)[0]
+
+        torch.testing.assert_close(mean_square_grad(resumed), mean_square_grad(whole))
+    torch.testing.assert_close(split, density)
     full = cir.global_circuit(2)
     full()
     cov, _ = full.quadrature_moments(full.wires_homodyne, 0.02, lo=lo)
@@ -421,8 +498,15 @@ def test_zero_efficiency_shared_across_homodyne_records(backend, submodes):
     assert change[0, 1].abs() > 1e-3
     slope = (records @ change @ records - change.trace()) / 2
     _, joint = full.post_select_homodyne(samples=records, lo=lo)
-    torch.testing.assert_close(torch.autograd.grad(density.log(), power)[0], slope)
-    torch.testing.assert_close(torch.autograd.grad(joint.log().sum(), power)[0], slope)
+    torch.testing.assert_close(density, joint.squeeze())
+    torch.testing.assert_close(torch.autograd.grad(split.log(), power, create_graph=True)[0], slope)
+    for value in (density, split, joint):
+        torch.testing.assert_close(torch.autograd.grad(value.log(), power)[0], slope)
+    if backend == 'gaussian':
+        first[1] = first[1] + 0.45
+        feedback = cir.tdm_memory(cir(samples=records[1:], memory=first, lo=lo))
+        expected = cir.tdm_memory(cir(samples=records[1:], memory=[x.detach() for x in first], lo=lo))
+        torch.testing.assert_close(feedback, expected)
 
 
 @pytest.mark.parametrize('source', ['cat', 'gkp', 'qunaught'])

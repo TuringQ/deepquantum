@@ -121,12 +121,16 @@ def test_squeezed_modes_matches_explicit_circuit(backend, set_photonic_units):
 
 
 def test_bosonic_marginal_underflowed_cat_weight():
-    # The interference weights underflow to zero in FP32 while the complex Gaussian overflows.
-    cat = dqp.CatState(8.0, 0.0).float()
-    assert cat.weight[0, 2] == 0
-    density = cat.marginal(0, phi=math.pi / 2, xrange=1, npoints=3, plot=False)
+    cat = dqp.CatState(8.0, 0.0)
+    grid = dict(phi=math.pi / 2, xrange=1, npoints=3, plot=False)
+    reference = cat.marginal(0, **grid)
+    torch.testing.assert_close(cat.float().marginal(0, **grid), reference.float())
+
+    # Explicitly rounded input weights can still be zero beside an overflowing Gaussian.
+    rounded = dqp.BosonicState([cat.cov, cat.mean, cat.weight.cfloat()])
+    assert rounded.weight[0, 2] == 0
     vacuum = dqp.BosonicState('vac', nmode=1).float()
-    torch.testing.assert_close(density, vacuum.marginal(0, xrange=1, npoints=3, plot=False))
+    torch.testing.assert_close(rounded.marginal(0, **grid), vacuum.marginal(0, **grid))
 
 
 def test_gkp_mixed_angle_precision_and_gradient():

@@ -528,6 +528,23 @@ def test_memory_guard():
         post_select_tensor(cir, 0, 10000, cutoff=10000, normalize=False)
 
 
+def test_bargmann_conditioning_memory_limit(monkeypatch):
+    monkeypatch.setattr('deepquantum.photonic.bargmann._memory_limits', {})
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.s2([0, 1], 0.4, 0.0)
+    cir.double()()
+    dqp.set_bargmann_memory_limit('cpu', 128)
+    with pytest.raises(ValueError, match='0 or 1'):
+        cir.post_select(0, 2, detector='threshold')
+    for detector in ('threshold', 'pnrd'):
+        with pytest.raises(MemoryError, match='working-set limit'):
+            cir.post_select(0, 1, detector=detector)
+    dqp.set_bargmann_memory_limit('cpu', None)
+    for detector in ('threshold', 'pnrd'):
+        state, _ = cir.post_select(0, 1, detector=detector)
+        torch.testing.assert_close(state.norm(), torch.ones(1, dtype=torch.double))
+
+
 @pytest.mark.parametrize('den_mat', [False, True])
 def test_bargmann_pnr_budget_splits_samples_before_readout(monkeypatch, den_mat):
     cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=den_mat)
