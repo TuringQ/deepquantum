@@ -5,7 +5,6 @@ from collections.abc import Sequence
 from operator import index
 from typing import Any, overload
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from scipy.special import comb
@@ -48,6 +47,8 @@ from .moments import (
     resolve_photon_centering,
 )
 from .qmath import (
+    _phase_grid,
+    _wigner_grid,
     align_shape,
     cv_to_wigner,
     dirac_rep,
@@ -317,19 +318,6 @@ class GaussianState(nn.Module):
         graph_visualizer = GaussianGraphVisualizer(cov, threshold, mode)
         graph_visualizer.draw(layout=layout)
         return graph_visualizer
-
-
-def _phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
-    """Build a quadrature grid from a symmetric half-width or a pair of limits without changing the input."""
-    if isinstance(npoints, bool) or not hasattr(npoints, '__index__') or index(npoints) < 1:
-        raise ValueError(f'npoints must contain positive integers, got {npoints!r}')
-    limits = list(span) if isinstance(span, (list, tuple)) else [-span, span]
-    if len(limits) != 2:
-        raise ValueError(f'{name} must be a number or a pair of limits')
-    start, stop = (float(x) for x in limits)
-    if not (math.isfinite(start) and math.isfinite(stop) and start < stop):
-        raise ValueError(f'{name} must describe a finite increasing interval')
-    return torch.linspace(start, stop, index(npoints), dtype=like.real.dtype, device=like.device)
 
 
 class BargmannState(nn.Module):
@@ -1110,23 +1098,15 @@ class BargmannState(nn.Module):
             relative error above 1e-6 raises ``ValueError``.
         """
         wire = self._check_wire(wire)
-        if not isinstance(npoints, (list, tuple)):
-            npoints = (npoints, npoints)
-        if len(npoints) != 2:
-            raise ValueError('npoints must be an integer or a pair of integers')
-        nx, np_ = npoints
         kernel = self._readout_kernel()
-        xvec = _phase_grid(xrange, nx, 'xrange', kernel.mat_a)
-        pvec = _phase_grid(prange, np_, 'prange', kernel.mat_a)
-        if normalize and min(nx, np_) < 2:
-            raise ValueError('Grid normalization requires at least two points in each direction')
+        xvec, pvec = _wigner_grid(xrange, prange, npoints, kernel.mat_a, normalize)
         values = self._wigner_values(kernel, wire, xvec, pvec)
         if normalize:
             cell = (xvec[1] - xvec[0]) * (pvec[1] - pvec[0])
             values = values / self._grid_integral(values * cell)
         values = values.to(self.mat_a.real.dtype)
         if plot:
-            plot_wigner(values.detach().cpu(), xvec.cpu(), pvec.cpu(), k)
+            plot_wigner(values, xvec, pvec, k)
         return values
 
     def marginal(
@@ -1159,7 +1139,7 @@ class BargmannState(nn.Module):
         grid = _phase_grid(xrange, npoints, 'xrange', kernel.mat_a)
         values = self._marginal_values(kernel, wire, phi, grid).to(self.mat_a.real.dtype)
         if plot:
-            plot_marginal(values.detach().cpu(), grid.cpu(), k)
+            plot_marginal(values, grid, k)
         return values
 
     def _check_wire(self, wire: int | torch.Tensor) -> int:
@@ -1411,10 +1391,7 @@ class BosonicState(nn.Module):
         """
         from .gate import PhaseShift
 
-        xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
-        xlist.append(npoints)
-        assert len(xlist) == 3
-        xvec = torch.linspace(*xlist, dtype=self.cov.dtype, device=self.cov.device)
+        xvec = _phase_grid(xrange, npoints, 'xrange', self.cov)
         if not isinstance(wire, torch.Tensor):
             wire = torch.tensor(wire, device=self.cov.device).reshape(1)
         idx = torch.cat([wire, wire + self.nmode])  # xxpp order
@@ -1437,11 +1414,7 @@ class BosonicState(nn.Module):
         gaussian = exponent.masked_fill(overflow, -torch.inf).exp()
         marginal_vals = (torch.where(zero, coeff, 1) * gaussian).sum(2).real
         if plot:
-            plt.subplots(1, 1, figsize=(12, 10))
-            plt.xlabel('Quadrature q')
-            plt.ylabel('Wave function')
-            plt.plot(xvec.cpu(), marginal_vals[k].detach().cpu())
-            plt.show()
+            plot_marginal(marginal_vals, xvec, k)
         return marginal_vals
 
 

@@ -5,6 +5,7 @@ import math
 import warnings
 from collections import Counter
 from collections.abc import Generator
+from operator import index
 from typing import Any
 
 import torch
@@ -949,6 +950,34 @@ def align_shape(cov: torch.Tensor, mean: torch.Tensor, weight: torch.Tensor) -> 
     return [cov, mean, weight]
 
 
+def _phase_grid(span: Any, npoints: Any, name: str, like: torch.Tensor) -> torch.Tensor:
+    """Build a quadrature grid from a symmetric half-width or a pair of limits without changing the input."""
+    if isinstance(npoints, bool) or not hasattr(npoints, '__index__') or index(npoints) < 1:
+        raise ValueError(f'npoints must contain positive integers, got {npoints!r}')
+    limits = list(span) if isinstance(span, (list, tuple)) else [-span, span]
+    if len(limits) != 2:
+        raise ValueError(f'{name} must be a number or a pair of limits')
+    start, stop = (float(x) for x in limits)
+    if not (math.isfinite(start) and math.isfinite(stop) and start < stop):
+        raise ValueError(f'{name} must describe a finite increasing interval')
+    return torch.linspace(start, stop, index(npoints), dtype=like.real.dtype, device=like.device)
+
+
+def _wigner_grid(
+    xrange: Any, prange: Any, npoints: Any, like: torch.Tensor, normalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build the two Wigner axes, with at least one cell when normalizing the grid."""
+    if not isinstance(npoints, (list, tuple)):
+        npoints = (npoints, npoints)
+    if len(npoints) != 2:
+        raise ValueError('npoints must be an integer or a pair of integers')
+    xvec = _phase_grid(xrange, npoints[0], 'xrange', like)
+    pvec = _phase_grid(prange, npoints[1], 'prange', like)
+    if normalize and min(len(xvec), len(pvec)) < 2:
+        raise ValueError('Grid normalization requires at least two points in each direction')
+    return xvec, pvec
+
+
 def fock_to_wigner(
     state: torch.Tensor,
     wire: int,
@@ -987,17 +1016,7 @@ def fock_to_wigner(
     reduced_dm = partial_trace(rho, nmode, trace_lst, cutoff)  # (batch, cutoff, cutoff)
     if reduced_dm.ndim == 2:
         reduced_dm = reduced_dm.unsqueeze(0)
-    xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
-    plist = [-prange, prange] if isinstance(prange, int) else prange
-    if isinstance(npoints, int):
-        xlist.append(npoints)
-        plist.append(npoints)
-    else:
-        xlist.append(npoints[0])
-        plist.append(npoints[1])
-    assert len(xlist) == len(plist) == 3
-    xvec = torch.linspace(*xlist, dtype=state.real.dtype, device=state.device)
-    pvec = torch.linspace(*plist, dtype=state.real.dtype, device=state.device)
+    xvec, pvec = _wigner_grid(xrange, prange, npoints, state, False)
     coef = 2 * dqp.kappa**2 / dqp.hbar
     xlist, plist = torch.meshgrid(xvec, pvec, indexing='ij')
     # alpha = (sqrt(2) * kappa / sqrt(hbar)) * (q + i p) / sqrt(2)
@@ -1051,17 +1070,7 @@ def cv_to_wigner(
         normalize: Whether to normalize the Wigner function. Default: ``True``
     """
     cov, mean = state[:2]
-    xlist = [-xrange, xrange] if isinstance(xrange, int) else xrange
-    plist = [-prange, prange] if isinstance(prange, int) else prange
-    if isinstance(npoints, int):
-        xlist.append(npoints)
-        plist.append(npoints)
-    else:
-        xlist.append(npoints[0])
-        plist.append(npoints[1])
-    assert len(xlist) == len(plist) == 3
-    xvec = torch.linspace(*xlist, dtype=cov.dtype, device=cov.device)
-    pvec = torch.linspace(*plist, dtype=cov.dtype, device=cov.device)
+    xvec, pvec = _wigner_grid(xrange, prange, npoints, cov, normalize)
     grid_x, grid_y = torch.meshgrid(xvec, pvec, indexing='ij')
     coords = torch.stack([grid_x.reshape(-1), grid_y.reshape(-1)]).mT
     coords2 = coords.unsqueeze(1).unsqueeze(2)  # (npoints, 1, 1, 2)
@@ -1101,5 +1110,5 @@ def cv_to_wigner(
         total_integral = torch.sum(wigner_vals, dim=[1, 2]) * dx * dp
         wigner_vals = wigner_vals / total_integral.reshape(-1, 1, 1)
     if plot:
-        plot_wigner(wigner_vals.detach(), xvec, pvec, k)
+        plot_wigner(wigner_vals, xvec, pvec, k)
     return wigner_vals
