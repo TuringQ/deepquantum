@@ -1,528 +1,332 @@
-"""Draw photonic quantum circuit"""
+"""Draw photonic circuits, optical networks and photonic states."""
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
+from copy import copy
+from dataclasses import dataclass
 from os import PathLike
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
-import svgwrite
 import torch
 from matplotlib import cm, patches
 from matplotlib.axes import Axes
 from torch import nn
 
-info_dic = {
-    'PS': ['teal', 0],
-    'S': ['royalblue', 3],
-    'OPA': ['royalblue', -4],
-    'S2': ['royalblue', 0],
-    'D': ['green', 3],
-    'Dch': ['green', -4],
-    'U': ['cadetblue', 0],
-    'QP': ['peru', 0],
-    'CP': ['peru', 0],
-    'K': ['pink', 3],
-    'CX': ['gold', 0],
-    'CZ': ['gold', 0],
-    'CK': ['pink', 0],
-}
+from ..draw import (
+    _Box,
+    _COLORS,
+    _Canvas,
+    _Layout,
+    _Symbol,
+    _parameter_mode,
+    _parameters,
+    _render,
+    _resolve_output,
+    _save,
+    _width,
+)
+
+if TYPE_CHECKING:
+    from .circuit import QumodeCircuit
+    from .operation import Operation
+
+
+@dataclass(frozen=True)
+class _Coupler(_Symbol):
+    """A beam splitter or MZI with curved waveguides on adjacent modes."""
+
+    family: str = 'passive'
+    kind: str = 'coupler'
+    numbered: bool = True
+    phase: int = 0  # Input (-1) or output (+1) on port zero of an MZI.
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        box = super().box(rows, dense)
+        a, b = self.wires
+        if abs(rows[a] - rows[b]) != 1:
+            return box
+        bend = (16 if self.params else 11) if dense else 25
+        margin = 21 if not self.phase and rows[a] > rows[b] else 6
+        return _Box(box.width, box.height, box.width + 2 * (bend + margin), bend)
+
+    def _phase(self, c: _Canvas, x: float, y: float, offset: float) -> None:
+        if self.phase:
+            side = 'in' if self.phase < 0 else 'out'
+            with c.group(f'φ · {side}', phase=side, wire=self.wires[0]):
+                c.rect(x + self.phase * offset, y, 8, 5, 2.5, _COLORS['passive'].ink)
+
+    def _ports(self, c: _Canvas, x: float, targets: list[float], dense: bool) -> None:
+        super()._ports(c, x, targets, dense)
+        self._phase(c, x, targets[0], 17)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        if not box.bend:
+            super().draw(c, box, x, ys, gap, dense)
+            return
+        middle = sum(ys) / 2
+        reach = box.width / 2 + box.bend
+        for y in ys:
+            goal = middle + math.copysign(min(7.5, box.height / 4), y - middle)
+            for sign in (-1, 1):
+                start, end = x + sign * reach, x + sign * box.width / 2
+                curve = (start - sign * box.bend * 0.53, y, end + sign * box.bend / 2, goal, end, goal)
+                c.path((start, y), curve, color=_COLORS['passive'].edge, width=1.75 if dense else 1.95)
+        self._phase(c, x, ys[0], reach + 1)
+        # An MZI already marks port zero. A reversed BS needs an explicit cue on the input rails.
+        if not self.phase and ys[0] > ys[1]:
+            self._ports(c, x - reach - 9, ys, dense)
+        self._tag(c, box, x, middle, dense)
+
+
+def _radiation(c: _Canvas, x: float, y: float, scale: float) -> None:
+    def point(u: float, v: float) -> tuple[float, float]:
+        return x + (u + v) * scale / math.sqrt(2), y + (v - u) * scale / math.sqrt(2)
+
+    color = _COLORS['loss'].edge
+    wave = [0, 0, -1.5, 1.9, -2.9, 3.2, -3.2, 2.9, -1.9, 1.5, 0]
+    c.path(*(point(2 * i, v) for i, v in enumerate(wave)), point(25.5, 0), color=color, width=1.8 * scale)
+    c.path(point(23.6, -3.4), point(31.2, 0), point(23.6, 3.4), point(24.5, 0), fill=color)
+
+
+@dataclass(frozen=True)
+class _Loss(_Symbol):
+    """Photon loss on an optical mode."""
+
+    family: str = 'loss'
+    kind: str = 'loss'
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        width = super().box(rows, dense).width
+        return _Box(width, 42 if self.params else 29, max(48, width + 6) if self.params else 49)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        _radiation(c, x - (9 if dense else 10.5), ys[0], 0.87 if dense else 1)
+        if self.params:
+            c.text(x, ys[0] + 14, self.params[0], _COLORS['loss'].ink, 11.6 if dense else 12.4)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DelayLoop(_Symbol):
+    """Physical delay loop, including optional operations inside the loop."""
+
+    family: str = 'passive'
+    kind: str = 'loop'
+    ntau: int
+    inner: tuple[_Symbol, ...]
+
+    @property
+    def caption(self) -> str:
+        return ' '.join((f'{self.label} N={self.ntau}', *self.params, *(g.caption for g in self.inner)))
+
+    def _labels(self) -> tuple[str, str]:
+        caption = self.label + (' · ' + '  '.join(self.params) if self.params else '')
+        extra = ' · '.join(
+            ' '.join(g.params) if g.kind == 'loss' and len(self.inner) == 1 else g.caption for g in self.inner
+        )
+        return caption, extra
+
+    def box(self, rows: dict[int, int], dense: bool) -> _Box:
+        caption, extra = self._labels()
+        size = 11.6 if dense else 12.4
+        width = max(_width(caption, size), 54 + _width(extra, size))
+        return _Box(width, 68, width + 18)
+
+    def draw(self, c: _Canvas, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
+        y = ys[0]
+        color = _COLORS['passive']
+        caption, extra = self._labels()
+        size = 11.6 if dense else 12.4
+        cx, cy = x - (_width(extra, size) + 8) / 2 if extra else x, y - 19
+        c.dot(cx, cy, 19, color.fill, color.edge, 1.75)
+        c.path((cx + 3.6, cy - 22.4), (cx - 4.4, cy - 19), (cx + 3.6, cy - 15.6), fill=color.ink)
+        c.text(cx, cy, f'N={self.ntau}', color.ink, min(12.5, 43 / len(f'N={self.ntau}')), True)
+        if any(op.kind == 'loss' for op in self.inner):
+            _radiation(c, cx + 13.4, cy - 13.4, 0.78)
+        if extra:
+            c.text(cx + 26, cy, extra, _COLORS['loss'].ink, size, align='left')
+        c.text(x, y + 15, caption, color.ink, size)
+
+
+def _show_phase(mode: str, angle: torch.Tensor) -> bool:
+    return mode == 'all' or mode == 'brief' and (angle.requires_grad or angle.item() != 0)
+
+
+def _optical_symbol(op: 'Operation', mode: str) -> _Symbol:
+    # Gate and channel modules themselves import the state plotting functions below.
+    from . import gate as g
+    from .channel import DisplacementChannel, OPA, PhotonLoss
+    from .operation import Delay
+
+    wires = tuple(op.wires)
+    if isinstance(op, g.Barrier):
+        return _Symbol('Barrier', wires, kind='barrier')
+    if isinstance(op, Delay):
+        bs = isinstance(op, g.DelayBS)
+        extras = tuple(_optical_symbol(child, mode) for child in op.gates[2 if bs else 1 :])
+        return _DelayLoop(
+            'BS' if bs else 'MZI',
+            wires,
+            _parameters(mode, θ=op.theta, φ=op.phi),
+            ntau=op.ntau,
+            inner=extras,
+        )
+    if isinstance(op, PhotonLoss):
+        return _Loss('Loss', wires, _parameters(mode, T=op.t))
+    if isinstance(op, DisplacementChannel):
+        return _Symbol('Dch', wires, _parameters(mode, amp=op.amplitude, φ=op.phase, T=op.t), 'loss')
+    if isinstance(op, (g.Squeezing, g.Squeezing2, g.Displacement, OPA)):
+        values = _parameters(mode, r=op.r)
+        if _show_phase(mode, op.theta):
+            values += _parameters(mode, θ=op.theta)
+        if isinstance(op, OPA):
+            return _Symbol('OPA', wires, values + _parameters(mode, dB=op.db), 'loss')
+        label = 'D' if isinstance(op, g.Displacement) else 'S2' if isinstance(op, g.Squeezing2) else 'S'
+        return _Symbol(label, wires, values, numbered=True)
+    if isinstance(op, g.PhaseShift):
+        return _Symbol('PS', wires, _parameters(mode, θ=-op.theta if op.inv_mode else op.theta), 'passive')
+    if isinstance(op, g.BeamSplitter):
+        label, phase = 'BS', 0
+        values = _parameters(mode, θ=op.theta)
+        if isinstance(op, g.MZI):
+            label, phase = ('MZI-PT', -1) if op.phi_first else ('MZI-TP', 1)
+            values += _parameters(mode, φ=op.phi)
+        elif isinstance(op, g.BeamSplitterSingle):
+            label += '-' + op.convention.upper()
+        elif isinstance(op, g.BeamSplitterTheta):
+            label += 'θ'
+            if mode == 'all':
+                values += _parameters(mode, φ=op.phi)
+        elif isinstance(op, g.BeamSplitterPhi):
+            label += 'φ'
+            values = (values if mode == 'all' else ()) + _parameters(mode, φ=op.phi)
+        elif _show_phase(mode, op.phi):
+            values += _parameters(mode, φ=op.phi)
+        return _Coupler(label, wires, values, phase=phase)
+    if isinstance(op, g.UAnyGate):
+        label = f'U{len(wires)}' if op.name in (None, 'uany', 'UAnyGate') else op.name
+        return _Symbol(label, wires, family='passive', numbered=True)
+    if isinstance(op, (g.QuadraticPhase, g.ControlledX, g.ControlledZ)):
+        label = 'QP' if isinstance(op, g.QuadraticPhase) else 'CX' if isinstance(op, g.ControlledX) else 'CZ'
+        return _Symbol(label, wires, _parameters(mode, s=op.s), numbered=True)
+    if isinstance(op, g.CubicPhase):
+        return _Symbol('CP', wires, _parameters(mode, γ=op.gamma), 'nonlinear')
+    if isinstance(op, (g.Kerr, g.CrossKerr)):
+        label = 'K' if isinstance(op, g.Kerr) else 'CK'
+        return _Symbol(label, wires, _parameters(mode, κ=op.kappa), 'nonlinear', numbered=True)
+    return _Symbol(op.name or type(op).__name__, wires, numbered=True)
 
 
 class DrawCircuit:
-    """Draw the photonic quantum circuit.
+    """Draw spatial modes or time bins using the common circuit layout.
 
     Args:
         circuit_name: The name of the circuit.
-        circuit_nmode: The number of modes in the circuit.
+        circuit_nmode: The number of modes in the drawing.
         circuit_operators: The operators of the circuit.
-        measurements: The measurements of the circuit.
+        measurements: The registered readouts.
     """
 
     def __init__(
-        self, circuit_name: str, circuit_nmode: int, circuit_operators: nn.Sequential, measurements: nn.ModuleList
+        self,
+        circuit_name: str | None,
+        circuit_nmode: int,
+        circuit_operators: nn.Sequential,
+        measurements: nn.ModuleList,
     ) -> None:
-        if circuit_name is None:
-            circuit_name = 'circuit'
-        nmode = circuit_nmode
-        name = circuit_name + '.svg'
-        self.draw_ = svgwrite.Drawing(name, profile='full')
-        self.draw_['height'] = f'{10.5 / 11 * nmode}cm'
-        self.nmode = nmode
-        self.name = name
+        self.name = (circuit_name or 'circuit') + '.svg'
+        self.nmode = circuit_nmode
         self.ops = circuit_operators
         self.mea = measurements
+        self.loops: tuple[tuple[int, ...], ...] = ()
+        self._step_ends: dict[int, tuple[int, ...]] = {}
 
+    @classmethod
+    def _from_circuit(
+        cls,
+        circuit: 'QumodeCircuit',
+        *,
+        filename: str | PathLike[str] | None,
+        unroll: bool,
+        nstep: int | None,
+        output: str | None,
+        show_params: bool | str,
+        fold: int | None,
+        scale: float,
+        ax: Axes | None,
+    ) -> 'DrawCircuit':
+        """Prepare and render the spatial circuit or its time bins."""
+        output = _resolve_output(output, filename, ax)
+        if unroll or nstep is not None:
+            drawing = cls._unrolled(circuit, 1 if nstep is None else nstep)
+        else:
+            drawing = cls(circuit.name, circuit.nmode, circuit.operators, circuit.measurements)
+        drawing.draw(output=output, show_params=show_params, fold=fold, scale=scale, ax=ax)
+        if filename is not None:
+            drawing.save(filename)
+        return drawing
+
+    @classmethod
+    def _unrolled(cls, circuit: 'QumodeCircuit', nstep: int) -> 'DrawCircuit':
+        """Use the execution wire map, without allocating a global state or running a forward pass."""
+        if isinstance(nstep, bool) or not isinstance(nstep, int) or nstep < 1:
+            raise ValueError('nstep must be a positive integer')
+        mapping = circuit._prepare_unroll_dict()
+        if not circuit._with_delay and nstep == 1:
+            return cls(circuit.name, circuit.nmode, circuit.operators, circuit.measurements)
+        outputs = circuit.tdm_output_wires(nstep).tolist()
+        nmode = circuit._nmode_tdm + (nstep - 1) * circuit.nmode
+        ops, measurements = nn.Sequential(), nn.ModuleList()
+        drawing = cls(circuit.name, nmode, ops, measurements)
+        for step, spatial in enumerate(outputs):
+            ops.extend(circuit._unroll_operators(spatial, nmode, step))
+            drawing._step_ends[len(ops)] = tuple(spatial)
+            for meter in circuit.measurements:
+                mapped = copy(meter)
+                mapped.nmode = nmode
+                mapped.wires = [spatial[w] for w in meter.wires]
+                measurements.append(mapped)
+        drawing.loops = tuple(tuple(loop) for group in mapping.values() for loop in group[:-1])
+        return drawing
+
+    @torch.no_grad()
     def draw(
         self,
         depth: list[int] | None = None,
         ops: nn.Sequential | None = None,
         measurements: nn.ModuleList | None = None,
+        *,
+        output: str = 'svg',
+        show_params: bool | str = 'brief',
+        fold: int | None = None,
+        scale: float = 1.0,
+        ax: Axes | None = None,
     ) -> None:
-        """Draw circuit."""
-        from .channel import DisplacementChannel, OPA, PhotonLoss
-        from .gate import (
-            Barrier,
-            BeamSplitter,
-            BeamSplitterSingle,
-            ControlledX,
-            ControlledZ,
-            CrossKerr,
-            CubicPhase,
-            Displacement,
-            Kerr,
-            MZI,
-            PhaseShift,
-            QuadraticPhase,
-            Squeezing,
-            Squeezing2,
-            UAnyGate,
-        )
-        from .measurement import Homodyne
-        from .operation import Delay
-
-        order_dic = defaultdict(list)  # 当key不存在时对应的value是[]
-        nmode = self.nmode
-        if depth is None:
-            depth = [0] * nmode  # record the depth of each mode
-        if ops is None:
-            ops = self.ops
-        if measurements is None:
-            measurements = self.mea
-        for op in ops:
-            if isinstance(op, BeamSplitter):
-                if isinstance(op, MZI):
-                    name = 'MZI-PT' if op.phi_first else 'MZI-TP'
-                elif isinstance(op, BeamSplitterSingle):
-                    name = 'BS-' + op.convention.upper()
-                else:
-                    name = 'BS'
-                theta = op.theta.item()
-                try:
-                    phi = op.phi.item()
-                except Exception:
-                    phi = None
-                order = max(depth[op.wires[0]], depth[op.wires[1]])
-                self.draw_bs(name, order, op.wires, theta, phi)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = depth[i] + 1
-                bs_depth = [depth[op.wires[0]], depth[op.wires[1]]][:]
-                depth[op.wires[0]] = max(bs_depth)  ## BS 经过后相同线路深度
-                depth[op.wires[1]] = max(bs_depth)
-            elif isinstance(op, PhaseShift):
-                name_ = 'PS'
-                theta = op.theta.item()
-                order = depth[op.wires[0]]
-                self.draw_ps(order, op.wires, theta, name_)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = depth[i] + 1
-            elif isinstance(op, (UAnyGate, Squeezing2)):
-                order = max(depth[min(op.wires) : max(op.wires) + 1])
-                if isinstance(op, UAnyGate):
-                    name_ = 'U'
-                    self.draw_any(order, op.wires, name_)
-                else:
-                    name_ = 'S2'
-                    para_dic = {'r': op.r.item(), 'θ': op.theta.item()}
-                    self.draw_sq(order, op.wires, para_dic, name_)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = order + 1
-            elif isinstance(op, (Squeezing, Displacement, OPA)):
-                para_dic = {'r': op.r.item(), 'θ': op.theta.item()}
-                order = depth[op.wires[0]]
-                name_ = 'S' if isinstance(op, Squeezing) else 'D'
-                if isinstance(op, OPA):
-                    name_ = 'OPA'
-                    para_dic['dB'] = op.db.item()
-                self.draw_sq(order, op.wires, para_dic, name=name_)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = depth[i] + 1
-            elif isinstance(op, DisplacementChannel):
-                order = depth[op.wires[0]]
-                self.draw_sq(
-                    order,
-                    op.wires,
-                    {'amp': op.amplitude.item(), 'φ': op.phase.item(), 't': op.t.item()},
-                    name='Dch',
-                )
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] += 1
-            elif isinstance(op, Delay):
-                order = depth[op.wires[0]]
-                inputs = [op.ntau, op.theta.item(), op.phi.item()]
-                self.draw_delay(order, op.wires, inputs=inputs)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = depth[i] + 1
-            elif isinstance(op, PhotonLoss):
-                order = depth[op.wires[0]]
-                t = op.t.item()
-                self.draw_loss(order, op.wires, t)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = depth[i] + 1
-            elif isinstance(op, Barrier):
-                wires = op.wires
-                order = int(max(np.array(depth)[wires]))
-                self.barrier(order=order, wires=wires)
-                for i in wires:
-                    depth[i] = order
-            elif isinstance(op, (QuadraticPhase, ControlledX, ControlledZ, CubicPhase, Kerr, CrossKerr)):
-                if isinstance(op, (QuadraticPhase, CubicPhase, Kerr)):
-                    order = depth[op.wires[0]]
-                    if isinstance(op, QuadraticPhase):
-                        para_dic = {'s': op.s.item()}
-                        name_ = 'QP'
-                    elif isinstance(op, CubicPhase):
-                        para_dic = {'γ': op.gamma.item()}
-                        name_ = 'CP'
-                    elif isinstance(op, Kerr):
-                        para_dic = {'κ': op.kappa.item()}
-                        name_ = 'K'
-                elif isinstance(op, (ControlledX, ControlledZ, CrossKerr)):
-                    order = max(depth[min(op.wires) : max(op.wires) + 1])
-                    if isinstance(op, ControlledX):
-                        para_dic = {'s': op.s.item()}
-                        name_ = 'CX'
-                    elif isinstance(op, ControlledZ):
-                        para_dic = {'s': op.s.item()}
-                        name_ = 'CZ'
-                    elif isinstance(op, CrossKerr):
-                        para_dic = {'κ': op.kappa.item()}
-                        name_ = 'CK'
-                self.draw_sq(order, op.wires, para_dic, name=name_)
-                order_dic[order] = order_dic[order] + op.wires
-                for i in op.wires:
-                    depth[i] = order + 1
-
-        if len(measurements) > 0:
-            for mea in measurements:
-                if isinstance(mea, Homodyne):
-                    name_ = 'M'
-                    phi = mea.phi.detach()
-                    for i in mea.wires:
-                        order = depth[i]
-                        self.draw_homodyne(order, i, phi.item(), name_)
-                        order_dic[order] = order_dic[order] + [i]
-                        depth[i] = depth[i] + 1
-        for key, value in order_dic.items():
-            op_line = value  ## here lines represent for no operation
-            line_wires = [i for i in range(nmode) if i not in op_line]
-            if len(line_wires) > 0:
-                self.draw_lines(key, line_wires)
-        self.draw_mode_num()  ## mode draw numbers
-        self.order_dic = order_dic
-        self.depth = depth
-        wid = 3 * (90 * (max(self.depth)) + 40) / 100
-        self.draw_['width'] = f'{wid}cm'
+        """Populate the drawing in the original mode order."""
+        mode = _parameter_mode(show_params)
+        ops = self.ops if ops is None else ops
+        measurements = self.mea if measurements is None else measurements
+        order = list(range(self.nmode))
+        gates = []
+        for i, op in enumerate(ops, 1):
+            gates.append(_optical_symbol(op, mode))
+            if i in self._step_ends:
+                gates.append(_Symbol('Step', self._step_ends[i], kind='step'))
+        meters = [
+            _Symbol('HD', (w,), _parameters(mode, φ=m.phi), 'read', 'meter') for m in measurements for w in m.wires
+        ]
+        layout = _Layout(order, 'u' if self.loops else 'm', gates, meters, depth=depth, loops=self.loops)
+        self.depth = layout.depth
+        self.order_dic = {j: [w for gate in col for w in gate.wires] for j, col in enumerate(layout.columns)}
+        self.draw_ = _render(layout, output, fold, scale, ax, self.name)
 
     def save(self, filename: str | PathLike[str]) -> None:
-        """Save the circuit as svg."""
-        self.draw_.saveas(filename)
-
-    def draw_mode_num(self) -> None:
-        nmode = self.nmode
-        for i in range(nmode):
-            self.draw_.add(self.draw_.text(str(i), insert=(25, i * 30 + 30), font_size=12))
-
-    def draw_bs(self, name: str, order: int, wires: list[int], theta: float, phi: float | None = None) -> None:
-        """Draw beamsplitter."""
-        x = 90 * order + 40
-        wires = sorted(wires)
-        y_up = wires[0]
-        y_down = wires[1]
-        y_delta = abs(y_down - y_up)
-        shift = -10
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[
-                    (x, y_up * 30 + 30),
-                    (x + 30 + shift, y_up * 30 + 30),  # need shift
-                    (x + 60 + shift, y_up * 30 + 30 + 30 * y_delta),
-                    (x + 90, y_up * 30 + 30 + 30 * y_delta),
-                ],
-                fill='none',
-                stroke='black',
-                stroke_width=2,
-            )
-        )
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[
-                    (x, y_up * 30 + 30 + 30 * y_delta),
-                    (x + 30 + shift, y_up * 30 + 30 + 30 * y_delta),
-                    (x + 60 + shift, y_up * 30 + 30),
-                    (x + 90, y_up * 30 + 30),
-                ],
-                fill='none',
-                stroke='black',
-                stroke_width=2,
-            )
-        )
-        self.draw_.add(
-            self.draw_.text(name, insert=(x + 40 - (len(name) - 2) * 3 + shift, y_up * 30 + 25), font_size=9)
-        )
-        self.draw_.add(
-            self.draw_.text(
-                'θ=' + str(np.round(theta, 3)), insert=(x + 55 + shift, y_up * 30 + 30 + 20 - 6), font_size=7
-            )
-        )
-        if phi is not None:
-            self.draw_.add(
-                self.draw_.text(
-                    'ϕ=' + str(np.round(phi, 3)), insert=(x + 55 + shift, y_up * 30 + 30 + 26 - 6), font_size=7
-                )
-            )
-
-    def draw_ps(self, order: int, wires: list[int], theta: float = 0, name: str | None = None) -> None:
-        """Draw phaseshift (rotation) gate."""
-        fill_c = info_dic[name][0]
-        shift = info_dic[name][1]
-        x = 90 * order + 40
-        y_up = wires[0]
-        # y_down = wires[1]
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[(x, y_up * 30 + 30), (x + 90, y_up * 30 + 30)], fill='none', stroke='black', stroke_width=2
-            )
-        )
-        self.draw_.add(
-            self.draw_.rect(
-                insert=(x + 42.5, y_up * 30 + 25),
-                size=(6, 12),
-                rx=0,
-                ry=0,
-                fill=fill_c,
-                stroke='black',
-                stroke_width=1.5,
-            )
-        )
-
-        self.draw_.add(self.draw_.text(name, insert=(x + 40 + shift, y_up * 30 + 20), font_size=9))
-        self.draw_.add(self.draw_.text('θ=' + str(np.round(theta, 3)), insert=(x + 55, y_up * 30 + 20), font_size=7))
-
-    def draw_homodyne(self, order: int, wire: int, phi: float, name: str | None = None) -> None:
-        """Draw homodyne measurement."""
-        fill_c = 'black'
-        shift = 5
-        x = 90 * order + 40
-        y_up = wire
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[(x, y_up * 30 + 30), (x + 90, y_up * 30 + 30)], fill='none', stroke='black', stroke_width=2
-            )
-        )
-        self.draw_.add(
-            self.draw_.rect(
-                insert=(x + 42.5, y_up * 30 + 25),
-                size=(14, 14),
-                rx=0,
-                ry=0,
-                fill=fill_c,
-                stroke='black',
-                stroke_width=1.5,
-            )
-        )
-        self.draw_.add(self.draw_.text(name, insert=(x + 40 + shift, y_up * 30 + 20), font_size=9))
-        arc_radius = 6
-        arc_center_x = x + 42.5 + 14 / 2
-        arc_center_y = y_up * 30 + 25 + 14 / 2
-        start_x = arc_center_x - arc_radius
-        start_y = arc_center_y + 3
-        end_x = arc_center_x + arc_radius
-        end_y = arc_center_y + 3
-        arc_path = f'M {start_x} {start_y} A {arc_radius} {arc_radius} 0 0 1 {end_x} {end_y}'
-        self.draw_.add(self.draw_.path(d=arc_path, stroke='white', fill='none', stroke_width=1.5))
-        line_start_x = arc_center_x
-        line_start_y = arc_center_y + 3
-        line_end_x = arc_center_x
-        line_end_y = arc_center_y - arc_radius
-        line_path = f'M {line_start_x} {line_start_y} L {line_end_x} {line_end_y}'
-        rotation = 45
-        self.draw_.add(
-            self.draw_.path(
-                d=line_path,
-                stroke='white',
-                fill='none',
-                stroke_width=1.5,
-                transform=f'rotate({rotation} {arc_center_x} {arc_center_y})',
-            )
-        )
-        self.draw_.add(self.draw_.text('φ=' + str(np.round(phi, 3)), insert=(x + 55, y_up * 30 + 20), font_size=7))
-
-    def draw_sq(self, order: int, wires: list[int], para_dic: dict[str, float], name: str | None = None) -> None:
-        """Draw squeezing gate, displacement gate."""
-        x = 90 * order + 40
-        wires = sorted(wires)
-        y_up = wires[0]
-        for i in range(len(wires)):
-            wire_i = wires[i]
-            self.draw_.add(
-                self.draw_.polyline(
-                    points=[(x, wire_i * 30 + 30), (x + 90, wire_i * 30 + 30)],
-                    fill='none',
-                    stroke='black',
-                    stroke_width=2,
-                )
-            )
-        fill_c = info_dic[name][0]  # squeezing gate or displacement gate
-        shift = info_dic[name][1]
-
-        if len(wires) == 1:
-            height = 12
-        if len(wires) == 2:
-            height = 12 * 3 + 3
-
-        self.draw_.add(
-            self.draw_.rect(
-                insert=(x + 42.5, y_up * 30 + 25),
-                size=(10, height),
-                rx=0,
-                ry=0,
-                fill=fill_c,
-                stroke='black',
-                stroke_width=1.5,
-            )
-        )
-        self.draw_.add(self.draw_.text(name, insert=(x + 40 + shift, y_up * 30 + 20), font_size=9))
-
-        parameter_y = y_up * 30 + 18 - 6 * max(0, len(para_dic) - 2)
-        for k, key in enumerate(para_dic):
-            self.draw_.add(
-                self.draw_.text(
-                    key + '=' + str(np.round(para_dic[key], 3)), insert=(x + 55, parameter_y + 6 * k), font_size=7
-                )
-            )
-
-    def draw_delay(self, order: int, wires: list[int], inputs: list[float] | None = None) -> None:
-        """Draw delay loop."""
-        x = 90 * order + 40
-        y_up = wires[0]
-        for i in range(len(wires)):
-            wire_i = wires[i]
-            self.draw_.add(
-                self.draw_.polyline(
-                    points=[(x, wire_i * 30 + 30), (x + 90, wire_i * 30 + 30)],
-                    fill='none',
-                    stroke='black',
-                    stroke_width=2,
-                )
-            )
-        self.draw_.add(
-            self.draw_.circle(center=(x + 46, y_up * 30 + 25 - 4), r=9, stroke='black', fill='white', stroke_width=1.2)
-        )
-        self.draw_.add(self.draw_.text('N=' + str(inputs[0]), insert=(x + 40, y_up * 30 + 18), font_size=5))
-        self.draw_.add(
-            self.draw_.text('θ=' + str(np.round(inputs[1], 2)), insert=(x + 58, y_up * 30 + 18), font_size=6)
-        )
-        self.draw_.add(
-            self.draw_.text('ϕ=' + str(np.round(inputs[2], 2)), insert=(x + 58, y_up * 30 + 24), font_size=6)
-        )
-
-    def draw_loss(self, order: int, wires: list[int], t: float) -> None:
-        """Draw loss gate."""
-        x = 90 * order + 40
-        y_up = wires[0]
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[(x, y_up * 30 + 30), (x + 90, y_up * 30 + 30)], fill='none', stroke='black', stroke_width=2
-            )
-        )
-
-        start = (x + 18, y_up * 30 + 23)
-        end = (x + 38, y_up * 30 + 23)
-        num_waves = 4
-        wave_amplitude = [1.5] * 3 + [3] * 2 + [1.5] * 3
-        wave_length = (end[0] - start[0]) / num_waves
-        path_d = f'M {start[0]},{start[1]} '
-        for i in range(num_waves * 2):
-            x = start[0] + i * wave_length / 2
-            y = start[1] + (-1) ** i * wave_amplitude[i]
-            path_d += f'L {x},{y} '
-        path_d += f'L {end[0]},{end[1]}'
-        path_d += f'L {end[0] + 12},{end[1]}'
-        path = self.draw_.path(d=path_d, fill='none', stroke='gray', stroke_width=2)
-        arrow_marker = self.draw_.marker(insert=(3.5, 1.8), size=(10, 5), orient='auto')
-        arrow_marker.add(self.draw_.path(d='M 0 0 L 5 1.5 L 0 4 Z', fill='gray'))
-        self.draw_.defs.add(arrow_marker)
-        path.set_markers((None, None, arrow_marker))
-        path.rotate(angle=-45, center=(x + 10, y_up * 30 + 18))
-        self.draw_.add(path)
-        self.draw_.add(self.draw_.text('T=' + str(np.round(t, 3)), insert=(x - 14, y_up * 30 + 25), font_size=7))
-
-    def draw_any(self, order: int, wires: list[int], name: str, para_dict: dict[str, float] | None = None) -> None:
-        """Draw arbitrary unitary gate."""
-        fill_c = info_dic[name][0]
-        # shift= info_dic[name][1]
-        x = 90 * order + 40
-        wires = sorted(wires)
-        y_up = wires[0]
-        h = (int(len(wires)) - 1) * 30 + 20
-        width = 50
-        for k in wires:
-            self.draw_.add(
-                self.draw_.polyline(
-                    points=[(x, k * 30 + 30), (x + 20, k * 30 + 30)], fill='none', stroke='black', stroke_width=2
-                )
-            )
-
-            self.draw_.add(
-                self.draw_.polyline(
-                    points=[(x + 70, k * 30 + 30), (x + 90, k * 30 + 30)], fill='none', stroke='black', stroke_width=2
-                )
-            )
-
-        self.draw_.add(
-            self.draw_.rect(
-                insert=(x + 20, y_up * 30 + 20),
-                size=(width, h),
-                rx=0,
-                ry=0,
-                fill=fill_c,
-                stroke='black',
-                stroke_width=2,
-            )
-        )
-        self.draw_.add(self.draw_.text(name, insert=((x + 2 * (10 + width) / 3), y_up * 30 + 15 + h / 2), font_size=10))
-        if para_dict is not None:
-            for i, key in enumerate(para_dict):
-                self.draw_.add(
-                    self.draw_.text(
-                        key + '=' + str(np.round(para_dict[key], 3)),
-                        insert=((x + 2 * (10 + width) / 3 - 2), y_up * 30 + 15 + h / 2 + 8 * (i + 1)),
-                        font_size=7,
-                    )
-                )
-
-    def draw_lines(self, order: int, wires: list[int]) -> None:
-        """Act nothing."""
-        x = 90 * order + 40
-        for k in wires:
-            self.draw_.add(
-                self.draw_.polyline(
-                    points=[(x, k * 30 + 30), (x + 90, k * 30 + 30)], fill='none', stroke='black', stroke_width=2
-                )
-            )
-
-    def barrier(self, order: int, wires: list[int], cl: str = 'black') -> None:
-        x = 90 * order + 40
-        y_min = 15
-        y_max = self.nmode * 30 + 25
-        y_up = wires[0] * (y_max - y_min) / self.nmode + y_min
-        y_down = (1 + wires[-1]) * (y_max - y_min) / self.nmode + y_min
-        self.draw_.add(
-            self.draw_.polyline(
-                points=[(x, y_up), (x, y_down)], fill='none', stroke_dasharray='5,5', stroke=cl, stroke_width=2
-            )
-        )
+        """Save the most recent drawing."""
+        _save(self.draw_, filename)
 
 
 class DrawClements:

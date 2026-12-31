@@ -2304,7 +2304,7 @@ class Rxy(ParametricDoubleGate):
 
         \newcommand{\th}{\frac{\theta}{2}}
 
-        R_{xy}(\theta) = \exp\left(-i \th X{\otimes}Y\right) =
+        R_{xy}(\theta) = \exp\left[-i\frac{\theta}{4}(X{\otimes}X + Y{\otimes}Y)\right] =
             \begin{pmatrix}
                 1 & 0                      & 0                      & 0 \\
                 0 & \cos\left(\th\right)   & -i\sin\left(\th\right) & 0 \\

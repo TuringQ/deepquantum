@@ -9,8 +9,6 @@ dependencies = [
     'torch>=2.4.0',
     'numpy',
     'matplotlib',
-    'qiskit',
-    'pylatexenc',
     'scipy',
     'sympy',
     'svgwrite',
