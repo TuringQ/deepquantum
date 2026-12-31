@@ -613,17 +613,23 @@ class TestPhaseSpace:
                 torch.testing.assert_close(values, gaussian(grid, center, s**2), atol=1e-14 / s, rtol=0)
 
     @pytest.mark.parametrize('photonic_units', [UNITS[1]], indirect=True, ids=['hbar2'])
-    def test_large_odd_cat_wigner_gradient(self):
-        r = torch.tensor(6.75, dtype=torch.float32, requires_grad=True)
+    @pytest.mark.parametrize('radius', [6.5, 6.75, 7.35])
+    def test_large_odd_cat_wigner_gradient(self, torch_device, radius):
+        r = torch.tensor(radius, dtype=torch.float32, requires_grad=True)
         cir = dq.QumodeCircuit(1, 'vac', backend='bargmann')
         cir.cat(0, r, 0.0, p=1)
         native = cir.float()()
         for state in (dqp.CatState(r, r.new_zeros(()), p=1), native.to_bosonic()):
-            values = state.wigner(0, 1, 1, 5, plot=False, normalize=False)
+            if torch_device == 'mps' and radius > 6.5:
+                with pytest.raises(ValueError, match='precision'):
+                    state.to(torch_device, torch.float32)
+                continue
+            state.to(torch_device, torch.float32)
+            values = state.wigner(0, 1, 1, 5, plot=False, normalize=False).cpu()
             assert values.isfinite().all()
             torch.testing.assert_close(values[0, 2, 2], r.new_tensor(-1 / (2 * PI)))
             # At x=0, p=1/2 the interference fringe is -exp(-1/8) cos(r)/(2 pi)
-            # up to the overlap of the two coherent peaks (below 3e-40).
+            # up to the overlap of the two coherent peaks (below 3e-37).
             grad = torch.autograd.grad(values[0, 2, 3], r)[0]
             torch.testing.assert_close(grad, math.exp(-0.125) * r.sin() / (2 * PI), rtol=1e-5, atol=0)
 

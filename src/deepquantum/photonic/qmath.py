@@ -1049,12 +1049,17 @@ def fock_to_wigner(
 
 def _weighted_exp(weight: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     """Cancel a small coherence against its complex displacement before exponentiating."""
-    # A zero weight can have a nonzero derivative. Keep it outside the log
-    # and avoid 0 * inf when the unweighted Gaussian itself overflows.
-    zero = weight == 0
-    power = torch.where(zero, 1, weight + 0j).log() + exponent
-    overflow = zero & (power.real >= math.log(torch.finfo(power.real.dtype).max))
-    return torch.where(zero, weight, 1) * power.masked_fill(overflow, -torch.inf).exp()
+    # Multiply in two steps to avoid overflowing the unweighted Gaussian.
+    # This also preserves derivatives at zero weight without taking its logarithm.
+    exponent = exponent.to(torch.promote_types(weight.real.dtype, exponent.dtype))
+    overflow = (weight == 0) & (exponent.real >= math.log(torch.finfo(exponent.real.dtype).max))
+    exponent = exponent.masked_fill(overflow, -torch.inf)
+    # MPS flushes subnormal weights to zero. The surviving coherences fit
+    # in one exponential, avoiding an extra rounding of the interference term.
+    if weight.device.type == 'mps':
+        return weight * exponent.exp()
+    factor = (0.5 * exponent).exp()
+    return weight * factor * factor
 
 
 def cv_to_wigner(

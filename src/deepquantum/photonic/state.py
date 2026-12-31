@@ -1298,11 +1298,18 @@ class BosonicState(nn.Module):
 
     def _apply(self, fn: Any) -> 'BosonicState':
         # Keep buffer order stable when a subclass registers additional grid settings.
-        tensors = {'mean': self.mean, 'weight': self.weight}
+        tensors = apply_complex_fix(fn, {'mean': self.mean, 'weight': self.weight})
+        # A float32 move must not undo the extra precision of small coherences.
+        target = tensors['weight']
+        if self.weight.real.dtype == torch.double and target.dtype == torch.cfloat:
+            with _validation_values(self.weight) as (weight, _):
+                if ((weight != 0) & (weight.abs() < torch.finfo(torch.float32).tiny)).any():
+                    if target.device.type == 'mps':
+                        raise ValueError('Small Bosonic coherences require double precision.')
+                    tensors['weight'] = self.weight.to(target.device)
         self.mean = self.weight = None
         try:
             super()._apply(fn)
-            tensors = apply_complex_fix(fn, tensors)
         finally:
             self._buffers.update(tensors)
         return self
@@ -1476,7 +1483,7 @@ class CatState(BosonicState):
             if (
                 intensity.dtype == torch.float32
                 and intensity.device.type != 'mps'
-                and (values < torch.finfo(intensity.dtype).tiny).any()
+                and (values < 2 * torch.finfo(intensity.dtype).tiny).any()
             ):
                 overlap = (-2 * intensity.double()).exp()
         with _validation_values(overlap) as (values, _):
