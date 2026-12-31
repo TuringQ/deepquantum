@@ -583,6 +583,17 @@ class TestGridStates:
 
 
 class TestPhaseSpace:
+    @pytest.mark.parametrize('den_mat', [False, True])
+    def test_fock_wigner_parity_gradient(self, den_mat, monkeypatch):
+        monkeypatch.setattr(plt, 'show', lambda: plt.close())
+        theta = double(0.3, True)
+        state = dq.FockState([(theta.cos(), [0]), (theta.sin(), [1])], cutoff=3, basis=False, den_mat=den_mat)
+        for plot in (False, True):
+            parity = state.wigner(0, 2, 2, 5, plot=plot)[0, 2, 2]
+            torch.testing.assert_close(parity, (2 * theta).cos() / (2 * PI * vacuum_std() ** 2))
+            grad = torch.autograd.grad(parity, theta, retain_graph=not plot)[0]
+            torch.testing.assert_close(grad, -(2 * theta).sin() / (PI * vacuum_std() ** 2))
+
     @gaussian_cases
     def test_vacuum_and_coherent_state(self, den_mat):
         s = vacuum_std()

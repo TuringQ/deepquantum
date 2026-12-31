@@ -865,7 +865,7 @@ def plot_wigner(wigner: torch.Tensor, xvec: torch.Tensor, pvec: torch.Tensor, k:
     grid_x, grid_y = torch.meshgrid(xvec, pvec, indexing='ij')
     x = grid_x.cpu()
     y = grid_y.cpu()
-    z = wigner[k].cpu()
+    z = wigner[k].detach().cpu()
     fig = plt.figure(figsize=(16, 8))
     ax1 = fig.add_subplot(1, 2, 1)
     ax1.set_xlabel('Quadrature x')

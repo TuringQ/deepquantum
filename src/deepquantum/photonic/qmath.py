@@ -1002,28 +1002,26 @@ def fock_to_wigner(
     xlist, plist = torch.meshgrid(xvec, pvec, indexing='ij')
     # alpha = (sqrt(2) * kappa / sqrt(hbar)) * (q + i p) / sqrt(2)
     alpha = coef**0.5 * (xlist + 1.0j * plist) / 2**0.5
-    w_list = xlist.new_zeros(cutoff, xlist.shape[-2], xlist.shape[-1]) * 1j
-    w_00 = coef * torch.exp(-2 * abs(alpha) ** 2) / torch.pi
-    w_list[0] = w_00
+    # Replace whole basis functions, leaving earlier rows intact for the density-matrix adjoint.
+    w_list = [(coef * torch.exp(-2 * abs(alpha) ** 2) / torch.pi).to(alpha.dtype)]
     w = reduced_dm[:, 0, 0].reshape(-1, 1, 1) * w_list[0]
     # First row: W_{0i}
     for i in range(1, cutoff):
         # For numerical stability, it is recommended to use cutoff < 80
-        w_list[i] = 2 * alpha * w_list[i - 1] / rho.new_tensor(i).sqrt()
+        w_list.append(2 * alpha * w_list[i - 1] / i**0.5)
         w += 2 * (reduced_dm[:, 0, i].reshape(-1, 1, 1) * w_list[i]).real
     # Remaining rows: W_{ij}, i ≥ 1
     for i in range(1, cutoff):
         # Diagonal element W_{ii}
         sqrt_i = i**0.5
-        temp = w_list[i].clone()
+        temp = w_list[i]
         w_list[i] = (2 * alpha.conj() * temp - sqrt_i * w_list[i - 1]) / sqrt_i
         w += reduced_dm[:, i, i].reshape(-1, 1, 1) * w_list[i]
         # Off-diagonal elements W_{ij}, j > i
         for j in range(i + 1, cutoff):
             sqrt_j = j**0.5
             temp2 = (2 * alpha * w_list[j - 1] - sqrt_i * temp) / sqrt_j
-            temp = w_list[j].clone()
-            w_list[j] = temp2
+            temp, w_list[j] = w_list[j], temp2
             w += 2 * (reduced_dm[:, i, j].reshape(-1, 1, 1) * w_list[j]).real
     if plot:
         plot_wigner(w.real, xvec, pvec, k)
