@@ -1047,6 +1047,16 @@ def fock_to_wigner(
     return w.real
 
 
+def _weighted_exp(weight: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
+    """Cancel a small coherence against its complex displacement before exponentiating."""
+    # A zero weight can have a nonzero derivative. Keep it outside the log
+    # and avoid 0 * inf when the unweighted Gaussian itself overflows.
+    zero = weight == 0
+    power = torch.where(zero, 1, weight + 0j).log() + exponent
+    overflow = zero & (power.real >= math.log(torch.finfo(power.real.dtype).max))
+    return torch.where(zero, weight, 1) * power.masked_fill(overflow, -torch.inf).exp()
+
+
 def cv_to_wigner(
     state: list,
     wire: int,
@@ -1096,13 +1106,12 @@ def cv_to_wigner(
     mean = mean[..., idx, :] + 0j  # for Gaussian state
     gauss_b = MultivariateNormal(mean.squeeze(-1).real, cov)  # mean shape: (batch, ncomb, 2)
     prob_g = gauss_b.log_prob(coords2).exp()  # (npoints, batch, ncomb)
-    exp_real = torch.exp(mean.imag.mT @ torch.linalg.solve(cov, mean.imag) / 2).squeeze(-2, -1)  # (batch, ncomb)
-    # (batch, npoints, ncomb)
-    exp_imag = torch.exp(
-        (coords3 - mean.real.unsqueeze(1)).mT @ torch.linalg.solve(cov, mean.imag).unsqueeze(1) * 1j
-    ).squeeze(-2, -1)
-    wigner_vals = exp_real.unsqueeze(-2) * prob_g.permute(1, 0, 2) * exp_imag * weight.unsqueeze(-2)
-    wigner_vals = wigner_vals.sum(dim=2).reshape(-1, len(xvec), len(pvec)).real
+    direction = torch.linalg.solve(cov, mean.imag)
+    shift = (mean.imag.mT @ direction).squeeze(-2, -1) / 2
+    amplitude = _weighted_exp(weight, shift)
+    phase = ((coords3 - mean.real.unsqueeze(1)).mT @ direction.unsqueeze(1)).squeeze(-2, -1)
+    wigner_vals = prob_g.permute(1, 0, 2) * _times_i(phase).exp() * amplitude.unsqueeze(-2)
+    wigner_vals = wigner_vals.sum(dim=2).reshape(-1, len(xvec), len(pvec)).real.to(cov.dtype)
     if normalize:
         # normalize the wigner function
         dx = xvec[1] - xvec[0]

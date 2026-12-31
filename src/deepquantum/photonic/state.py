@@ -48,6 +48,7 @@ from .moments import (
 )
 from .qmath import (
     _phase_grid,
+    _weighted_exp,
     _wigner_grid,
     align_shape,
     cv_to_wigner,
@@ -637,14 +638,23 @@ class BargmannState(nn.Module):
         """Convert a finite Gaussian sum to Bosonic components, preserving its trace.
 
         A ket with K Gaussian terms gives K squared components including the coherences.
-        Individual weights and displacements may be complex. Each covariance must be real
+        Individual weights and displacements may be complex. Subnormal single-precision
+        coherences use double precision on devices that support it. Each covariance must be real
         and positive definite. Kernels with auxiliary derivatives, including a general
         photon-counted state, have no such termwise conversion.
         """
         if self.polyexp.naux:
             raise ValueError('Cannot convert auxiliary derivatives to a finite sum of Gaussian components.')
         density, scale = self._density_terms()
-        generating = _moment_generating(density, list(range(self.nmode)), scale)
+        positions = list(range(self.nmode))
+        generating = _moment_generating(density, positions, scale)
+        # A tiny coherence can have a Wigner adjoint larger than float32. Widen before
+        # exponentiation so that the derivative reaches the original kernel in range.
+        weight = generating.coeff_c
+        if self.dtype == torch.cfloat and self.device.type != 'mps':
+            tiny = (weight.abs() < torch.finfo(torch.float32).tiny) & (density.coeff_c != 0)
+            if bool(tiny.any()):
+                weight = _moment_generating(density.to(dtype=torch.cdouble), positions, scale).coeff_c
         # Sources are ordered (creation, annihilation). Keep complex displacements
         # for each coherence. Normal ordering removes the vacuum covariance.
         identity = torch.eye(self.nmode, device=self.device, dtype=self.dtype)
@@ -655,7 +665,6 @@ class BargmannState(nn.Module):
             transform @ generating.mat_a @ transform.mT
             + torch.eye(2 * self.nmode, device=self.device, dtype=self.dtype)
         )
-        weight = generating.coeff_c
         if not bool(torch.isfinite(weight).all() & torch.isfinite(mean).all()):
             raise ValueError('Bosonic components must be finite. Check the input kernel and precision.')
         if bool(((weight == 0) & (density.coeff_c != 0)).any()):
@@ -1403,16 +1412,9 @@ class BosonicState(nn.Module):
         cov = cov[..., 0, 0].unsqueeze(1)
         mean = mean[..., 0, 0].unsqueeze(1)
         prefactor = 1 / (torch.sqrt(2 * torch.pi * cov))  # (batch, 1, ncomb)
-        # Keep nonzero weights in log space for complex means. A zero weight can still have
-        # a nonzero derivative, so multiply it outside the exponential and never take log(0).
         coeff = self.weight.unsqueeze(1) * prefactor
-        zero = coeff == 0
-        log_coeff = torch.where(zero, 1, coeff).log()
-        exponent = log_coeff - 0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
-        # A complex mean can make the unweighted Gaussian overflow after its weight underflows.
-        overflow = zero & (exponent.real >= math.log(torch.finfo(cov.dtype).max))
-        gaussian = exponent.masked_fill(overflow, -torch.inf).exp()
-        marginal_vals = (torch.where(zero, coeff, 1) * gaussian).sum(2).real
+        exponent = -0.5 * (xvec.reshape(-1, 1) - mean) ** 2 / cov
+        marginal_vals = _weighted_exp(coeff, exponent).sum(2).real.to(cov.dtype)
         if plot:
             plot_marginal(marginal_vals, xvec, k)
         return marginal_vals
@@ -1438,7 +1440,8 @@ def _cat_overlap(intensity: torch.Tensor, p: torch.Tensor) -> tuple[torch.Tensor
 class CatState(BosonicState):
     r"""Single-mode cat state.
 
-    The cat state is a superposition of coherent states.
+    The cat state is a superposition of coherent states. Very small single-precision
+    coherences use double-precision weights where available to retain their gradients.
 
     See https://arxiv.org/abs/2103.05530 Section IV B.
 
@@ -1466,7 +1469,19 @@ class CatState(BosonicState):
         axis = alpha + 0j
         means = torch.stack([axis, -axis, cross, -cross]) * (dqp.hbar**0.5 / dqp.kappa)
 
-        phase, overlap, norm = _cat_overlap(alpha.square().sum(0), p)
+        intensity = alpha.square().sum(0)
+        phase, overlap, norm = _cat_overlap(intensity, p)
+        # The Wigner derivative with respect to the overlap can exceed float32.
+        with _validation_values(overlap) as (values, _):
+            if (
+                intensity.dtype == torch.float32
+                and intensity.device.type != 'mps'
+                and (values < torch.finfo(intensity.dtype).tiny).any()
+            ):
+                overlap = (-2 * intensity.double()).exp()
+        with _validation_values(overlap) as (values, _):
+            if (values == 0).any():
+                raise ValueError('A cat coherence underflowed. Use higher precision.')
         # Each diagonal term and its interference partner contribute 1/2 to the real trace.
         interference = 0.5 * overlap * phase / norm + 0j
         diagonal = 0.5 - interference.real + 0j
