@@ -101,8 +101,6 @@ class Layout:
         self.prefix = prefix
         self.row = {wire: i for i, wire in enumerate(order)}
         self.loops = loops
-        # Slot zero couples at t, so its next turn is one whole loop later.
-        self.next_use = {w: (i or len(loop)) for loop in loops for i, w in enumerate(loop)}
         self.columns: list[list[Symbol]] = []
         self.steps: list[_Step] = []
         self.active: dict[int, tuple[int, int]] = {}
@@ -241,8 +239,6 @@ class Layout:
                 lines.append(' ' * (gutter + digits + 3) + labels.rstrip())
             for i, wire in enumerate(self.order):
                 line = ''.join(col[i] for col in columns[a:b]) or '──'
-                if b == len(columns) and len(self.steps) == 1 and wire in self.next_use:
-                    line += ' ' + time_label(self.next_use[wire])
                 prefix = brackets.get(wire, '').rjust(gutter)
                 lines.append(f'{prefix}{self.prefix}{wire:<{digits}}: {line}')
         return '\n'.join(lines)

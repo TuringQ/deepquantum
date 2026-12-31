@@ -235,7 +235,7 @@ def test_photonic_parameters_distinguish_fixed_and_trainable_phases():
     assert 'φ=' not in p.draw(output='svg', show_params=False).tostring()
 
 
-def test_tdm_layout_matches_global_wires_and_next_couplings(monkeypatch):
+def test_tdm_layout_matches_global_wires_and_loop_periods(monkeypatch):
     p = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     p.bs([0, 1], [pi / 4, 0])
     p.delay(0, 2, [pi / 6, pi / 3], loop_gates=[dqp.PhotonLoss(0.8, convention='t')])
@@ -251,25 +251,22 @@ def test_tdm_layout_matches_global_wires_and_next_couplings(monkeypatch):
     assert _ops(single) == _ops(p.draw(output='svg', nstep=1))
     assert _unrolled_labels(single) == list(range(7))
     assert not _nodes(single, 'data-step')
-    assert [(g.get('data-wire'), g.find('{*}text').text) for g in _nodes(single, 'data-next')] == [
-        ('0', 't + 2τ'),
-        ('1', 't + τ'),
-        ('3', 't + 3τ'),
-        ('4', 't + τ'),
-        ('5', 't + 2τ'),
-    ]
+    assert 't +' not in single.tostring()
+    assert 't +' not in p.draw(unroll=True, output='text')
+    labels = [text.get_text() for text in p.draw(nstep=1).axes[0].texts if 'τ' in text.get_text()]
+    assert labels == ['2τ', '3τ']
     expanded = p.draw(output='svg', nstep=4, fold=-1)
     assert _unrolled_labels(expanded) == list(range(reference.nmode))
     assert [g.find('{*}text').text for g in _nodes(expanded, 'data-step')] == ['t', 't + τ', 't + 2τ', 't + 3τ']
     assert [ws for name, ws, _ in _ops(expanded) if name == 'BSθ'] == ['0,2', '1,7', '0,9', '1,11']
     assert [ws for name, ws, _ in _ops(expanded) if name == 'MZI-TP'] == ['3,6', '4,8', '5,10', '3,12']
-    assert not _nodes(expanded, 'data-next')
     for svg in (single, expanded):
         assert [(g.get('data-loop'), g.find('{*}text').text) for g in _nodes(svg, 'data-loop')] == [
             ('0,1', '2τ'),
             ('3,4,5', '3τ'),
         ]
         assert not _nodes(svg, 'data-stop')
+        assert not _nodes(svg, 'data-next')
         assert '↔' not in svg.tostring() and 'Readout' not in svg.tostring()
     assert [op.wires for op in p.draw_circuit.ops] == [
         op.wires for op in reference.operators if not isinstance(op, dqp.Barrier)
@@ -330,15 +327,16 @@ def test_tdm_single_loop_and_serial_loops_keep_wire_order_and_periods():
     p.delay(0, 3, [pi / 4, 0], convention='mzi')
     single = p.draw(unroll=True, output='svg')
     assert _unrolled_labels(single) == [0, 1, 2, 3]
-    assert [g.get('data-next') for g in _nodes(single, 'data-next')] == ['3', '1', '2']
+    assert [g.get('data-period') for g in _nodes(single, 'data-loop')] == ['3']
     lines = p.draw(unroll=True, output='text').splitlines()
-    assert lines[0].startswith('3τ ┌ u0:') and lines[0].endswith('t + 3τ')
+    assert lines[0].startswith('3τ ┌ u0:') and all(line.endswith('─') for line in lines)
     assert [s.split(':')[0][-2:] for s in lines] == ['u0', 'u1', 'u2', 'u3']
     p.delay(0, 1, [pi / 4, 0])
     serial = p.draw(unroll=True, output='svg')
     assert _unrolled_labels(serial) == [0, 1, 2, 3, 4]
     assert [g.get('data-loop') for g in _nodes(serial, 'data-loop')] == ['0', '1,2,3']
-    assert [g.get('data-next') for g in _nodes(serial, 'data-next')] == ['1', '3', '1', '2']
+    assert [g.get('data-period') for g in _nodes(serial, 'data-loop')] == ['1', '3']
+    assert 't +' not in serial.tostring()
 
 
 def test_tdm_drawing_refreshes_encoded_buffers_without_modifying_the_circuit():

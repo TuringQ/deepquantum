@@ -291,8 +291,9 @@ def _wires(
                 for wire in layout.order[min(span) : max(span) + 1]:
                     if wire not in gate.wires:
                         holes[wire].append((x - 4.5, x + 4.5))
+    loop_wires = {wire for loop in layout.loops for wire in loop}
     for wire, y in rows.items():
-        ink = _COLORS['passive'].ink if wire in layout.next_use else _MUTED
+        ink = _COLORS['passive'].ink if wire in loop_wires else _MUTED
         c.text(label_x, y - 1, layout.prefix, ink, 14 if dense else 15, sub=str(wire))
         start = left
         entry, exit_ = left, right
@@ -312,10 +313,6 @@ def _wires(
             start = x2
         if b < len(layout.columns):
             c.line(right + 3, y, right + 16, y, _WIRE, 1.45, True)
-        elif wire in layout.next_use and len(layout.steps) == 1:
-            label = time_label(layout.next_use[wire])
-            with c.group(f'Next coupling at {label}', wire=wire, next=layout.next_use[wire]):
-                c.text(right + 7, y, label, ink, 12, align='left')
 
 
 def _draw_gate(c: Canvas, gate: Symbol, col: int, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
@@ -405,11 +402,10 @@ def draw(layout: Layout, output: str, fold: int | None, scale: float, ax: Axes |
     labels = 48 + max(0, len(str(max(layout.order, default=0))) - 1) * 8
     period = max(map(len, layout.loops), default=0)
     gutter = 44 + 9 * (len(str(period)) - 1) if period else 0
-    extra = _width(time_label(period), 12) + 12 if len(layout.steps) == 1 else 0
     head = 27 * folded + 32 * timed
     block = head + above + max(0, len(grids[0].layout.order) - 1) * gap + padding
     span = max(74, max(sum(grid.widths[a:b]) for grid, a, b in panels))
-    cell = gutter + labels + span + extra + (37 if folded else 16)
+    cell = gutter + labels + span + (37 if folded else 16)
     across = 1
     if tiled and not folded:
         across = min(len(panels), max(1, (WRAP_WIDTH + gutter + labels + 16) // cell))

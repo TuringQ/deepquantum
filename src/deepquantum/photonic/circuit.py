@@ -4294,8 +4294,8 @@ class QumodeCircuit(Operation):
         Args:
             filename: Also save the result to this path. The extension selects the file format.
                 Without an extension, the default figure is saved with a .png suffix.
-            unroll: Expand the delay loops for one step. Brackets mark loop periods. The time at
-                the end of each loop wire is its next coupling after t. By default draw the physical loops.
+            unroll: Expand the delay loops for one step. A bracket on the left marks the period
+                of each loop. By default draw the physical loops.
             nstep: Expand this many steps using the wire indices of :meth:`tdm_output_wires`.
                 Specifying a step count implies unrolling. Multiple steps require a delay loop.
             output: ``'mpl'``, ``'svg'`` or ``'text'``. By default, return a Matplotlib figure with
