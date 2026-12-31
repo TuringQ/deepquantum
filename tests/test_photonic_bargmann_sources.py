@@ -88,6 +88,14 @@ def test_conversion_preserves_the_truncated_gkp_expansion():
     torch.testing.assert_close(restored.to_fock(15), kernel.to_fock(15), atol=1e-12, rtol=1e-10)
 
 
+def test_sum_preserves_widely_separated_peaks():
+    epsilon = math.atanh(10**-1.5)  # 15 dB
+    left = dqp.GKPStateBargmann(1.23, 0.67, epsilon=epsilon)
+    right = dqp.GKPStateBargmann(0.2, 0.31, epsilon=epsilon)
+    out = dqp.ControlledX(1.0).double()(left.tensor_product(right))
+    torch.testing.assert_close(out.norm(), torch.ones(1, dtype=torch.double), atol=1e-10, rtol=1e-10)
+
+
 def test_bosonic_conversion_rejects_polynomials_and_complex_covariances():
     with pytest.raises(ValueError, match='auxiliary derivatives'):
         dqp.BargmannState([1]).to_bosonic()

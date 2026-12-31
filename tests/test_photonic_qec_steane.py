@@ -22,6 +22,7 @@ def test_qec_public_api():
         'KnillRecord',
         'gkp_decode',
         'DecodeResult',
+        'GaussianShiftDecoder',
     }
 
 

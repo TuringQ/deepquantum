@@ -306,8 +306,30 @@ class QumodeCircuit(Operation):
             ):
                 raise ValueError('single_photon() already defines its submodes; do not also set input().submodes().')
 
-    def set_init_state(self, init_state: Any) -> None:
-        """Set the initial state of the circuit."""
+    def set_init_state(self, init_state: Any, *, wires: int | list[int] | None = None) -> None:
+        """Set the circuit's base state or register an independent one-mode input.
+
+        Args:
+            init_state: A full input state, or a one-mode ``BargmannState`` when ``wires`` is given.
+                A density operator requires a circuit with ``den_mat=True``, which also accepts kets.
+            wires: A single Bargmann input wire. It must be vacuum in the base state to avoid
+                discarding correlations. Replaces only the source on this wire, keeping other
+                sources and all gates. Omit to set the full base state, retaining registered sources.
+        """
+        if wires is not None:
+            if self.backend != 'bargmann':
+                raise NotImplementedError('Local state inputs require the Bargmann backend')
+            if not isinstance(init_state, BargmannState) or init_state.nmode != 1:
+                raise ValueError('Expected a one-mode BargmannState')
+            if init_state.den_mat and not self.den_mat:
+                raise ValueError('A density operator requires den_mat=True')
+            selected = moment_wires(wires, self.nmode)
+            if len(selected) != 1:
+                raise ValueError('Expected a single input wire')
+            self.init_state._remove_vacuum(selected)
+            # A device or precision change on the circuit must not move the caller's state.
+            self._set_local_state(selected[0], init_state._new(init_state.polyexp))
+            return
         self._invalidate_state()
         if self.backend == 'bargmann' and not isinstance(init_state, BargmannState):
             assert not self.mps, 'MPS is not supported by the Bargmann backend'
@@ -492,7 +514,8 @@ class QumodeCircuit(Operation):
 
         Args:
             data: The input data for the ``encoders``. Default: ``None``
-            state: Overrides inputs prepared by ``gkp``, ``qunaught``, ``gkp_bell`` or ``cat`` for this forward pass.
+            state: Overrides inputs prepared by ``gkp``, ``qunaught``, ``gkp_bell``, ``cat`` or
+                ``set_init_state(..., wires=...)`` for this forward pass.
                 Mutually exclusive with ``memory`` and physical sources such as ``thermal`` and ``single_photon``.
                 On a delay circuit it may include the entire concurrent state, including the spatial inputs.
                 With submodes, supply a spatial input or a native concurrent state in the circuit's common
@@ -4535,7 +4558,7 @@ class QumodeCircuit(Operation):
         Args:
             wires: Two distinct input wires in preparation order.
             method: ``'qunaught_bs'`` mixes two qunaughts on a balanced beam splitter.
-                ``'controlled'`` applies a unit SUM from logical plus to logical zero (Bosonic only).
+                ``'controlled'`` applies a unit SUM from logical plus to logical zero.
             epsilon: Positive damping for both sources or a pair in wire order.
             amp_cutoff: Bosonic Gaussian weight threshold, as in :meth:`gkp`.
             env_cutoff: Bargmann relative peak envelope threshold, as in :meth:`qunaught`.
@@ -4551,8 +4574,6 @@ class QumodeCircuit(Operation):
         if method == 'qunaught_bs':
             angles = (None, None)
         elif method == 'controlled':
-            if self.backend != 'bosonic':
-                raise NotImplementedError('Controlled GKP Bell preparation requires the Bosonic backend')
             angles = (_GKP_ANGLES['+'], _GKP_ANGLES['0'])
         else:
             raise ValueError("Expected method 'qunaught_bs' or 'controlled'")

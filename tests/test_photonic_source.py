@@ -961,9 +961,8 @@ def test_gkp_rejects_invalid_arguments_before_replacing_input(backend):
     assert cir.state is previous_state
 
 
-@pytest.mark.parametrize(
-    'backend,method', [('bosonic', 'qunaught_bs'), ('bosonic', 'controlled'), ('bargmann', 'qunaught_bs')]
-)
+@pytest.mark.parametrize('backend', ['bosonic', 'bargmann'])
+@pytest.mark.parametrize('method', ['qunaught_bs', 'controlled'])
 def test_gkp_bell_matches_optical_circuit(backend, method):
     cir = dqp.QumodeCircuit(3, 'vac', backend=backend)
     ref = dqp.QumodeCircuit(3, 'vac', backend=backend)
@@ -1008,8 +1007,8 @@ def test_gkp_bell_rejection_preserves_inputs():
         cir.gkp_bell([0, True])
     with pytest.raises(ValueError, match='epsilon'):
         cir.gkp_bell([0, 1], epsilon=(0.38, torch.tensor(-1.0, requires_grad=True)))
-    with pytest.raises(NotImplementedError, match='Bosonic'):
-        cir.gkp_bell([0, 1], method='controlled')
+    with pytest.raises(ValueError, match='epsilon'):
+        cir.gkp_bell([0, 1], method='controlled', epsilon=(0.38, -1.0))
     assert cir.state is previous
     torch.testing.assert_close(cir().to_fock(), previous.to_fock())
 

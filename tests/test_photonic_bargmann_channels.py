@@ -124,6 +124,48 @@ def test_bargmann_sources_and_replacement_preserve_weight():
     assert prepared.sources['0'].components.grad is not None
 
 
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_bargmann_local_input_replaces_one_source_and_keeps_gates(den_mat):
+    cir = dq.QumodeCircuit(3, 'vac', backend='bargmann', den_mat=den_mat)
+    cir.single_photon(2)
+    cir.bs([0, 1], [0.25, 0.1])
+    cir.set_init_state(dq.BargmannState([1]), wires=1)
+    ref = dq.QumodeCircuit(3, [0, 1, 1], backend='bargmann', den_mat=den_mat)
+    ref.bs([0, 1], [0.25, 0.1])
+    torch.testing.assert_close(cir().to_fock(2), ref().to_fock(2))
+
+    # Replacing the same source must not carry the previous preparation weight forward.
+    amplitude = torch.tensor(0.5, dtype=torch.double, requires_grad=True)
+    data = dq.BargmannState(amplitude[None], nmode=1, den_mat=den_mat)
+    for _ in range(2):
+        cir.set_init_state(data, wires=[1])
+        assert cir.state is None
+        out = cir()
+        torch.testing.assert_close(out.norm(), amplitude.square()[None])
+    torch.testing.assert_close(torch.autograd.grad(out.norm(), amplitude)[0], 2 * amplitude)
+    torch.testing.assert_close(out.photon_number_mean_var()[0], torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.double))
+    cir.float()
+    assert data.mat_a.dtype == torch.cdouble
+
+
+@pytest.mark.parametrize('den_mat', [False, True])
+def test_bargmann_local_input_rejects_joint_replacement(den_mat):
+    state = dq.BargmannState([(0.5, [1, 0]), (0.5j, [0, 1])], den_mat=den_mat)
+    cir = dq.QumodeCircuit(2, state)
+    before = cir()
+    with pytest.raises(ValueError, match='vacuum'):
+        cir.set_init_state(dq.BargmannState([0]), wires=0)
+    with pytest.raises(ValueError, match='one-mode'):
+        cir.set_init_state(state, wires=1)
+    if not den_mat:
+        with pytest.raises(ValueError, match='den_mat'):
+            cir.set_init_state(dq.BargmannState([1], den_mat=True), wires=1)
+    assert cir.state is before
+    cir.set_init_state(dq.BargmannState([0, 0], den_mat=den_mat))
+    cir.set_init_state(dq.BargmannState([1]), wires=0)
+    assert cir().photon_number_mean_var()[0][0, 0].item() == pytest.approx(1)
+
+
 def test_bargmann_ket_source_checks_vacuum_relative_to_input_weight():
     amplitudes = torch.tensor([1e-3, 0], dtype=torch.cfloat)
     vacuum = dq.BargmannState(amplitudes, nmode=1)
