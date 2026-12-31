@@ -22,6 +22,7 @@ def test_qec_public_api():
         'KnillRecord',
         'gkp_decode',
         'DecodeResult',
+        'GaussianShiftDecoder',
     }
 
 
@@ -226,6 +227,16 @@ def test_steane_circuit_matches_joint_state():
     torch.testing.assert_close(result.samples, ref.samples)
     torch.testing.assert_close(result.displacement, ref.displacement)
     torch.testing.assert_close((out.cov, out.mean, out.weight), (expected.cov, expected.mean, expected.weight))
+
+
+@pytest.mark.parametrize('axis', [0, 3])
+def test_steane_replay_rejects_negative_density(axis):
+    # At zero the negative component dominates either the first or the second readout.
+    mean = torch.zeros(2, 6)
+    mean[1, axis] = 5
+    joint = [torch.eye(6), mean, torch.tensor([-1.0, 2.0])]
+    with pytest.raises(ValueError, match='density'):
+        qec.SteaneGKP(0, 1, 2)(joint, samples=(0.0, 0.0))
 
 
 def test_steane_signed_gkp_conditioning():

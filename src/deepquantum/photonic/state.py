@@ -538,10 +538,13 @@ class BargmannState(nn.Module):
         """Get the :class:`BargmannPolyExp` view of the current coefficient buffers."""
         return BargmannPolyExp._from_tensors(self.mat_a, self.vec_b, self.coeff_c, self._aux_sizes, self._log_scale)
 
-    def _with_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannState':
+    def _with_tensors(
+        self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, log_scale: torch.Tensor | None = None
+    ) -> 'BargmannState':
         """Replace the coefficient buffers while preserving the auxiliary variables of each count."""
-        scale = None if self._log_scale is None else self._log_scale.expand(mat_a.shape[:2])
-        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, scale))
+        if log_scale is None and self._log_scale is not None:
+            log_scale = self._log_scale.expand(mat_a.shape[:2])
+        return self._new(BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c, self._aux_sizes, log_scale))
 
     def _select_batch(self, index: int | torch.Tensor) -> 'BargmannState':
         """Gather batch rows, retaining the batch axis for a single index."""
@@ -742,16 +745,18 @@ class BargmannState(nn.Module):
         state = self.partial_trace(discard) if discard else self
         return state if keep == sorted(keep) else state.reorder([order[w] for w in keep])
 
+    def _remove_vacuum(self, wires: list[int]) -> 'BargmannState':
+        """Return the remaining state only if every selected mode is in vacuum."""
+        rest = self._condition_on_counts([[w] for w in wires], (0,) * len(wires), 'pnrd')
+        if not torch.allclose(rest.norm(), self.norm(), rtol=100 * torch.finfo(self.mat_a.real.dtype).eps, atol=0):
+            raise ValueError('Independent input preparation requires vacuum on the selected input wires')
+        return rest
+
     def _replace_modes(self, wires: list[int], replacement: 'BargmannState') -> 'BargmannState':
         """Reset selected modes to an independent preparation, preserving the incoming weight."""
         if replacement.nmode != len(wires):
             raise ValueError('One replacement mode is required per selected wire')
-        if self.den_mat:
-            rest = self.partial_trace(wires)
-        else:
-            rest = self._condition_on_counts([[w] for w in wires], (0,) * len(wires), 'pnrd')
-            if not torch.allclose(rest.norm(), self.norm(), rtol=100 * torch.finfo(self.mat_a.real.dtype).eps, atol=0):
-                raise ValueError('Pure input preparation requires vacuum on the selected input wires')
+        rest = self.partial_trace(wires) if self.den_mat else self._remove_vacuum(wires)
         order = [w for w in range(self.nmode) if w not in wires] + list(wires)
         return rest._tensor_product(replacement, [order.index(w) for w in range(self.nmode)])
 

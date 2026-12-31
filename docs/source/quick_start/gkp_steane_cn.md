@@ -2,7 +2,8 @@
 
 ## 核心接口
 
-- `SteaneGKP` 接收一个已制备的 Bosonic 联合态，依次测量并校正 q 和 p，返回剩余模式的条件态和纠错记录。
+- `SteaneGKP` 接收一个已制备的 Bosonic 或 Bargmann 联合态，依次测量并校正 q 和 p，返回剩余模式的条件态和纠错记录。
+- 本页使用 Bosonic 后端。Bargmann 用法、指定读数回放和软信息见[两轮 GKP 纠错](gkp_bargmann_cn.md)。
 - `gkp_decode` 从给定的读数、格距和增益计算综合征与建议位移，可用于离线回放。
 - `DecodeResult` 保存读数 `samples`、综合征 `syndrome`、位移 `displacement`、格距 `spacing`、增益 `gain` 和反馈执行标记 `feedback_applied`。
 

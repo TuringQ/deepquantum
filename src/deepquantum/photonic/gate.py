@@ -1701,7 +1701,11 @@ def _controlled_bargmann(s: torch.Tensor, *, controlled_z: bool) -> BargmannPoly
     else:
         rows = [[-b, a, scale, -a], [a, b, a, scale], [scale, a, -b, -a], [-a, scale, -a, b]]
     mat_a = torch.stack([torch.stack(row) for row in rows]).reshape(4, 4) + 0j
-    return _gaussian_bargmann(mat_a, mat_a.new_zeros(4), scale.sqrt())
+    kernel = _gaussian_bargmann(mat_a, mat_a.new_zeros(4), scale.sqrt())
+    # A shear can push a distant GKP peak below the coefficient range.
+    # Keep the contraction exponent separate until the state is read out.
+    kernel.log_scale = kernel._term_scales()
+    return kernel
 
 
 class ControlledX(DoubleGate):
