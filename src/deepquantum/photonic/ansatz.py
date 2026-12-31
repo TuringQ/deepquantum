@@ -75,7 +75,7 @@ class Clements(QumodeCircuit):
 
 def _read_preset(name: str) -> dict[str, list]:
     """Read the photon counts and gate parameters of a stored GBS circuit."""
-    path = Path(__file__).parent / 'presets' / 'gbs.json'
+    path = Path(__file__).parent / 'cache' / 'gbs.json'
     presets = json.loads(path.read_text(encoding='utf-8'))
     if name not in presets:
         raise ValueError(f'Unknown preset {name!r}. Available presets: {", ".join(presets)}')
