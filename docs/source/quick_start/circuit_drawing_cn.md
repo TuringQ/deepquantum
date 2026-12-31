@@ -1,8 +1,9 @@
 # 线路绘图
 
+`QubitCircuit` 和 `QumodeCircuit` 的 `cir.draw()` 都默认返回 Matplotlib 的 `Figure`，并提供 PNG 预览。
 在 Notebook 中，把 `cir.draw()` 放在单元格末尾即可查看线路。
-`QubitCircuit` 默认返回 Matplotlib 的 `Figure`，`QumodeCircuit` 默认返回 `svgwrite.Drawing`。
-两者都可以通过 `output` 选择 `'svg'`、`'mpl'` 或 `'text'`。
+插入飞书文档或演示文稿时，可用 `cir.draw(filename='circuit.png')` 保存图片。
+需要更高分辨率时，使用 `cir.draw(filename='circuit.png', scale=2)`。
 
 绘图直接读取线路上的操作和当前参数，不执行前向计算，也不会发起测量。
 如果需要显示编码后的数值，先调用 `cir.encode(data)` 或运行带有输入数据的线路。
@@ -50,7 +51,7 @@ p.mzi([3, 1], [pi / 3, pi / 6], phi_first=True)
 p.loss_t(1, 0.9)
 p.homodyne_x(0)
 p.homodyne_p(1)
-p.draw(filename='optical.svg')
+p.draw(filename='optical.png')
 ```
 
 相邻模式的 BS 和 MZI 用弯曲波导接入浅色耦合区。
@@ -76,10 +77,10 @@ p.bs([0, 1], [pi / 4, 0])
 loss = dqp.PhotonLoss(0.8, convention='t')
 p.delay(0, ntau=2, inputs=[pi / 6, pi / 3], loop_gates=[loss])
 p.homodyne_x(0)
-p.draw(filename='loop.svg')
-p.draw(unroll=True, filename='one-step.svg')
+p.draw(filename='loop.png')
+p.draw(unroll=True, filename='one-step.png')
 print(p.tdm_output_wires(4))
-p.draw(nstep=4, filename='four-steps.svg')
+p.draw(nstep=4, filename='four-steps.png')
 ```
 
 物理光路中的 N 表示环的延时步数，环上的辐射箭头表示环内损耗。
@@ -98,12 +99,20 @@ BS 环展开后包含一个固定 φ 的分束器和一个相移门，MZI 环则
 多步展开默认优先在时间步之间折行。
 
 ```python
-q.draw(output='svg', filename='qubits.svg', fold=12, show_params=False)
-q.draw(output='mpl', filename='qubits.pdf', scale=1.5)
+fig = q.draw(filename='qubits.png', fold=12, show_params=False)
+fig.savefig('qubits.pdf')
+q.draw(filename='qubits.svg')
 print(q.draw(output='text'))
 ```
 
 `show_params='brief'` 默认省略 BS 的固定角度以及部分固定为零的次要相位。
 `show_params=True` 或 `'all'` 显示所有标量参数，`False` 或 `'off'` 隐藏参数。
 `scale` 调整新建图的尺寸。
-使用 `output='mpl'` 时可通过 `ax` 传入已有坐标轴，或通过文件扩展名选择 PNG、PDF 等格式。
+
+省略 `output` 时，`filename` 的扩展名决定保存格式。
+默认图使用 Matplotlib，可直接保存 PNG、PDF 等格式，文件名没有扩展名时会补上 `.png`。
+传入 `ax` 可在已有的 Matplotlib 坐标轴上绘制。
+未指定坐标轴时，`.svg` 和 `.txt` 会分别选择原生 SVG 和文本输出。
+
+如果原来通过 `p.draw().tostring()` 获取光路的 SVG 源码，改用 `p.draw(output='svg').tostring()`。
+两类线路均支持 `output='svg'` 返回 `svgwrite.Drawing`、`output='mpl'` 返回 `Figure` 和 `output='text'` 返回字符串。

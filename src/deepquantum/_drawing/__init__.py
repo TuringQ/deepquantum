@@ -11,6 +11,15 @@ from svgwrite import Drawing
 from .layout import Layout
 
 
+def resolve_output(output: str | None, filename: str | PathLike[str] | None, ax: Axes | None) -> str:
+    """Use a figure by default and preserve native SVG and text exports by suffix."""
+    if output is not None:
+        return output
+    if filename is None or ax is not None:
+        return 'mpl'
+    return {'.svg': 'svg', '.txt': 'text'}.get(Path(filename).suffix.lower(), 'mpl')
+
+
 def render(
     layout: Layout, output: str, fold: int | None, scale: float, ax: Axes | None, name: str
 ) -> Drawing | Figure | str:
@@ -30,9 +39,13 @@ def render(
 
 def save(drawing: Drawing | Figure | str, filename: str | PathLike[str]) -> None:
     """Save a drawing in its selected format."""
+    path = Path(filename)
     if isinstance(drawing, Drawing):
+        if path.suffix and path.suffix.lower() != '.svg':
+            raise ValueError("output='svg' requires a .svg filename or a path without an extension")
         drawing.saveas(str(filename))
     elif isinstance(drawing, Figure):
-        drawing.savefig(filename)
+        # Use PNG even if the user's Matplotlib configuration defaults to a vector format.
+        drawing.savefig(path if path.suffix else path.with_suffix('.png'))
     else:
-        Path(filename).write_text(drawing + '\n', encoding='utf-8')
+        path.write_text(drawing + '\n', encoding='utf-8')

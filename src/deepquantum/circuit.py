@@ -832,7 +832,7 @@ class QubitCircuit(Operation):
 
     def draw(
         self,
-        output: str = 'mpl',
+        output: str | None = None,
         *,
         filename: str | PathLike[str] | None = None,
         show_params: bool | str = 'brief',
@@ -846,8 +846,10 @@ class QubitCircuit(Operation):
         """Draw gates and recorded measurements directly from the current circuit.
 
         Args:
-            output: ``'mpl'`` (default), ``'svg'`` or ``'text'``.
-            filename: Also save the result to this path. With ``'mpl'`` the extension selects the file format.
+            output: ``'mpl'``, ``'svg'`` or ``'text'``. By default, return a Matplotlib figure with
+                a PNG preview. A .svg or .txt filename selects native SVG or text unless an axis is supplied.
+            filename: Also save the result to this path. The extension selects the file format.
+                Without an extension, the default figure is saved with a .png suffix.
             show_params: ``'brief'`` for compact labels, ``'all'`` or True for all scalar gate parameters,
                 ``'off'`` or False to hide parameters.
             fold: Maximum drawing columns per row. By default, wrap to fit a notebook. Use -1 for one row.
@@ -860,9 +862,10 @@ class QubitCircuit(Operation):
         Returns:
             A Matplotlib figure, an SVG drawing or a string. Drawing does not run or measure the circuit.
         """
-        from ._drawing import render, save
+        from ._drawing import render, resolve_output, save
         from ._drawing.qubit import qubit_layout
 
+        output = resolve_output(output, filename, ax)
         layout = qubit_layout(self, show_params, reverse_bits, idle_wires, plot_barriers)
         drawing = render(layout, output, fold, scale, ax, (self.name or 'circuit') + '.svg')
         if filename is not None:

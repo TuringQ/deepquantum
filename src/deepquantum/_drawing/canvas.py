@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BytesIO
 from typing import Any
 
 from matplotlib.axes import Axes
@@ -11,6 +12,15 @@ from matplotlib.patches import Circle, FancyBboxPatch, PathPatch
 from matplotlib.path import Path
 from svgwrite import Drawing
 from svgwrite.text import TSpan
+
+
+class _CircuitFigure(Figure):
+    """Provide a PNG for notebooks even without a Matplotlib inline formatter."""
+
+    def _repr_png_(self) -> bytes:
+        buffer = BytesIO()
+        self.savefig(buffer, format='png')
+        return buffer.getvalue()
 
 
 class Canvas:
@@ -28,7 +38,7 @@ class Canvas:
             self.result = self.svg
             return
         if ax is None:
-            figure = Figure(figsize=(width * scale / 100, height * scale / 100), dpi=100)
+            figure = _CircuitFigure(figsize=(width * scale / 100, height * scale / 100), dpi=100)
             FigureCanvasAgg(figure)
             ax = figure.add_axes((0, 0, 1, 1))
         self.ax = ax

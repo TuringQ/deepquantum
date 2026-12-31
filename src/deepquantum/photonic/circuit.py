@@ -21,6 +21,7 @@ from torch.distributions.multivariate_normal import MultivariateNormal
 
 import deepquantum.photonic as dqp
 
+from .._drawing import resolve_output
 from ..qmath import block_sample, get_prob_mps, inner_product_mps, is_positive_definite, sample_sc_mcmc
 from ..state import MatrixProductState
 from ..utils import _copy_circuit, _default_complex_dtype, _promote_pair, _snapshot_tensor
@@ -4282,20 +4283,22 @@ class QumodeCircuit(Operation):
         unroll: bool = False,
         *,
         nstep: int | None = None,
-        output: str = 'svg',
+        output: str | None = None,
         show_params: bool | str = 'brief',
         fold: int | None = None,
         scale: float = 1.0,
         ax: 'Axes | None' = None,
-    ) -> 'Drawing | Figure | str':
+    ) -> 'Figure | Drawing | str':
         """Draw the spatial circuit or its equivalent time bins without running the simulation.
 
         Args:
-            filename: Also save the result to this path. With ``'mpl'`` the extension selects the file format.
+            filename: Also save the result to this path. The extension selects the file format.
+                Without an extension, the default figure is saved with a .png suffix.
             unroll: Expand the delay loops for one step. By default draw the physical loops.
             nstep: Expand this many steps using the wire indices of :meth:`tdm_output_wires`.
                 Specifying a step count implies unrolling. Multiple steps require a delay loop.
-            output: ``'svg'`` (default), ``'mpl'`` or ``'text'``.
+            output: ``'mpl'``, ``'svg'`` or ``'text'``. By default, return a Matplotlib figure with
+                a PNG preview. A .svg or .txt filename selects native SVG or text unless an axis is supplied.
             show_params: ``'brief'`` omits fixed splitter angles and fixed zero secondary phases.
                 Use ``'all'`` or True for all scalar parameters, ``'off'`` or False to hide them.
             fold: Maximum drawing columns per row. By default, wrap to fit a notebook, preferring
@@ -4304,9 +4307,10 @@ class QumodeCircuit(Operation):
             ax: Existing Matplotlib axes for ``output='mpl'``.
 
         Returns:
-            An SVG drawing, a Matplotlib figure or a string. Only explicit operations and registered
+            A Matplotlib figure, an SVG drawing or a string. Only explicit operations and registered
             homodyne measurements are drawn. Hardware plugins are not inserted into the diagram.
         """
+        output = resolve_output(output, filename, ax)
         if unroll or nstep is not None:
             drawing = DrawCircuit._unrolled(self, 1 if nstep is None else nstep)
         else:

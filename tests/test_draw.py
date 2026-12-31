@@ -1,12 +1,15 @@
 """Regression tests for the native circuit diagrams."""
 
 from copy import deepcopy
+from io import BytesIO
 from math import pi
 from xml.etree import ElementTree as ET
 
 import pytest
 import torch
+from matplotlib import rc_context
 from matplotlib.figure import Figure
+from matplotlib.image import imread
 from svgwrite import Drawing
 
 import deepquantum as dq
@@ -19,6 +22,42 @@ def _nodes(svg, attribute):
 
 def _ops(svg):
     return [(g.get('data-op'), g.get('data-wires'), int(g.get('data-col'))) for g in _nodes(svg, 'data-op')]
+
+
+@pytest.mark.parametrize('photonic', [False, True])
+def test_shared_figure_and_png_defaults(tmp_path, photonic):
+    if photonic:
+        circuit = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+        circuit.bs([0, 1], [pi / 4, 0])
+    else:
+        circuit = dq.QubitCircuit(2)
+        circuit.cnot(0, 1)
+
+    with rc_context({'savefig.format': 'svg'}):
+        fig = circuit.draw()
+        assert isinstance(fig, Figure)
+        png = fig._repr_png_()
+        assert png.startswith(b'\x89PNG\r\n\x1a\n')
+        pixels = imread(BytesIO(png), format='png')
+        assert pixels[:, :, :3].min() < 0.5
+        assert isinstance(circuit.draw(filename=tmp_path / 'circuit'), Figure)
+        assert (imread(tmp_path / 'circuit.png') == pixels).all()
+        path = tmp_path / 'circuit.png'
+        circuit.draw(filename=path)
+        assert (imread(path) == pixels).all()
+
+    ax = Figure().subplots()
+    assert circuit.draw(ax=ax) is ax.figure
+    assert isinstance(circuit.draw(output='mpl'), Figure)
+    svg = circuit.draw(filename=tmp_path / 'circuit.svg')
+    assert isinstance(svg, Drawing)
+    assert svg.tostring() == circuit.draw(output='svg').tostring()
+    assert circuit.draw(filename=tmp_path / 'circuit.txt') == circuit.draw(output='text')
+    assert isinstance(circuit.draw(filename=tmp_path / 'circuit.pdf'), Figure)
+    assert (tmp_path / 'circuit.pdf').read_bytes().startswith(b'%PDF')
+    with pytest.raises(ValueError, match='svg'):
+        circuit.draw(output='svg', filename=path)
+    assert (imread(path) == pixels).all()
 
 
 def test_draw_defaults_and_file_outputs(tmp_path):
@@ -112,7 +151,7 @@ def test_reversed_adjacent_bs_retains_port_order():
     p = dq.QumodeCircuit(2, 'vac')
     p.bs([0, 1], [pi / 4, 0])
     p.bs([1, 0], [pi / 4, 0])
-    normal, reversed_bs = _nodes(p.draw(), 'data-op')
+    normal, reversed_bs = _nodes(p.draw(output='svg'), 'data-op')
     assert not normal.findall('.//*[@data-port]')
     assert [port.get('data-wire') for port in reversed_bs.findall('.//*[@data-port]')] == ['1', '0']
 
@@ -159,7 +198,7 @@ def test_coupler_waveguides_and_reversed_mzi_ports(first, side):
     p.ps(0, pi / 3)
     p.mzi([3, 0], [pi / 3, pi / 4], phi_first=first)
     p.s(2, 0.5)
-    svg = p.draw()
+    svg = p.draw(output='svg')
     near, phase, far, squeeze = _nodes(svg, 'data-op')
     assert [g.get('data-col') for g in (near, phase, far, squeeze)] == ['0', '0', '1', '2']
     assert [g.get('data-wire') for g in _nodes(svg, 'data-port')] == ['3', '0']
@@ -188,7 +227,7 @@ def test_photonic_parameters_distinguish_fixed_and_trainable_phases():
     assert 'dB=0.50' in brief and 'Dch amp=0.20 φ=π/4 T=0.90' in brief
     full = p.draw(output='text', show_params='all')
     assert 'BSθ θ=π/6 φ=π/2' in full and 'BSφ θ=π/4 φ=0' in full
-    assert 'φ=' not in p.draw(show_params=False).tostring()
+    assert 'φ=' not in p.draw(output='svg', show_params=False).tostring()
 
 
 def test_tdm_layout_matches_global_wires_and_feedback(monkeypatch):
@@ -199,13 +238,13 @@ def test_tdm_layout_matches_global_wires_and_feedback(monkeypatch):
     p.delay(1, 3, [pi / 4, pi / 6], convention='mzi')
     p.homodyne_x(0)
     p.homodyne_p(1)
-    physical = p.draw().tostring()
+    physical = p.draw(output='svg').tostring()
     assert 'N=2' in physical and 'N=3' in physical and 'T=0.80' in physical
     reference = p.global_circuit(4)
     monkeypatch.setattr(p, 'global_circuit', lambda *args: pytest.fail('drawing must not build a global state'))
-    single = p.draw(unroll=True)
-    assert _ops(single) == _ops(p.draw(nstep=1))
-    expanded = p.draw(nstep=4, fold=-1)
+    single = p.draw(output='svg', unroll=True)
+    assert _ops(single) == _ops(p.draw(output='svg', nstep=1))
+    expanded = p.draw(output='svg', nstep=4, fold=-1)
     assert [g.get('data-step') for g in _nodes(expanded, 'data-step')] == ['0', '1', '2', '3']
     assert [(g.get('data-wire'), g.get('data-stop')) for g in _nodes(expanded, 'data-stop')] == [
         ('0', '2'),
@@ -216,7 +255,7 @@ def test_tdm_layout_matches_global_wires_and_feedback(monkeypatch):
         op.wires for op in reference.operators if not isinstance(op, dqp.Barrier)
     ]
     assert [int(ws) for name, ws, _ in _ops(expanded) if name == 'HD'] == p.tdm_output_wires(4).flatten().tolist()
-    assert p.state is None and p.draw().tostring() == physical
+    assert p.state is None and p.draw(output='svg').tostring() == physical
 
 
 def test_tdm_drawing_refreshes_encoded_buffers_without_modifying_the_circuit():
@@ -225,11 +264,11 @@ def test_tdm_drawing_refreshes_encoded_buffers_without_modifying_the_circuit():
     p.homodyne_x(0)
     data = torch.tensor([pi / 4, pi / 6], requires_grad=True)
     p.encode(data)
-    assert 'θ=π/4' in p.draw(nstep=3).tostring()
+    assert 'θ=π/4' in p.draw(output='svg', nstep=3).tostring()
     assert p.operators[0].wires == [0] and p.measurements[0].wires == [0]
     other = deepcopy(p)
     other.encode(torch.tensor([pi / 3, pi / 2]))
-    assert 'θ=π/3' in other.draw(nstep=3).tostring()
+    assert 'θ=π/3' in other.draw(output='svg', nstep=3).tostring()
     torch.testing.assert_close(torch.autograd.grad(p.operators[0].theta.sum(), data)[0], torch.tensor([1.0, 0.0]))
 
 
@@ -246,7 +285,7 @@ def test_fold_keeps_column_centers_aligned_across_panels():
 
 def test_empty_and_wrapped_circuits():
     p = dq.QumodeCircuit(2, 'vac')
-    assert len(_ops(p.draw(unroll=True))) == 0
+    assert len(_ops(p.draw(output='svg', unroll=True))) == 0
     q = dq.QubitCircuit(1)
     assert 'q0:' in q.draw('text')
     for _ in range(36):
