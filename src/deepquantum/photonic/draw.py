@@ -154,7 +154,7 @@ class DrawCircuit:
         scale: float = 1.0,
         ax: Axes | None = None,
     ) -> None:
-        """Populate the drawing, keeping the original wire IDs even when grouping loop modes."""
+        """Populate the drawing in the original mode order."""
         mode = parameter_mode(show_params)
         ops = self.ops if ops is None else ops
         measurements = self.mea if measurements is None else measurements
@@ -164,17 +164,9 @@ class DrawCircuit:
             gates.append(_optical_symbol(op, mode))
             if i in self._step_ends:
                 gates.append(Symbol('Step', self._step_ends[i], kind='step'))
-        if self.loops:
-            memory = [w for loop in self.loops for w in loop]
-            if len(self.loops) == len(self._step_ends) == 1:
-                # In a single-step view put the coupling port next to the new spatial input.
-                order[memory[0] : memory[-1] + 1] = memory[1:] + memory[:1]
-            else:
-                memory_set = set(memory)
-                order = memory + [w for w in order if w not in memory_set]
         meters = [Symbol('HD', (w,), parameters(mode, φ=m.phi), 'read', 'meter') for m in measurements for w in m.wires]
         layout = Layout(order, 'u' if self.loops else 'm', gates, meters, depth=depth, loops=self.loops)
-        self.depth = [layout.depth[layout.row[w]] for w in range(self.nmode)]
+        self.depth = layout.depth
         self.order_dic = {j: [w for gate in col for w in gate.wires] for j, col in enumerate(layout.columns)}
         self.draw_ = render(layout, output, fold, scale, ax, self.name)
 

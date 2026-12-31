@@ -1,5 +1,6 @@
 """Regression tests for the native circuit diagrams."""
 
+from collections import defaultdict
 from copy import deepcopy
 from io import BytesIO
 from math import pi
@@ -22,6 +23,10 @@ def _nodes(svg, attribute):
 
 def _ops(svg):
     return [(g.get('data-op'), g.get('data-wires'), int(g.get('data-col'))) for g in _nodes(svg, 'data-op')]
+
+
+def _unrolled_labels(svg):
+    return [int(t.find('{*}tspan').text) for t in ET.fromstring(svg.tostring()).iterfind('.//{*}text') if t.text == 'u']
 
 
 @pytest.mark.parametrize('photonic', [False, True])
@@ -230,7 +235,7 @@ def test_photonic_parameters_distinguish_fixed_and_trainable_phases():
     assert 'φ=' not in p.draw(output='svg', show_params=False).tostring()
 
 
-def test_tdm_layout_matches_global_wires_and_feedback(monkeypatch):
+def test_tdm_layout_matches_global_wires_and_next_couplings(monkeypatch):
     p = dq.QumodeCircuit(2, 'vac', backend='gaussian')
     p.bs([0, 1], [pi / 4, 0])
     p.delay(0, 2, [pi / 6, pi / 3], loop_gates=[dqp.PhotonLoss(0.8, convention='t')])
@@ -244,18 +249,96 @@ def test_tdm_layout_matches_global_wires_and_feedback(monkeypatch):
     monkeypatch.setattr(p, 'global_circuit', lambda *args: pytest.fail('drawing must not build a global state'))
     single = p.draw(output='svg', unroll=True)
     assert _ops(single) == _ops(p.draw(output='svg', nstep=1))
-    expanded = p.draw(output='svg', nstep=4, fold=-1)
-    assert [g.get('data-step') for g in _nodes(expanded, 'data-step')] == ['0', '1', '2', '3']
-    assert [(g.get('data-wire'), g.get('data-stop')) for g in _nodes(expanded, 'data-stop')] == [
-        ('0', '2'),
-        ('3', '3'),
-        ('1', '3'),
+    assert _unrolled_labels(single) == list(range(7))
+    assert not _nodes(single, 'data-step')
+    assert [(g.get('data-wire'), g.find('{*}text').text) for g in _nodes(single, 'data-next')] == [
+        ('0', 't + 2τ'),
+        ('1', 't + τ'),
+        ('3', 't + 3τ'),
+        ('4', 't + τ'),
+        ('5', 't + 2τ'),
     ]
+    expanded = p.draw(output='svg', nstep=4, fold=-1)
+    assert _unrolled_labels(expanded) == list(range(reference.nmode))
+    assert [g.find('{*}text').text for g in _nodes(expanded, 'data-step')] == ['t', 't + τ', 't + 2τ', 't + 3τ']
+    assert [ws for name, ws, _ in _ops(expanded) if name == 'BSθ'] == ['0,2', '1,7', '0,9', '1,11']
+    assert [ws for name, ws, _ in _ops(expanded) if name == 'MZI-TP'] == ['3,6', '4,8', '5,10', '3,12']
+    assert not _nodes(expanded, 'data-next')
+    for svg in (single, expanded):
+        assert [(g.get('data-loop'), g.find('{*}text').text) for g in _nodes(svg, 'data-loop')] == [
+            ('0,1', '2τ'),
+            ('3,4,5', '3τ'),
+        ]
+        assert not _nodes(svg, 'data-stop')
+        assert '↔' not in svg.tostring() and 'Readout' not in svg.tostring()
     assert [op.wires for op in p.draw_circuit.ops] == [
         op.wires for op in reference.operators if not isinstance(op, dqp.Barrier)
     ]
     assert [int(ws) for name, ws, _ in _ops(expanded) if name == 'HD'] == p.tdm_output_wires(4).flatten().tolist()
     assert p.state is None and p.draw(output='svg').tostring() == physical
+
+
+def test_tdm_wrapping_keeps_parallel_loops_and_only_the_current_spatial_wires():
+    p = dq.QumodeCircuit(6, 'vac', backend='gaussian')
+    for wire, period in enumerate([1, 2, 3, 1, 2, 3]):
+        p.s(wire, 0.35, 0)
+        p.delay(wire, period, [pi / 4, pi / 6], convention='mzi' if wire % 2 else 'bs')
+        p.homodyne_x(wire)
+    full = p.draw(output='svg', nstep=4, fold=-1)
+    wrapped = p.draw(output='svg', nstep=4)
+    assert _unrolled_labels(full) == list(range(36))
+    panels = _nodes(wrapped, 'data-step')
+    assert [panel.get('data-step') for panel in panels] == ['0', '1', '2', '3']
+    assert wrapped['width'] < full['width']
+    outputs = p.tdm_output_wires(4).tolist()
+    rows = _unrolled_labels(wrapped)
+    assert len(rows) == 4 * 18
+    for i, spatial in enumerate(outputs):
+        ports = dict(zip(outputs[0], spatial, strict=True))
+        assert rows[i * 18 : (i + 1) * 18] == [ports.get(w, w) for w in range(18)]
+        couplers = panels[i].findall('.//*[@data-kind="coupler"]')
+        assert len(couplers) == 6 and len({g.get('data-col') for g in couplers}) == 1
+        assert [int(g.get('data-wires')) for g in panels[i].findall('.//*[@data-op="HD"]')] == spatial
+
+    def traces(svg):
+        result = defaultdict(list)
+        for op in _nodes(svg, 'data-op'):
+            for wire in op.get('data-wires').split(','):
+                result[wire].append(op.find('{*}title').text)
+        return result
+
+    assert traces(full) == traces(wrapped)
+
+
+def test_tdm_manual_fold_preserves_all_wires_and_gate_order():
+    p = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    p.delay(0, 2, [pi / 4, 0])
+    p.barrier()
+    p.homodyne_p(1)
+    p.homodyne_x(0)
+    full = p.draw(nstep=3, output='svg', fold=-1)
+    assert _ops(p.draw(nstep=3, output='svg')) == _ops(full)
+    folded = p.draw(nstep=3, output='svg', fold=2)
+    assert _ops(folded) == _ops(full)
+    npanels = 1 + max(column for _, _, column in _ops(full)) // 2
+    assert npanels > 1 and _unrolled_labels(folded) == list(range(8)) * npanels
+    assert [int(ws) for name, ws, _ in _ops(folded) if name == 'HD'] == [3, 2, 5, 4, 7, 6]
+
+
+def test_tdm_single_loop_and_serial_loops_keep_wire_order_and_periods():
+    p = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    p.delay(0, 3, [pi / 4, 0], convention='mzi')
+    single = p.draw(unroll=True, output='svg')
+    assert _unrolled_labels(single) == [0, 1, 2, 3]
+    assert [g.get('data-next') for g in _nodes(single, 'data-next')] == ['3', '1', '2']
+    lines = p.draw(unroll=True, output='text').splitlines()
+    assert lines[0].startswith('3τ ┌ u0:') and lines[0].endswith('t + 3τ')
+    assert [s.split(':')[0][-2:] for s in lines] == ['u0', 'u1', 'u2', 'u3']
+    p.delay(0, 1, [pi / 4, 0])
+    serial = p.draw(unroll=True, output='svg')
+    assert _unrolled_labels(serial) == [0, 1, 2, 3, 4]
+    assert [g.get('data-loop') for g in _nodes(serial, 'data-loop')] == ['0', '1,2,3']
+    assert [g.get('data-next') for g in _nodes(serial, 'data-next')] == ['1', '3', '1', '2']
 
 
 def test_tdm_drawing_refreshes_encoded_buffers_without_modifying_the_circuit():

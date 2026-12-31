@@ -4294,15 +4294,17 @@ class QumodeCircuit(Operation):
         Args:
             filename: Also save the result to this path. The extension selects the file format.
                 Without an extension, the default figure is saved with a .png suffix.
-            unroll: Expand the delay loops for one step. By default draw the physical loops.
+            unroll: Expand the delay loops for one step. Brackets mark loop periods. The time at
+                the end of each loop wire is its next coupling after t. By default draw the physical loops.
             nstep: Expand this many steps using the wire indices of :meth:`tdm_output_wires`.
                 Specifying a step count implies unrolling. Multiple steps require a delay loop.
             output: ``'mpl'``, ``'svg'`` or ``'text'``. By default, return a Matplotlib figure with
                 a PNG preview. A .svg or .txt filename selects native SVG or text unless an axis is supplied.
             show_params: ``'brief'`` omits fixed splitter angles and fixed zero secondary phases.
                 Use ``'all'`` or True for all scalar parameters, ``'off'`` or False to hide them.
-            fold: Maximum drawing columns per row. By default, wrap to fit a notebook, preferring
-                time-step boundaries. Use -1 for one row.
+            fold: Maximum drawing columns per row. By default, wide multi-step circuits are split
+                into time bins with fixed loop rows and only the current spatial ports. Set a positive
+                column limit or use -1 for a continuous diagram to show all wires in global order.
             scale: Size multiplier for a new figure or SVG.
             ax: Existing Matplotlib axes for ``output='mpl'``.
 

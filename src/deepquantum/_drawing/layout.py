@@ -1,11 +1,24 @@
 """Backend-independent circuit symbols, parameters and wire scheduling."""
 
 import math
-from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from fractions import Fraction
 
 from torch import Tensor
+
+WRAP_WIDTH = 1080
+
+
+def period_label(period: int) -> str:
+    """Express a loop period in time bins."""
+    return 'τ' if period == 1 else f'{period}τ'
+
+
+def time_label(step: int) -> str:
+    """Label a time bin relative to the first interaction."""
+    return 't' if step == 0 else 't + ' + period_label(step)
 
 
 def parameter_mode(show_params: bool | str) -> str:
@@ -60,6 +73,16 @@ class Symbol:
         return ' '.join((title, *self.params, *(g.caption for g in self.inner)))
 
 
+@dataclass(frozen=True)
+class _Step:
+    """Column range, fresh ports and gates in circuit order for one time bin."""
+
+    start: int
+    stop: int
+    spatial: tuple[int, ...]
+    gates: tuple[Symbol, ...]
+
+
 class Layout:
     """Pack disjoint spans together while preserving order along every wire."""
 
@@ -78,19 +101,26 @@ class Layout:
         self.prefix = prefix
         self.row = {wire: i for i, wire in enumerate(order)}
         self.loops = loops
+        # Slot zero couples at t, so its next turn is one whole loop later.
+        self.next_use = {w: (i or len(loop)) for loop in loops for i, w in enumerate(loop)}
         self.columns: list[list[Symbol]] = []
-        self.steps: list[tuple[int, int]] = []
+        self.steps: list[_Step] = []
         self.active: dict[int, tuple[int, int]] = {}
         self.depth = [0] * len(order) if depth is None else [depth[wire] for wire in order]
-        loss_col = 0
+        start = loss_col = 0
+        step_gates = []
         for gate in gates:
             if gate.kind == 'step':
-                # A time boundary spans all rails, but only its own fresh inputs are active in this bin.
-                start = self.steps[-1][1] if self.steps else 0
-                stop = self._place(replace(gate, wires=tuple(order))) + 1
-                self.steps.append((start, stop))
+                # Synchronize the next bin without adding an empty drawing column.
+                stop = len(self.columns)
+                self.steps.append(_Step(start, stop, gate.wires, tuple(step_gates)))
                 self.active.update(dict.fromkeys(gate.wires, (start, stop)))
-            elif loops and gate.kind == 'loss':
+                start = loss_col = stop
+                step_gates = []
+                continue
+            if loops:
+                step_gates.append(gate)
+            if loops and gate.kind == 'loss':
                 # Line up an independent spatial loss with the loop loss for comparison.
                 loss_col = self._place(gate, loss_col)
             elif gate.kind == 'barrier' and not plot_barriers:
@@ -100,7 +130,7 @@ class Layout:
                 for i in rows:
                     self.depth[i] = col
             else:
-                self._place(gate)
+                self._place(gate, start)
         # Terminals belong to one readout column even on short or otherwise idle wires.
         self.readout = len(self.columns)
         for meter in measurements:
@@ -122,8 +152,29 @@ class Layout:
         self.columns[col].append(gate)
         return col
 
+    def time_bins(self) -> Iterator['Layout']:
+        """Keep loop rows fixed and replace each spatial port with the current bin's global wire."""
+        first = self.steps[0].spatial
+        nrows = sum(map(len, self.loops)) + len(first)
+        meters = defaultdict(list)
+        for column in self.columns[self.readout :]:
+            for meter in column:
+                start, _ = self.active[meter.wires[0]]
+                meters[start].append(meter)
+        for step in self.steps:
+            ports = dict(zip(first, step.spatial, strict=True))
+            order = [ports.get(w, w) for w in self.order[:nrows]]
+            yield Layout(order, self.prefix, step.gates, meters[step.start], loops=self.loops)
+
+    def time_spans(self, a: int, b: int) -> Iterator[tuple[int, int, int]]:
+        """Yield time labels and their visible column spans within a multi-step panel."""
+        if len(self.steps) > 1:
+            for i, step in enumerate(self.steps):
+                if step.start < b and step.stop > a:
+                    yield i, max(a, step.start), min(b, step.stop)
+
     def panels(self, widths: list[int], fold: int | None) -> list[tuple[int, int]]:
-        """Return half-open column ranges. Prefer whole time steps when wrapping automatically."""
+        """Return half-open column ranges that fit a panel."""
         if fold is not None and (isinstance(fold, bool) or not isinstance(fold, int) or fold < 1 and fold != -1):
             raise ValueError('fold must be a positive integer, -1 or None')
         n = len(widths)
@@ -136,15 +187,11 @@ class Layout:
         while start < n:
             stop = start + 1
             width = widths[start]
-            while stop < n and width + widths[stop] <= 1080:
+            while stop < n and width + widths[stop] <= WRAP_WIDTH:
                 width += widths[stop]
                 stop += 1
-            if stop < n:
-                breaks = [end for _, end in self.steps if start < end <= stop and end < self.readout]
-                if breaks:
-                    stop = breaks[-1]
-                elif stop == self.readout and stop > start + 1:
-                    stop -= 1
+            if stop < n and stop == self.readout and stop > start + 1:
+                stop -= 1
             blocks.append((start, stop))
             start = stop
         return blocks
@@ -160,7 +207,7 @@ class Layout:
                 for i in range(min(rows), max(rows) + 1):
                     cells[i] = '│'
                 for port, row in enumerate(rows):
-                    if gate.kind in ('barrier', 'step'):
+                    if gate.kind == 'barrier':
                         mark = '┊'
                     elif port < gate.ncontrol:
                         mark = '[M]' if gate.condition else '●'
@@ -175,13 +222,27 @@ class Layout:
             width = max(map(len, cells)) + 2
             widths.append(width)
             columns.append([cell.center(width, '─') for cell in cells])
+        if len(self.steps) > 1 and fold is None and sum(widths) * 10 > WRAP_WIDTH:
+            return '\n\n'.join(f'{time_label(i)}\n{layout.text(fold)}' for i, layout in enumerate(self.time_bins()))
         panels = self.panels([w * 10 for w in widths], fold)
         lines = []
         digits = len(str(max(self.order, default=0)))
+        brackets = {}
+        for loop in self.loops:
+            marks = '─' if len(loop) == 1 else '┌' + '│' * (len(loop) - 2) + '└'
+            brackets.update({w: f' {mark} ' for w, mark in zip(loop, marks, strict=True)})
+            brackets[loop[0]] = period_label(len(loop)) + brackets[loop[0]]
+        gutter = max(map(len, brackets.values()), default=0)
         for a, b in panels:
             if lines:
                 lines.append('')
+            labels = ''.join(time_label(i).ljust(sum(widths[j:k])) for i, j, k in self.time_spans(a, b))
+            if labels:
+                lines.append(' ' * (gutter + digits + 3) + labels.rstrip())
             for i, wire in enumerate(self.order):
                 line = ''.join(col[i] for col in columns[a:b]) or '──'
-                lines.append(f'{self.prefix}{wire:<{digits}}: {line}')
+                if b == len(columns) and len(self.steps) == 1 and wire in self.next_use:
+                    line += ' ' + time_label(self.next_use[wire])
+                prefix = brackets.get(wire, '').rjust(gutter)
+                lines.append(f'{prefix}{self.prefix}{wire:<{digits}}: {line}')
         return '\n'.join(lines)

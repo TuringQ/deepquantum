@@ -76,27 +76,42 @@ p.s(0, 0.4)
 p.bs([0, 1], [pi / 4, 0])
 loss = dqp.PhotonLoss(0.8, convention='t')
 p.delay(0, ntau=2, inputs=[pi / 6, pi / 3], loop_gates=[loss])
+p.delay(1, ntau=3, inputs=[pi / 4, pi / 6], convention='mzi')
 p.homodyne_x(0)
+p.homodyne_p(1)
 p.draw(filename='loop.png')
 p.draw(unroll=True, filename='one-step.png')
 print(p.tdm_output_wires(4))
 p.draw(nstep=4, filename='four-steps.png')
+p.draw(nstep=4, fold=-1, filename='all-wires.png')
 ```
 
 物理光路中的 N 表示环的延时步数，环上的辐射箭头表示环内损耗。
 `unroll=True` 展开一步，指定 `nstep` 会直接展开相应步数。
 BS 环展开后包含一个固定 φ 的分束器和一个相移门，MZI 环则展开为 MZI-TP。
 
-展开图中的 u 下标沿用 `global_circuit` 的模式编号，显示时会把环内模式排在一起。
-上例每一步的空间输出依次为 `[2, 3]`、`[4, 5]`、`[6, 7]` 和 `[8, 9]`。
-前两步分别使用环内模式 0 和 1，第三步再次使用模式 0。
-箭头上的 2τ 表示两次耦合相隔两个时间步。
+展开图中的 u 下标沿用 `global_circuit` 的模式编号，τ 表示相邻两拍的时间间隔。
+左侧括号标出每个环的延时，上例的 2τ 环包含 u₀、u₁，3τ 环包含 u₃、u₄、u₅。
+单步图按编号从上到下排列，右端标出这一行的环内模式在当前拍 t 之后**下一次参与耦合的时刻**。
+
+| 时刻 | 2τ 环参与耦合的模式 | 3τ 环参与耦合的模式 | 当拍空间输出编号 |
+| --- | --- | --- | --- |
+| t | u₀ | u₃ | `[2, 6]` |
+| t + τ | u₁ | u₄ | `[7, 8]` |
+| t + 2τ | u₀ | u₅ | `[9, 10]` |
+| t + 3τ | u₁ | u₃ | `[11, 12]` |
+
+u₃ 在 t 刚参与耦合，要等到 t + 3τ 才再次轮到它。
+u₄ 和 u₅ 依次在后面两拍参与耦合，因此单步图右端从上到下读作 t + 3τ、t + τ、t + 2τ。
+多步图只在上方标出各拍时刻，沿时间顺序可直接查找每次耦合。
 
 ## 长线路与导出
 
 在不改变各条线上操作顺序的前提下，绘图会把跨度互不重叠的门放在同一列。
 `fold` 控制每行显示的绘图列数，默认根据列宽自动折行，`fold=-1` 保持单行。
-多步展开默认优先在时间步之间折行。
+多步展开过宽时，默认按时间步分图，从左到右、从上到下阅读。
+各图中环内模式的位置固定，空间端口只显示当拍的全局编号，可对照 `tdm_output_wires(nstep)` 查看。
+需要同时查看所有空间线时，用 `fold=-1` 按全局编号连续绘制，或指定正整数按列折行。
 
 ```python
 fig = q.draw(filename='qubits.png', fold=12, show_params=False)

@@ -1,6 +1,7 @@
 """The single DeepQuantum visual style for qubits and optical modes."""
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import NamedTuple
 from unicodedata import east_asian_width
@@ -10,7 +11,7 @@ from matplotlib.figure import Figure
 from svgwrite import Drawing
 
 from .canvas import Canvas
-from .layout import Layout, Symbol
+from .layout import Layout, Symbol, WRAP_WIDTH, period_label, time_label
 
 
 class _Color(NamedTuple):
@@ -84,8 +85,8 @@ def _box(gate: Symbol, layout: Layout, dense: bool) -> _Box:
     if gate.params:
         height = (23 if dense else 25) + len(gate.params) * (14 if dense else 15)
     margin = 15 if dense else 26
-    if gate.kind in ('barrier', 'step'):
-        return _Box(0, 0, 16 if gate.kind == 'barrier' else 42)
+    if gate.kind == 'barrier':
+        return _Box(0, 0, 16)
     if gate.kind == 'meter':
         width = max(48, _width((gate.params or (gate.label,))[0], ps) + 40)
         return _Box(width, 26 if dense else 30, width + 15)
@@ -236,47 +237,27 @@ def _connected(c: Canvas, gate: Symbol, box: _Box, x: float, ys: list[float], ga
         _tag(c, gate, box, x, middle, dense)
 
 
-def _time(t: int) -> str:
-    return 't' if t == 0 else 't + τ' if t == 1 else f't + {t}τ'
+def _loop_brackets(c: Canvas, layout: Layout, x: int, rows: dict[int, float]) -> None:
+    for loop in layout.loops:
+        top, bottom = rows[loop[0]] - 11, rows[loop[-1]] + 11
+        period = period_label(len(loop))
+        with c.group(f'Delay {period}', period=len(loop), loop=','.join(map(str, loop))):
+            c.path((x + 7, top), (x, top), (x, bottom), (x + 7, bottom), color='#68a9ad', width=1.45)
+            c.text(x - 9, (top + bottom) / 2, period, _COLORS['passive'].ink, 13, True, 'right')
 
 
-def _timeline(
-    c: Canvas, layout: Layout, a: int, b: int, edges: dict[int, int], rows: dict[int, float], top: int, bottom: int
-) -> None:
-    color = _COLORS['passive']
-    for step, (start, stop) in enumerate(layout.steps):
-        if start >= b or stop <= a:
-            continue
-        left, right = edges[max(a, start)], edges[min(b, stop)]
-        width = right - left
-        with c.group(_time(step), step=step):
-            c.rect((left + right) / 2, top + 16, width - 4, 30, 5, '#f1f7fc')
-            if width >= 72:
-                c.text(left + 10, top + 16, _time(step), '#155ca7', 13, True, 'left')
-            pairs = [
-                f'u{op.wires[0]} ↔ u{op.wires[1]}'
-                for column in layout.columns[start:stop]
-                for op in column
-                if op.kind == 'coupler' and any(op.wires[0] in loop for loop in layout.loops)
-            ]
-            label = '   /   '.join(pairs)
-            if label and _width(label, 12) + 96 < width:
-                c.text(right - 10, top + 16, label, color.ink, 12, align='right')
-            if stop > b:
-                continue
-            c.line(right - 4, top + 35, right - 4, bottom, '#9ab2c6', 1, True)
-            for loop in layout.loops:
-                period = len(loop)
-                if step + period >= len(layout.steps):
-                    continue
-                wire = loop[step % period]
-                x, y = right - 24, rows[wire]
-                with c.group('Feedback', wire=wire, start=step, stop=step + period):
-                    c.line(x - 14, y, x + 8, y, color.edge, 2)
-                    c.path((x + 6, y), (x - 3, y - 4.5), (x - 3, y + 4.5), fill=color.edge)
-                    c.text(x, y - 13, 'τ' if period == 1 else f'{period}τ', color.ink, 12, True)
-    if b > layout.readout and edges[b] - edges[max(a, layout.readout)] >= 60:
-        c.text((edges[max(a, layout.readout)] + edges[b]) / 2, top + 16, 'Readout', _MUTED, 12)
+def _time_header(c: Canvas, step: int, left: int, right: int, top: int) -> None:
+    c.text(left + 4, top + 15, time_label(step), '#285d91', 13, True, 'left')
+    c.line(left, top + 30, right, top + 30, '#cedfeb', 1)
+
+
+def _timeline(c: Canvas, layout: Layout, a: int, b: int, edges: dict[int, int], top: int, bottom: int) -> None:
+    for i, start, stop in layout.time_spans(a, b):
+        left, right = edges[start], edges[stop]
+        with c.group(time_label(i), step=i):
+            _time_header(c, i, left + 3, right - 3, top)
+            if stop < min(b, layout.readout):
+                c.line(right, top + 35, right, bottom, '#9ab2c6', 1, True)
 
 
 def _wires(
@@ -288,6 +269,7 @@ def _wires(
     centers: dict[int, float],
     boxes: dict[Symbol, _Box],
     edges: dict[int, int],
+    label_x: float,
     right: int,
     dense: bool,
 ) -> None:
@@ -304,22 +286,14 @@ def _wires(
                 reach = box.width / 2 + box.bend
                 for wire in gate.wires:
                     holes[wire].append((x - reach, x + reach))
-            elif len(gate.wires) > 1 and gate.kind not in ('step', 'barrier'):
+            elif len(gate.wires) > 1 and gate.kind != 'barrier':
                 span = [layout.row[w] for w in gate.wires]
                 for wire in layout.order[min(span) : max(span) + 1]:
                     if wire not in gate.wires:
                         holes[wire].append((x - 4.5, x + 4.5))
-    memory = {w: (i or len(loop)) for loop in layout.loops for i, w in enumerate(loop)}
     for wire, y in rows.items():
-        ink = _COLORS['passive'].ink if wire in memory else _MUTED
-        c.text(
-            left / 2 - 6 * (a > 0 or b < len(layout.columns)),
-            y - 1,
-            layout.prefix,
-            ink,
-            14 if dense else 15,
-            sub=str(wire),
-        )
+        ink = _COLORS['passive'].ink if wire in layout.next_use else _MUTED
+        c.text(label_x, y - 1, layout.prefix, ink, 14 if dense else 15, sub=str(wire))
         start = left
         entry, exit_ = left, right
         if wire in layout.active:
@@ -338,8 +312,10 @@ def _wires(
             start = x2
         if b < len(layout.columns):
             c.line(right + 3, y, right + 16, y, _WIRE, 1.45, True)
-        elif wire in memory and len(layout.steps) == 1:
-            c.text(right + 7, y, _time(memory[wire]), ink, 12, align='left')
+        elif wire in layout.next_use and len(layout.steps) == 1:
+            label = time_label(layout.next_use[wire])
+            with c.group(f'Next coupling at {label}', wire=wire, next=layout.next_use[wire]):
+                c.text(right + 7, y, label, ink, 12, align='left')
 
 
 def _draw_gate(c: Canvas, gate: Symbol, col: int, box: _Box, x: float, ys: list[float], gap: int, dense: bool) -> None:
@@ -365,56 +341,113 @@ def _draw_gate(c: Canvas, gate: Symbol, col: int, box: _Box, x: float, ys: list[
             _tag(c, gate, box, x, y, dense)
 
 
+class _Grid:
+    """Measure the symbols in one wire order, which may span several rows of panels."""
+
+    def __init__(self, layout: Layout, dense: bool, fold: int | None, step: int | None = None) -> None:
+        self.layout = layout
+        self.step = step
+        self.boxes = {gate: _box(gate, layout, dense) for col in layout.columns for gate in col}
+        self.widths = [max((self.boxes[g].pitch for g in col), default=48) for col in layout.columns]
+        self.panels = layout.panels(self.widths, fold)
+        # A manual wrap may leave just a thin barrier under a time label.
+        for a, b in self.panels:
+            for i, start, stop in layout.time_spans(a, b):
+                self.widths[start] += max(0, _width(time_label(i), 13) + 12 - sum(self.widths[start:stop]))
+        if len(self.panels) > 1 and fold is not None and not layout.steps:
+            # Repeated columns use the widest face in any panel.
+            pitches = [max(self.widths[j::fold]) for j in range(fold)]
+            self.widths = [pitches[j % fold] for j in range(len(self.widths))]
+
+
+def _time_grids(layout: Layout) -> list[_Grid]:
+    """Align repeated operations even when a coupler changes between adjacent and distant ports."""
+    grids = [_Grid(part, True, None, i) for i, part in enumerate(layout.time_bins())]
+    if len({len(grid.widths) for grid in grids}) == 1:
+        pitches = [max(column) for column in zip(*(g.widths for g in grids), strict=True)]
+        if sum(pitches) <= WRAP_WIDTH:
+            for grid in grids:
+                grid.widths = pitches
+    return grids
+
+
+def _spacing(grids: list[_Grid], dense: bool) -> tuple[int, int, int]:
+    """Return the common row pitch and top and bottom margins."""
+    labels = any(g.params and g.kind != 'meter' for grid in grids for g in grid.boxes)
+    gap = (57 if labels else 42) if dense else (80 if labels else 54)
+    padding = 26 if dense else 35
+    has_loop = False
+    for grid in grids:
+        for gate, box in grid.boxes.items():
+            multi = len(gate.wires) - gate.ncontrol > 1 and not box.bend
+            clearance = 23 if multi and gate.numbered else 15 if multi else 9
+            if multi and gate.condition:
+                clearance = 30
+            gap = max(gap, box.height + clearance)
+            padding = max(padding, box.height // 2 + 9)
+            has_loop |= gate.kind == 'loop'
+    if has_loop:
+        return max(gap, 92), max(padding, 65), padding
+    return gap, padding, padding
+
+
 def draw(layout: Layout, output: str, fold: int | None, scale: float, ax: Axes | None, name: str) -> Drawing | Figure:
     """Size columns from their widest face and render aligned wires and symbols."""
     dense = len(layout.order) > 8 or len(layout.columns) > 10 or bool(layout.steps)
-    boxes = {gate: _box(gate, layout, dense) for col in layout.columns for gate in col}
-    widths = [max((boxes[g].pitch for g in col), default=48) for col in layout.columns]
-    panels = layout.panels(widths, fold)
-    folded = len(panels) > 1
-    if folded and fold is not None and not layout.steps:
-        # Repeated columns use the widest face in any panel.
-        pitches = [max(widths[j::fold]) for j in range(fold)]
-        widths = [pitches[j % fold] for j in range(len(widths))]
-    labels = any(g.params and g.kind != 'meter' for g in boxes)
-    gap = (57 if labels else 42) if dense else (80 if labels else 54)
-    for gate, box in boxes.items():
-        multi = len(gate.wires) - gate.ncontrol > 1 and not box.bend
-        clearance = 23 if multi and gate.numbered else 15 if multi else 9
-        if multi and gate.condition:
-            clearance = 30
-        gap = max(gap, box.height + clearance)
-    has_loop = any(g.kind == 'loop' for g in boxes)
-    if has_loop:
-        gap = max(gap, 92)
-    left = 48 + max(0, len(str(max(layout.order, default=0))) - 1) * 8 + 12 * folded
-    extra = 78 if len(layout.steps) == 1 else 0
-    head = 27 * folded + 38 * bool(layout.steps)
-    padding = max(26 if dense else 35, max((box.height // 2 + 9 for box in boxes.values()), default=0))
-    above = max(padding, 65) if has_loop else padding
-    block = head + above + max(0, len(layout.order) - 1) * gap + padding
-    span = max(74, max(sum(widths[a:b]) for a, b in panels))
-    width = left + span + extra + (25 if folded else 16)
-    height = len(panels) * (block + 14) - 14
+    full = _Grid(layout, dense, fold)
+    timed = len(layout.steps) > 1
+    # Keep small circuits continuous. When wrapping, omit ports belonging to other time bins.
+    tiled = timed and fold is None and len(full.panels) > 1
+    grids = _time_grids(layout) if tiled else [full]
+    panels = [(grid, a, b) for grid in grids for a, b in grid.panels]
+    folded = any(len(grid.panels) > 1 for grid in grids)
+    gap, above, padding = _spacing(grids, dense)
+    labels = 48 + max(0, len(str(max(layout.order, default=0))) - 1) * 8
+    period = max(map(len, layout.loops), default=0)
+    gutter = 44 + 9 * (len(str(period)) - 1) if period else 0
+    extra = _width(time_label(period), 12) + 12 if len(layout.steps) == 1 else 0
+    head = 27 * folded + 32 * timed
+    block = head + above + max(0, len(grids[0].layout.order) - 1) * gap + padding
+    span = max(74, max(sum(grid.widths[a:b]) for grid, a, b in panels))
+    cell = gutter + labels + span + extra + (37 if folded else 16)
+    across = 1
+    if tiled and not folded:
+        across = min(len(panels), max(1, (WRAP_WIDTH + gutter + labels + 16) // cell))
+    width = across * cell
+    height = math.ceil(len(panels) / across) * (block + 14) - 14
     c = Canvas(width, height, output, scale, ax, name)
     c.rect(width / 2, height / 2, width, height, 0, _PAPER)
-    for i, (a, b) in enumerate(panels):
-        top = (block + 14) * i
+    offset = 0
+    for i, (grid, a, b) in enumerate(panels):
+        current = grid.layout
+        row, column = divmod(i, across)
+        x = column * cell
+        top = row * (block + 14)
+        left = x + gutter + labels + 12 * folded
         edges = {a: left}
         for j in range(a, b):
-            edges[j + 1] = edges[j] + widths[j]
+            edges[j + 1] = edges[j] + grid.widths[j]
         centers = {j: (edges[j] + edges[j + 1]) / 2 for j in range(a, b)}
-        rows = {w: top + head + above + k * gap for k, w in enumerate(layout.order)}
+        rows = {w: top + head + above + k * gap for k, w in enumerate(current.order)}
+        if row and not column:
+            c.line(1, top - 7, width - 1, top - 7, '#dce7f0', 1)
+        if column:
+            c.line(x, top + 5, x, top + block - 5, '#dce7f0', 1)
         if folded:
-            if i:
-                c.line(1, top - 7, width - 1, top - 7, '#dce7f0', 1)
             c.text(left, top + 14, f'{a + 1}–{b}', _MUTED, 12, True, 'left')
             c.text(width - 14, top + 14, f'{i + 1} / {len(panels)}', _MUTED, 12, align='right')
-        _wires(c, layout, a, b, rows, centers, boxes, edges, left + span, dense)
-        if layout.steps:
-            _timeline(c, layout, a, b, edges, rows, top + 27 * folded, top + block - 5)
-        for j in range(a, b):
-            for gate in layout.columns[j]:
-                if gate.kind != 'step':
-                    _draw_gate(c, gate, j, boxes[gate], centers[j], [rows[w] for w in gate.wires], gap, dense)
+        group = c.group(time_label(grid.step), step=grid.step) if grid.step is not None else nullcontext()
+        with group:
+            if grid.step is not None:
+                _time_header(c, grid.step, left, left + span, top + 27 * folded)
+            elif timed:
+                _timeline(c, current, a, b, edges, top + 27 * folded, top + block - 5)
+            _loop_brackets(c, current, x + gutter - 6, rows)
+            _wires(c, current, a, b, rows, centers, grid.boxes, edges, x + gutter + labels / 2, left + span, dense)
+            for j in range(a, b):
+                for gate in current.columns[j]:
+                    ys = [rows[w] for w in gate.wires]
+                    _draw_gate(c, gate, offset + j, grid.boxes[gate], centers[j], ys, gap, dense)
+        if b == len(current.columns):
+            offset += b
     return c.result
