@@ -1158,20 +1158,57 @@ def _thermal_raw_moments(nbar, order):
     return moments
 
 
+def _thermal_mixture(n, weight):
+    cov = (1 + 2 * n[..., None, None]) * torch.eye(2, dtype=n.dtype, device=n.device)
+    mean = n.new_zeros(*n.shape, 2, 1) + 0j
+    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(n.device, n.dtype)
+    cir(state=[cov, mean, weight])
+    return cir
+
+
+@pytest.mark.parametrize('device', _cpu_mps)
+def test_normalized_thermal_weight_gradient_across_overflow(device):
+    n = torch.tensor([[1.0, 1.0], [0.0, 1.0]], device=device)
+    w = n.new_tensor([[0.5, 0.5], [1e-24, 0.75]], requires_grad=True)
+
+    def read(weight):
+        cir = _thermal_mixture(n, weight)
+        # Request the first moment separately to exercise the native MPS recurrence.
+        low = cir.photon_number_moments(powers=[(1,)])
+        high = cir.photon_number_moments(powers=[(20,), (40,)])
+        return torch.cat([low, high], -1)
+
+    values = read(w)
+    _, tangent = torch.func.jvp(read, (w.detach(),), (n.new_tensor([[0, 1], [0, 1]]),))
+    raw = _thermal_raw_moments(1, 40)
+    torch.testing.assert_close(values[:, 1], n.new_full((2,), float(raw[20])), rtol=1e-5, atol=0)
+    assert values[:, 2].isposinf().all()
+    for j, k in enumerate((1, 20, 40)):
+        grad = torch.autograd.grad(values[:, j].sum(), w, retain_graph=True)[0]
+        # Only the second mixture depends on its weights, through w1 / (w0 + w1).
+        expected = n.new_tensor([[0, 0], [-raw[k] / 0.75, raw[k] * 1e-24 / 0.75**2]])
+        torch.testing.assert_close(grad, expected, rtol=1e-5, atol=0)
+        torch.testing.assert_close(tangent[:, j], expected[:, 1], rtol=1e-5, atol=0)
+
+
+def test_normalized_thermal_weight_gradient_at_extreme_traces():
+    n = torch.tensor([[1e240, 1.0], [1e3, 1.0]], dtype=torch.double)
+    w = n.new_tensor([[1e252, 1.0], [1e-280, 1e-280]], requires_grad=True)
+    values = _thermal_mixture(n, w).photon_number_moments(powers=[(1,), (3,), (8,)])
+    assert values[0, 1].isposinf()
+    # The first two derivatives scale as (M_k(n) - M_k(1)) / (1e252 + 1)**2.
+    slope = (_thermal_raw_moments(1000, 8)[8] - _thermal_raw_moments(1, 8)[8]) / 4e-280
+    for output, index, expected in [(values[0, 0], 0, 1e-264), (values[0, 1], 0, 6e216), (values[1, 2], 1, slope)]:
+        grad = torch.autograd.grad(output, w, retain_graph=True)[0]
+        torch.testing.assert_close(grad[index, 0], n.new_tensor(expected), rtol=1e-12, atol=0)
+
+
 @pytest.mark.parametrize('device', _cpu_mps)
 def test_thermal_mixture_overflow_preserves_other_orders_and_gradients(device):
     """The eighth moment can exceed float32 while its slope and the seventh moment still fit."""
     n = torch.tensor([3e4, 1.8e4, 3e4, 1e6, 1e5], device=device, requires_grad=True)
     weights = n.new_tensor([[0.5, 0.5], [0.5, 0.5], [1e-6, 0.5], [0.0, 1.0], [0.5, 0.5]])
-    mean = torch.zeros(len(n), 2, 2, 1, dtype=torch.cfloat, device=device)
-    eye = torch.eye(2, device=device)
-
-    def read(x, orders, normalize):
-        occupation = torch.stack([x, torch.ones_like(x)], -1)
-        cov = (1 + 2 * occupation[..., None, None]) * eye
-        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
-        cir(state=[cov, mean, weights])
-        return cir.photon_number_moments(powers=[(k,) for k in orders], normalize=normalize)
+    cir = _thermal_mixture(torch.stack([n, torch.ones_like(n)], -1), weights)
 
     ref = n.detach().cpu().double().requires_grad_()
     moments = _thermal_raw_moments(torch.stack([ref, torch.ones_like(ref)], -1), 8)
@@ -1180,7 +1217,7 @@ def test_thermal_mixture_overflow_preserves_other_orders_and_gradients(device):
         expected = torch.stack([(w * moments[k]).sum(1) for k in orders], -1)
         if normalize:
             expected = expected / w.sum(1, keepdim=True)
-        actual = read(n, orders, normalize)
+        actual = cir.photon_number_moments(powers=[(k,) for k in orders], normalize=normalize)
         assert actual.device == n.device and actual.dtype == n.dtype
         torch.testing.assert_close(actual.cpu(), expected.float(), rtol=1e-5, atol=0)
         for order in dict.fromkeys(orders):
@@ -1195,10 +1232,7 @@ def test_zero_weight_thermal_component_beyond_double_range(device):
     """A bright component with zero mass still has a nonzero weight derivative."""
     n = torch.tensor([[1e35, 1.0], [1e20, 1.0]], device=device, requires_grad=True)
     weight = n.new_tensor([[0.0, 1.0], [0.5, 0.5]], requires_grad=True)
-    cov = (1 + 2 * n[..., None, None]) * torch.eye(2, device=device)
-    mean = torch.zeros(2, 2, 2, 1, dtype=torch.cfloat, device=device)
-    cir = dq.QumodeCircuit(1, 'vac', backend='bosonic').to(device)
-    cir(state=[cov, mean, weight])
+    cir = _thermal_mixture(n, weight)
 
     raw = _thermal_raw_moments(1, 20)[20]
     for options, expected in [

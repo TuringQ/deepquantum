@@ -382,6 +382,7 @@ def _second_from_powers(
 # Exponent budgets for one side of a paired Wick moment and for its seed.
 _WICK_BITS = 320
 _WEIGHT_BITS = 256
+_ADJOINT_BITS = 1000
 
 
 def _moment_shifts(
@@ -441,10 +442,18 @@ def _restore_moments(
     if weight is None:
         return _apply_moment_scale(values, exponents)
 
+    return _restore_weighted(values, exponents, weight, normalizer)
+
+
+def _restore_weighted(
+    values: torch.Tensor, exponents: torch.Tensor, weight: torch.Tensor, normalizer: torch.Tensor | None
+) -> torch.Tensor:
+    """Combine weight and normalizer exponents before restoring a moment or a difference."""
+
     def split(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # Detach only the choice of units. Include the exponent of a very small
         # weight or a large normalizer before restoring the scale of the moment.
-        power = torch.frexp(x.detach().abs()).exponent.to(shifts.dtype).clamp(-1022, 1022)
+        power = torch.frexp(x.detach().abs()).exponent.to(exponents.dtype).clamp(-1022, 1022)
         return x * torch.exp2(-power), power
 
     w, shift = split(weight.unsqueeze(-1).to(values.dtype))
@@ -486,7 +495,7 @@ class _LargeMomentGrad(torch.autograd.Function):
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(result: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
+    def forward(result: torch.Tensor, adjoint_bits: torch.Tensor | None, *inputs: torch.Tensor) -> torch.Tensor:
         return result.view_as(result)
 
     @staticmethod
@@ -499,19 +508,22 @@ class _LargeMomentGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        result, *inputs = ctx.saved_tensors
+        result, adjoint_bits, *inputs = ctx.saved_tensors
         magnitude = result.detach().abs()
         # Two intermediate factors of this size can already exceed binary64.
         large = magnitude > 2.0**512
         active = grad.masked_fill(~large, 0)
         with _validation_values(active) as (values, _):
             if not values.any():
-                return (grad,) + (None,) * len(inputs)
+                return (grad, None) + (None,) * len(inputs)
         # Batches are independent. Sharing a scale across rows can underflow
         # the gradient of a weak component in a different batch entry.
-        bits = magnitude.masked_fill(active == 0, 1).amax(1, keepdim=True).log2().clamp_max(1000)
+        if adjoint_bits is None:
+            bits = magnitude.masked_fill(active == 0, 1).amax(1, keepdim=True).log2().clamp_max(_ADJOINT_BITS)
+        else:
+            bits = adjoint_bits.masked_fill(active == 0, 0).amax(1, keepdim=True)
         seed = active.detach().abs().amax(1, keepdim=True)
-        scale = torch.exp2((seed.log2() + bits).floor().clamp(0, 1000))
+        scale = torch.exp2((seed.log2() + bits).floor().clamp(0, _ADJOINT_BITS))
         derivatives = torch.autograd.grad(
             result, inputs, active / scale, retain_graph=True, create_graph=torch.is_grad_enabled(), allow_unused=True
         )
@@ -523,14 +535,16 @@ class _LargeMomentGrad(torch.autograd.Function):
                 flat = d.reshape(grad.shape[0], -1) * scale
                 d = _large_moment_grad(flat, *inputs).reshape_as(d)
             restored.append(d)
-        return grad.masked_fill(large, 0), *restored
+        return grad.masked_fill(large, 0), None, *restored
 
 
-def _large_moment_grad(result: torch.Tensor, *inputs: torch.Tensor | None) -> torch.Tensor:
+def _large_moment_grad(
+    result: torch.Tensor, *inputs: torch.Tensor | None, adjoint_bits: torch.Tensor | None = None
+) -> torch.Tensor:
     if not result.requires_grad or result.real.dtype != torch.float64:
         return result
     sources = [x for x in inputs if x is not None and x.requires_grad]
-    return _LargeMomentGrad.apply(result.flatten(1), *sources).reshape_as(result) if sources else result
+    return _LargeMomentGrad.apply(result.flatten(1), adjoint_bits, *sources).reshape_as(result) if sources else result
 
 
 def photon_number_moments_gaussian(
@@ -756,6 +770,13 @@ def _use_stirling_matmul(factors: torch.Tensor, rows: tuple[tuple[int, ...], ...
     return torch.autograd.forward_ad.unpack_dual(factors).tangent is None
 
 
+def _trainable_trace(weight: torch.Tensor | None) -> bool:
+    """Check both reverse and forward differentiation of the normalization divisor."""
+    return weight is not None and (
+        weight.requires_grad or torch.autograd.forward_ad.unpack_dual(weight).tangent is not None
+    )
+
+
 def _scaled_stirling_marginal(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -780,7 +801,7 @@ def _scaled_stirling_marginal(
     coeff = coeff.view_as(coeff)
     terms = [[] for _ in rows]
     for shift, columns in groups.items():
-        values = weighted_photon_wick(
+        values, _ = _weighted_wick_table(
             mat_a,
             vec_b,
             [(j, j) for j in columns],
@@ -789,6 +810,7 @@ def _scaled_stirling_marginal(
             with_reference=with_reference,
             normalizer=normalizer,
             ladder_shift=shift,
+            normalized_sum=not with_reference and _trainable_trace(normalizer),
         )
         factors = values[:, -1] if with_reference else values.sum(1)
         for value, entries in zip(factors.real.unbind(-1), columns.values(), strict=True):
@@ -814,7 +836,8 @@ def component_wick_moments(
     # Sum only the orders required by each product. In particular, an order k
     # never multiplies a higher, possibly overflowing, factorial moment by zero.
     rows = ()
-    if not normal_ordered and len(powers[0]) == 1:
+    raw_marginal = not normal_ordered and len(powers[0]) == 1
+    if raw_marginal:
         degrees = tuple(row[0] for row in powers)
         # For a handful of terms the transfer to MPS costs more than the scalar sums.
         if mat_a.device.type != 'mps' or sum(degrees) > 5:
@@ -831,8 +854,9 @@ def component_wick_moments(
     divisor = check_moment_weight(weight, normalize) if normalize or rows else 1.0
     # Changing the reduction order can amplify cancellation between the
     # numerator and the trace in a normalized weight derivative.
-    trainable_trace = normalize and weight.requires_grad
-    if normalize and mat_a.device.type == 'mps':
+    trainable_trace = normalize and _trainable_trace(weight)
+    normalized_sum = trainable_trace and not with_reference and (raw_marginal or mat_a.device.type != 'mps')
+    if normalize and mat_a.device.type == 'mps' and not normalized_sum:
         # Normalize the seed before the single-precision recurrence.
         coeff = coeff / weight[:, None]
         normalize = False
@@ -844,6 +868,7 @@ def component_wick_moments(
         normal_ordered=normal_ordered,
         with_reference=with_reference,
         normalizer=weight if normalize else None,
+        normalized_sum=normalized_sum,
     )
     weighted = weighted[:, -1] if with_reference else weighted.sum(1)
     if rows:
@@ -1846,6 +1871,44 @@ def weighted_photon_wick(
     )[0]
 
 
+def _normalized_wick_sum(
+    values: torch.Tensor, weight: torch.Tensor, exponents: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Evaluate R + sum(w * (F - R)) / sum(w).real for a real reference R.
+
+    Taking the difference before weighting keeps the derivative of identical
+    components exactly zero, even if their common moment overflows on output.
+    """
+    if not weight.is_complex():
+        values = values.real
+    reference = reference_component(values.real, weight)
+    # Scale both sides of the quotient before differentiating a small trace.
+    coeff = weight
+    if weight.device.type != 'mps':
+        shift = torch.frexp(weight.detach().abs().amax(1, keepdim=True)).exponent.clamp(-1022, 1022)
+        coeff = weight * torch.exp2(-shift.to(values.real.dtype))
+    mass = coeff.real.sum(1, keepdim=True)
+    if exponents is None:
+        correction = ((values - reference) * coeff.unsqueeze(-1)).sum(1, keepdim=True)
+        return reference + correction / mass[..., None], None
+
+    # Align each component with the reference without scaling either up.
+    origin = reference_component(exponents, weight)
+    common = torch.maximum(origin, exponents)
+    delta = _apply_moment_scale(values, exponents - common) - _apply_moment_scale(reference, origin - common)
+    # The reverse pass can remove one exponent budget from the seed. Leave
+    # at most one more for the adjoint of the sum. Scale exact zeros first
+    # so their weight gradients never multiply an overflowing seed by zero.
+    restore = origin.clamp_max(2 * _ADJOINT_BITS)
+    step = torch.where(delta == 0, common - restore, 0)
+    terms = _restore_weighted(_apply_moment_scale(delta, step), common - restore - step, coeff, mass)
+    total = _apply_moment_scale(reference, origin - restore) + terms.sum(1, keepdim=True)
+    # A large trace has already reduced the weight derivative. Estimate its
+    # size before restoring the moment, which can exceed double precision.
+    bits = total.detach().abs().log2() + restore - shift.unsqueeze(-1).clamp(0, _ADJOINT_BITS)
+    return _apply_moment_scale(total, restore), bits.flatten(1)
+
+
 def _weighted_wick_table(
     mat_a: torch.Tensor,
     vec_b: torch.Tensor,
@@ -1856,11 +1919,17 @@ def _weighted_wick_table(
     with_reference: bool,
     normalizer: torch.Tensor | None,
     ladder_shift: int = 0,
+    normalized_sum: bool = False,
 ) -> tuple[torch.Tensor, bool]:
-    """Return factorial moments and whether double precision needed no rescaling."""
+    """Return factorial moments and whether double precision needed no rescaling.
+
+    Use ``normalized_sum`` only when the caller sums components and the
+    normalizer is the real trace of the supplied weights.
+    """
     degree = max(map(sum, paired))
-    if mat_a.device.type != 'mps':
-        mat_a, vec_b = mat_a.cdouble(), vec_b.cdouble()
+    if mat_a.device.type != 'mps' or normalized_sum:
+        if mat_a.device.type != 'mps':
+            mat_a, vec_b = mat_a.cdouble(), vec_b.cdouble()
         batch = vec_b.shape[0] if with_reference else math.prod(vec_b.shape[:-1])
         shifts = _moment_shifts(mat_a, vec_b, degree // 2, batch, weight, balance=True, ladder_shift=ladder_shift)
         if shifts is not None:
@@ -1873,14 +1942,16 @@ def _weighted_wick_table(
                     columns = {}
                     for low in (True, False):
                         orders = [row for row in paired if (row[0] <= 2) == low]
-                        part = weighted_photon_wick(
+                        part, _ = _weighted_wick_table(
                             mat_a,
                             vec_b,
                             orders,
                             weight,
+                            normal_ordered=normal_ordered,
                             with_reference=with_reference,
                             normalizer=normalizer,
                             ladder_shift=ladder_shift,
+                            normalized_sum=normalized_sum,
                         )
                         columns.update(zip(orders, part.unbind(-1), strict=True))
                     return torch.stack([columns[row] for row in paired], -1), False
@@ -1900,17 +1971,25 @@ def _weighted_wick_table(
             scale = 2.0**ladder_shift
             mat_a, vec_b = mat_a * scale * scale, vec_b * scale
         seed = weight
-        if shifts is not None and not with_reference and weight is not None:
+        if not with_reference and weight is not None and (shifts is not None or normalized_sum):
             # Restore the original weight later, but retain the balanced
             # single-mode recursion (linear rather than triangular storage).
             seed = vec_b.new_ones(vec_b.shape[:-1])
         values = wick_moments(mat_a, vec_b, paired, weight=seed, with_reference=with_reference)
+        if shifts is not None:
+            powers = [row[: len(row) // 2] for row in paired]
+        if normalized_sum:
+            exponents = None if shifts is None else shifts @ shifts.new_tensor(powers).mT
+            result, bits = _normalized_wick_sum(values, weight, exponents)
+            if shifts is None:
+                return result, True
+            return _large_moment_grad(result, *sources, adjoint_bits=bits), False
         if shifts is None:
             return (values if normalizer is None else values / normalizer[:, None, None]), True
         result = _restore_moments(
             values,
             shifts,
-            [row[: len(row) // 2] for row in paired],
+            powers,
             None if with_reference else weight,
             normalizer[:, None] if normalizer is not None else None,
         )
