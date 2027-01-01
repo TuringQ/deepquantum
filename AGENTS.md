@@ -52,7 +52,7 @@ Photonic circuits:
 - Build passive optics with `cir.ps`, `cir.bs` and `cir.mzi`. Use `cir.s` and `cir.s2` for squeezing, `cir.d` for displacement and `cir.loss_t` for loss specified by power transmittance. Use `cir.add(op)` to compose operations or circuits.
 - Call `cir()` to run the circuit and `cir.draw()` to display its optical elements. Mark data-dependent gates with `encode=True` and pass their parameters in gate order through `cir(data=data)`.
 - Use `cir.any(unitary)` to apply an interferometer matrix or `cir.clements(unitary)` to synthesize it with optical elements. Inspect the ideal passive transformation with `cir.get_unitary()`. Use `dq.UnitaryDecomposer` for Clements or Reck decomposition parameters.
-- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer and `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix.
+- For circuit templates, `dq.Clements` builds a programmable mesh, `dq.GaussianBosonSampling` combines squeezing with an interferometer or loads a stored circuit with `preset=name`, and `dqp.GraphGBS` builds a sampling circuit from a graph adjacency matrix.
 
 **Photonic backends and forward results**
 
@@ -68,7 +68,7 @@ Photonic circuits:
 **Measurement and conditional states**
 
 - After a forward pass, `cir.measure(shots=shots, wires=wires)` samples photon-count histograms on Fock, Gaussian and Bargmann circuits. Set `with_prob=True` to include event probabilities. Fock basis and Gaussian circuits can use `mcmc=True` to sample when enumerating all patterns is expensive. A terminal `detector` override applies to that readout.
-- On Fock state tensors, Gaussian and Bargmann circuits, `cir.measure(wires=wires, with_state=True)` pairs each sampled count record with its conditional state on the remaining modes. Use `cir.post_select(wires, photons)` for the conditional state and event weight of a chosen record.
+- On Fock state tensors, Gaussian and Bargmann circuits, `cir.measure(wires=wires, with_state=True)` pairs each sampled count record with its conditional state on the remaining modes. Use `cir.post_select(wires, photons)` for the conditional state and event weight of a chosen record. `dqp.gkp_from_gbs(preset=name)` returns an approximate GKP state heralded by photon counting and its success probability.
 - Use `cir.photon_number_mean_var()` for single-mode photon-number statistics, `cir.photon_number_moments()` for 2nd-order and higher-order multi-mode photon-number correlations, `cir.quadrature_mean(wires, phi=phi)` for mean quadratures at selected angles and `cir.quadrature_moments()` for quadrature covariance and mean.
 - Use `cir.homodyne_moments()` for calibrated record moments and `cir.measure_homodyne(wires=wire, phi=phi)` for samples. Register `cir.homodyne(wire, phi)` before forward to save the sampled conditional state in `cir.state_measured`. On Gaussian and Bargmann circuits, `cir.post_select_homodyne(wires, samples)` returns the retained kernel and record density.
 

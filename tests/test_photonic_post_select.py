@@ -855,3 +855,27 @@ def test_bargmann_event_validation_and_loop_marginal():
     for keep in ([], [0, 0], [-1], [3], [True], [cir._unroll_dict[0][-1]]):
         with pytest.raises(ValueError):
             cir.post_select(0, 0, keep=keep)
+
+
+@pytest.mark.parametrize('hardware', [False, True])
+@pytest.mark.parametrize('r', [0.92, 1.0, 1.06])
+def test_bargmann_rare_odd_count_in_single_precision(set_default_dtype, r, hardware):
+    # Nearly equal squeezers send odd totals to the detector only through the small phase difference and the loss.
+    def probability(backend, dtype):
+        set_default_dtype(dtype)
+        cir = dq.QumodeCircuit(2, 'vac', backend=backend, den_mat=backend == 'bargmann')
+        cir.s(0, r, 0.0)
+        cir.s(1, r, 1e-4)
+        cir.mzi([0, 1], [math.pi / 2, 0.0], phi_first=True)
+        if hardware:
+            model = dqp.HardwareModel()
+            model.output(1).loss(t=torch.tensor(0.98))
+            cir.set_hardware_model(model)
+        else:
+            cir.loss_t(1, 0.98)
+        cir()
+        return cir.post_select(0, 1)[1].double()
+
+    expected = probability('gaussian', torch.float64)
+    torch.testing.assert_close(probability('bargmann', torch.float64), expected, rtol=1e-6, atol=0)
+    torch.testing.assert_close(probability('bargmann', torch.float32), expected, rtol=2e-3, atol=0)

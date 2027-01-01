@@ -66,6 +66,20 @@ def test_empty_gaussian_receiver_uses_input_dtype_and_device(device, dtype):
         torch.testing.assert_close(probability, receiver.get_prob(event.state, refer_state=state))
 
 
+@pytest.mark.parametrize('batched', ['mean', 'cov'])
+def test_gaussian_data_batch_with_one_shared_moment(batched):
+    cov = torch.stack([torch.eye(2), torch.diag(torch.tensor([0.5, 2.0]))])
+    mean = torch.tensor([[[0.0], [0.0]], [[2.0], [0.0]]])
+    cov, mean = (cov[:1], mean) if batched == 'mean' else (cov, mean[1:])
+    cir = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    cir.s(0, encode=True)
+    data = torch.tensor([[0.2, 0.0], [0.4, 0.3]])
+    actual = cir(data=data, state=[cov, mean])
+    expected = cir(data=data, state=[cov.expand(2, -1, -1), mean.expand(2, -1, -1)])
+    assert actual[0].shape == (2, 2, 2) and actual[1].shape == (2, 2, 1)
+    torch.testing.assert_close(list(actual), list(expected))
+
+
 def test_gaussian_get_prob_batch_shapes():
     cir = dq.QumodeCircuit(2, 'vac', cutoff=3, backend='gaussian', detector='click')
     cir.s(0, r=0.3)
